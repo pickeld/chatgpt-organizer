@@ -1,0 +1,221 @@
+"""Configuration: config.yaml (spec §14) + environment overrides for deployment and secrets.
+
+Secrets (API keys, password hash, session secret) only ever come from the environment.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, SecretStr
+
+
+class ClassificationCfg(BaseModel):
+    auto_move_threshold: float = 0.90
+    review_threshold: float = 0.70
+    minimum_candidate_margin: float = 0.15
+    independent_verification: bool = True
+    allow_no_match: bool = True
+    top_k_candidates: int = 5
+
+
+class ProjectManagementCfg(BaseModel):
+    auto_rename: bool = True
+    rename_threshold: float = 0.95
+    auto_create: bool = False
+    auto_merge: bool = False
+    auto_delete: bool = False
+    preserve_aliases: bool = True
+
+
+class ConversationsCfg(BaseModel):
+    scan_existing_projects: bool = True
+    scan_unassigned: bool = True
+    reclassify_existing: bool = True
+    auto_move: bool = True
+    auto_delete: bool = False
+    auto_archive: bool = False
+    modify_shared_projects: bool = False
+
+
+class ExecutionCfg(BaseModel):
+    dry_run: bool = True
+    require_authorized_adapter: bool = True
+    max_operations_per_batch: int = 25
+    verify_after_operation: bool = True
+    stop_on_unexpected_error: bool = True
+    rollback_enabled: bool = True
+
+
+class SyncCfg(BaseModel):
+    incremental: bool = True
+    interval_minutes: int = 60
+
+
+class PrivacyCfg(BaseModel):
+    store_credentials: bool = False
+    redact_sensitive_data: bool = True
+    local_processing_preferred: bool = True
+
+
+class CalibrationCfg(BaseModel):
+    min_heldout_labels: int = 200
+    max_ece: float = 0.05
+    min_auto_move_precision: float = 0.98
+
+
+class LLMCfg(BaseModel):
+    provider: Literal["openai_compatible", "ollama", "fake"] = "fake"
+    chat_model: str = ""
+    verifier_model: str = ""
+    base_url: str = ""
+    api_key: SecretStr | None = None
+    timeout_seconds: float = 90
+    max_concurrency: int = 4
+
+
+class EmbeddingsCfg(BaseModel):
+    provider: Literal["openai_compatible", "ollama", "fastembed", "hashing"] = "hashing"
+    model: str = ""
+    base_url: str = ""
+    api_key: SecretStr | None = None
+    dimensions: int = 0
+    local_fallback_model: str = "intfloat/multilingual-e5-large"
+
+
+class LangfuseCfg(BaseModel):
+    host: str = ""
+    public_key: str = ""
+    secret_key: SecretStr | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.host and self.public_key and self.secret_key)
+
+
+class WebAdapterCfg(BaseModel):
+    """Automated write path through ChatGPT's internal web endpoints. Disabled skeleton (kill switch off)."""
+
+    enabled: bool = False                      # global kill switch, default OFF
+    base_url: str = "https://chatgpt.com"
+    session_token: SecretStr | None = None     # only from the secret store (env / *_FILE), never the DB
+    min_interval_seconds: float = 10.0         # rate limit between write calls
+    max_writes_per_run: int = 25
+
+
+class AuthCfg(BaseModel):
+    """Built-in single-user login. Disabled only when explicitly allowed (tests / local dev)."""
+
+    admin_user: str = "admin"
+    admin_password_hash: SecretStr | None = None  # argon2 hash
+    session_secret: SecretStr | None = None
+    mcp_token: SecretStr | None = None  # bearer for the HTTP MCP endpoint
+    disabled: bool = False
+    session_max_age_hours: int = 24 * 7
+    secure_cookies: bool = False  # LAN deployment over plain HTTP
+
+
+class OrganizerCfg(BaseModel):
+    language: list[str] = Field(default_factory=lambda: ["he", "en"])
+    classification: ClassificationCfg = ClassificationCfg()
+    project_management: ProjectManagementCfg = ProjectManagementCfg()
+    conversations: ConversationsCfg = ConversationsCfg()
+    execution: ExecutionCfg = ExecutionCfg()
+    sync: SyncCfg = SyncCfg()
+    privacy: PrivacyCfg = PrivacyCfg()
+    calibration: CalibrationCfg = CalibrationCfg()
+    llm: LLMCfg = LLMCfg()
+    embeddings: EmbeddingsCfg = EmbeddingsCfg()
+
+
+class Settings(BaseModel):
+    organizer: OrganizerCfg = OrganizerCfg()
+    data_dir: Path = Path("./data")
+    auth: AuthCfg = AuthCfg()
+    langfuse: LangfuseCfg = LangfuseCfg()
+    web_adapter: WebAdapterCfg = WebAdapterCfg()
+    scheduler_enabled: bool = True
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "organizer.sqlite"
+
+    @property
+    def inbox_dir(self) -> Path:
+        """Drop new export zips here; the sync job imports them."""
+        return self.data_dir / "inbox"
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
+
+
+# env var -> dotted path inside Settings
+_ENV_MAP: dict[str, str] = {
+    "ORGANIZER_DATA_DIR": "data_dir",
+    "ORGANIZER_SCHEDULER_ENABLED": "scheduler_enabled",
+    "ORGANIZER_LLM_PROVIDER": "organizer.llm.provider",
+    "ORGANIZER_LLM_BASE_URL": "organizer.llm.base_url",
+    "ORGANIZER_LLM_API_KEY": "organizer.llm.api_key",
+    "ORGANIZER_LLM_CHAT_MODEL": "organizer.llm.chat_model",
+    "ORGANIZER_LLM_VERIFIER_MODEL": "organizer.llm.verifier_model",
+    "ORGANIZER_EMBED_PROVIDER": "organizer.embeddings.provider",
+    "ORGANIZER_EMBED_MODEL": "organizer.embeddings.model",
+    "ORGANIZER_EMBED_BASE_URL": "organizer.embeddings.base_url",
+    "ORGANIZER_EMBED_API_KEY": "organizer.embeddings.api_key",
+    "ORGANIZER_REDACT": "organizer.privacy.redact_sensitive_data",
+    "ORGANIZER_SYNC_INTERVAL_MINUTES": "organizer.sync.interval_minutes",
+    "ORGANIZER_ADMIN_USER": "auth.admin_user",
+    "ORGANIZER_ADMIN_PASSWORD_HASH": "auth.admin_password_hash",
+    "ORGANIZER_SESSION_SECRET": "auth.session_secret",
+    "ORGANIZER_MCP_TOKEN": "auth.mcp_token",
+    "ORGANIZER_AUTH_DISABLED": "auth.disabled",
+    "ORGANIZER_SECURE_COOKIES": "auth.secure_cookies",
+    "ORGANIZER_WEB_ADAPTER_ENABLED": "web_adapter.enabled",
+    "ORGANIZER_CHATGPT_SESSION_TOKEN": "web_adapter.session_token",
+    "ORGANIZER_DRY_RUN": "organizer.execution.dry_run",
+    "LANGFUSE_HOST": "langfuse.host",
+    "LANGFUSE_PUBLIC_KEY": "langfuse.public_key",
+    "LANGFUSE_SECRET_KEY": "langfuse.secret_key",
+}
+
+
+def _set_path(d: dict[str, Any], dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    cur = d
+    for p in parts[:-1]:
+        cur = cur.setdefault(p, {})
+    cur[parts[-1]] = value
+
+
+def _read_file_env(name: str) -> str | None:
+    """Support NAME_FILE (docker secrets style) as well as NAME."""
+    if (v := os.environ.get(name)) not in (None, ""):
+        return v
+    if (f := os.environ.get(f"{name}_FILE")) and Path(f).is_file():
+        return Path(f).read_text().strip()
+    return None
+
+
+def load_settings(config_path: str | os.PathLike[str] | None = None) -> Settings:
+    path = Path(config_path or os.environ.get("ORGANIZER_CONFIG", "config.yaml"))
+    raw: dict[str, Any] = {}
+    if path.is_file():
+        raw = yaml.safe_load(path.read_text()) or {}
+    for env, dotted in _ENV_MAP.items():
+        v = _read_file_env(env)
+        if v is not None:
+            if v.lower() in ("true", "false"):
+                _set_path(raw, dotted, v.lower() == "true")
+            else:
+                _set_path(raw, dotted, v)
+    return Settings.model_validate(raw)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return load_settings()
