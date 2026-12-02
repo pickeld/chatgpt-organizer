@@ -5,13 +5,14 @@ Secrets (API keys, password hash, session secret) only ever come from the enviro
 
 from __future__ import annotations
 
+import base64
 import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator
 
 
 class ClassificationCfg(BaseModel):
@@ -132,6 +133,11 @@ class OrganizerCfg(BaseModel):
     embeddings: EmbeddingsCfg = EmbeddingsCfg()
 
 
+DEFAULT_MCP_ALLOWED_HOSTS = [
+    "127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]:*", "192.168.127.253:3100",
+]
+
+
 class Settings(BaseModel):
     organizer: OrganizerCfg = OrganizerCfg()
     data_dir: Path = Path("./data")
@@ -139,6 +145,16 @@ class Settings(BaseModel):
     langfuse: LangfuseCfg = LangfuseCfg()
     web_adapter: WebAdapterCfg = WebAdapterCfg()
     scheduler_enabled: bool = True
+    max_upload_bytes: int = 1024**3  # 1 GiB: largest accepted export upload
+    # Host header allowlist of the HTTP MCP endpoint (DNS rebinding protection; "host:*" = any port).
+    mcp_allowed_hosts: list[str] = Field(default_factory=lambda: list(DEFAULT_MCP_ALLOWED_HOSTS))
+
+    @field_validator("mcp_allowed_hosts", mode="before")
+    @classmethod
+    def _split_hosts(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [h.strip() for h in v.split(",") if h.strip()]
+        return v
 
     @property
     def db_path(self) -> Path:
@@ -178,6 +194,8 @@ _ENV_MAP: dict[str, str] = {
     "ORGANIZER_WEB_ADAPTER_ENABLED": "web_adapter.enabled",
     "ORGANIZER_CHATGPT_SESSION_TOKEN": "web_adapter.session_token",
     "ORGANIZER_DRY_RUN": "organizer.execution.dry_run",
+    "ORGANIZER_MAX_UPLOAD_BYTES": "max_upload_bytes",
+    "ORGANIZER_MCP_ALLOWED_HOSTS": "mcp_allowed_hosts",
     "LANGFUSE_HOST": "langfuse.host",
     "LANGFUSE_PUBLIC_KEY": "langfuse.public_key",
     "LANGFUSE_SECRET_KEY": "langfuse.secret_key",
@@ -208,6 +226,9 @@ def load_settings(config_path: str | os.PathLike[str] | None = None) -> Settings
         raw = yaml.safe_load(path.read_text()) or {}
     for env, dotted in _ENV_MAP.items():
         v = _read_file_env(env)
+        if v is not None and v.startswith("b64:"):
+            # docker compose interpolates `$` in env files; argon2 hashes are passed base64-encoded.
+            v = base64.b64decode(v[4:]).decode()
         if v is not None:
             if v.lower() in ("true", "false"):
                 _set_path(raw, dotted, v.lower() == "true")

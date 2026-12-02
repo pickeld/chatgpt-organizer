@@ -13,8 +13,11 @@ Read with [SPEC.md](SPEC.md) (product spec) and [API.md](API.md) (HTTP contract)
 - **Untrusted content.** Every prompt fences chat text with `llm.prompts.fence()` and includes
   `llm.prompts.UNTRUSTED_RULES` in the system message. Model output ids are validated against the candidate set;
   invalid output is rejected (never "repaired" into a move).
-- **Privacy.** `llm.redaction.redact()` runs on everything sent off-host (the OpenAI-compatible client does it
-  when `privacy.redact_sensitive_data` is on) and on everything traced. Logs never contain message bodies or secrets.
+- **Privacy.** Credentials (private keys, API keys, tokens, passwords, URL userinfo, Basic auth) are masked at the
+  source (`indexing.normalize.clean_text`, the classifier's message loader and every clip helper) before any text is
+  clipped, chunked, embedded, prompted or traced, whatever the settings. `llm.redaction.redact()` then also masks
+  personal data (emails, phones, ID numbers, cards, IBANs, IPs) in everything sent off-host when
+  `privacy.redact_sensitive_data` is on, and in everything traced. Logs never contain message bodies or secrets.
 - **Offline mode.** `make_llm()` returns `None` when no LLM is configured. Every LLM-using function must then
   fall back to a deterministic heuristic (and say so in its output, e.g. `method: "heuristic"`,
   `verification_status: SKIPPED`). The full pipeline must run end to end with `llm=None` and the hashing embedder.

@@ -1,0 +1,393 @@
+[
+  {
+    "title": "מסלולי משכנתא",
+    "create_time": 1748750977.0,
+    "update_time": 1748751331.0,
+    "mapping": {
+      "client-created-root": {
+        "id": "client-created-root",
+        "message": null,
+        "parent": null,
+        "children": [
+          "e1e252ec-20e2-d7fd-7948-0d8094e59906"
+        ]
+      },
+      "e1e252ec-20e2-d7fd-7948-0d8094e59906": {
+        "id": "e1e252ec-20e2-d7fd-7948-0d8094e59906",
+        "message": {
+          "id": "e1e252ec-20e2-d7fd-7948-0d8094e59906",
+          "author": {
+            "role": "system",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1748750977.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              ""
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {
+            "is_visually_hidden_from_conversation": true
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "client-created-root",
+        "children": [
+          "d1c4a877-434c-97a6-987c-a86cd79c1516"
+        ]
+      },
+      "d1c4a877-434c-97a6-987c-a86cd79c1516": {
+        "id": "d1c4a877-434c-97a6-987c-a86cd79c1516",
+        "message": {
+          "id": "d1c4a877-434c-97a6-987c-a86cd79c1516",
+          "author": {
+            "role": "user",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1748750977.0,
+          "update_time": null,
+          "content": {
+            "content_type": "user_editable_context",
+            "user_profile": "Synthetic test persona: software engineer living in Tel Aviv.",
+            "user_instructions": "Answer concisely. Use Hebrew when I write Hebrew."
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {
+            "is_visually_hidden_from_conversation": true,
+            "is_user_system_message": true,
+            "user_context_message_data": {
+              "about_user_message": "Synthetic test persona: software engineer living in Tel Aviv.",
+              "about_model_message": "Answer concisely. Use Hebrew when I write Hebrew."
+            }
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "e1e252ec-20e2-d7fd-7948-0d8094e59906",
+        "children": [
+          "c9bbab7f-39ab-4dbf-d729-5c07459c6d7f"
+        ]
+      },
+      "c9bbab7f-39ab-4dbf-d729-5c07459c6d7f": {
+        "id": "c9bbab7f-39ab-4dbf-d729-5c07459c6d7f",
+        "message": {
+          "id": "c9bbab7f-39ab-4dbf-d729-5c07459c6d7f",
+          "author": {
+            "role": "user",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1748751263.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "השוואת מסלולי משכנתא לדירה ראשונה: פריים, קבועה לא צמודה, משתנה כל 5"
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {},
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "d1c4a877-434c-97a6-987c-a86cd79c1516",
+        "children": [
+          "53667c94-ca5d-103f-d6e3-3bcabba2bf42"
+        ]
+      },
+      "53667c94-ca5d-103f-d6e3-3bcabba2bf42": {
+        "id": "53667c94-ca5d-103f-d6e3-3bcabba2bf42",
+        "message": {
+          "id": "53667c94-ca5d-103f-d6e3-3bcabba2bf42",
+          "author": {
+            "role": "assistant",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1748751330.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "פריים גמיש וללא קנס, קל\"צ יציב אך יקר יותר; מומלץ תמהיל של שלושה מסלולים."
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": true,
+          "weight": 1.0,
+          "metadata": {
+            "model_slug": "gpt-5"
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "c9bbab7f-39ab-4dbf-d729-5c07459c6d7f",
+        "children": []
+      }
+    },
+    "moderation_results": [],
+    "current_node": "53667c94-ca5d-103f-d6e3-3bcabba2bf42",
+    "conversation_id": "721f8904-acdb-cb34-c0ee-018437b961bc",
+    "conversation_template_id": "g-p-88bbf1e67efd714dbcd15466eab2de23",
+    "gizmo_type": "snorlax",
+    "is_archived": false,
+    "is_starred": null,
+    "default_model_slug": "gpt-5",
+    "conversation_origin": null,
+    "voice": null,
+    "async_status": null,
+    "disabled_tool_ids": [],
+    "is_do_not_remember": false,
+    "memory_scope": "global_enabled",
+    "id": "721f8904-acdb-cb34-c0ee-018437b961bc"
+  },
+  {
+    "title": "Keto diet questions",
+    "create_time": 1749030110.0,
+    "update_time": 1749030968.0,
+    "mapping": {
+      "client-created-root": {
+        "id": "client-created-root",
+        "message": null,
+        "parent": null,
+        "children": [
+          "618ccddb-74d0-770b-1eff-b67986dfc9ad",
+          "81d57e49-745f-c9f9-3206-66915850ba48"
+        ]
+      },
+      "618ccddb-74d0-770b-1eff-b67986dfc9ad": {
+        "id": "618ccddb-74d0-770b-1eff-b67986dfc9ad",
+        "message": {
+          "id": "618ccddb-74d0-770b-1eff-b67986dfc9ad",
+          "author": {
+            "role": "user",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030247.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Is a keto diet a good idea for losing 5 kg?"
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {},
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "client-created-root",
+        "children": [
+          "410b74fd-8af0-21fc-7146-4f8bd514cfab",
+          "da17fc6b-c92e-29de-adbe-98e65174f50e"
+        ]
+      },
+      "410b74fd-8af0-21fc-7146-4f8bd514cfab": {
+        "id": "410b74fd-8af0-21fc-7146-4f8bd514cfab",
+        "message": {
+          "id": "410b74fd-8af0-21fc-7146-4f8bd514cfab",
+          "author": {
+            "role": "assistant",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030538.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Keto can work short term; a moderate calorie deficit is easier to sustain."
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": true,
+          "weight": 1.0,
+          "metadata": {
+            "model_slug": "gpt-5"
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "618ccddb-74d0-770b-1eff-b67986dfc9ad",
+        "children": [
+          "7f94e795-1680-62f9-a186-e28b02f504a2"
+        ]
+      },
+      "7f94e795-1680-62f9-a186-e28b02f504a2": {
+        "id": "7f94e795-1680-62f9-a186-e28b02f504a2",
+        "message": {
+          "id": "7f94e795-1680-62f9-a186-e28b02f504a2",
+          "author": {
+            "role": "user",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030883.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "What would a sample keto day look like?"
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {},
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "410b74fd-8af0-21fc-7146-4f8bd514cfab",
+        "children": [
+          "1e32f739-41b6-7789-c507-47fa233c870e"
+        ]
+      },
+      "1e32f739-41b6-7789-c507-47fa233c870e": {
+        "id": "1e32f739-41b6-7789-c507-47fa233c870e",
+        "message": {
+          "id": "1e32f739-41b6-7789-c507-47fa233c870e",
+          "author": {
+            "role": "assistant",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030912.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Eggs and avocado, then salmon salad, then steak with vegetables."
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": true,
+          "weight": 1.0,
+          "metadata": {
+            "model_slug": "gpt-5"
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "7f94e795-1680-62f9-a186-e28b02f504a2",
+        "children": []
+      },
+      "81d57e49-745f-c9f9-3206-66915850ba48": {
+        "id": "81d57e49-745f-c9f9-3206-66915850ba48",
+        "message": {
+          "id": "81d57e49-745f-c9f9-3206-66915850ba48",
+          "author": {
+            "role": "assistant",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030248.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Keto is a low-carb diet; it may help but talk to a doctor first."
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": true,
+          "weight": 1.0,
+          "metadata": {
+            "model_slug": "gpt-5"
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "client-created-root",
+        "children": []
+      },
+      "da17fc6b-c92e-29de-adbe-98e65174f50e": {
+        "id": "da17fc6b-c92e-29de-adbe-98e65174f50e",
+        "message": {
+          "id": "da17fc6b-c92e-29de-adbe-98e65174f50e",
+          "author": {
+            "role": "user",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030539.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "What does a vegetarian keto day look like?"
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": null,
+          "weight": 1.0,
+          "metadata": {},
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "618ccddb-74d0-770b-1eff-b67986dfc9ad",
+        "children": [
+          "b68ee576-d308-0414-c141-134d272883d9"
+        ]
+      },
+      "b68ee576-d308-0414-c141-134d272883d9": {
+        "id": "b68ee576-d308-0414-c141-134d272883d9",
+        "message": {
+          "id": "b68ee576-d308-0414-c141-134d272883d9",
+          "author": {
+            "role": "assistant",
+            "name": null,
+            "metadata": {}
+          },
+          "create_time": 1749030540.0,
+          "update_time": null,
+          "content": {
+            "content_type": "text",
+            "parts": [
+              "Greek yogurt, then halloumi salad, then tofu curry with cauliflower rice."
+            ]
+          },
+          "status": "finished_successfully",
+          "end_turn": true,
+          "weight": 1.0,
+          "metadata": {
+            "model_slug": "gpt-5"
+          },
+          "recipient": "all",
+          "channel": null
+        },
+        "parent": "da17fc6b-c92e-29de-adbe-98e65174f50e",
+        "children": []
+      }
+    },
+    "moderation_results": [],
+    "current_node": "1e32f739-41b6-7789-c507-47fa233c870e",
+    "conversation_id": "d2ebe3ca-2f6d-db15-023f-839b89f99a0f",
+    "conversation_template_id": null,
+    "gizmo_type": null,
+    "is_archived": false,
+    "is_starred": null,
+    "default_model_slug": "gpt-5",
+    "conversation_origin": null,
+    "voice": null,
+    "async_status": null,
+    "disabled_tool_ids": [],
+    "is_do_not_remember": false,
+    "memory_scope": "global_enabled",
+    "id": "d2ebe3ca-2f6d-db15-023f-839b89f99a0f"
+  }
+]

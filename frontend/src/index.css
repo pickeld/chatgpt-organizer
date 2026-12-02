@@ -1,0 +1,127 @@
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/heebo";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 4%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 4%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 4%;
+    --primary: 243 75% 59%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 5% 96%;
+    --secondary-foreground: 240 6% 10%;
+    --muted: 240 5% 96%;
+    --muted-foreground: 240 4% 42%;
+    --accent: 240 5% 95%;
+    --accent-foreground: 240 6% 10%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 152 69% 31%;
+    --success-foreground: 0 0% 100%;
+    --warning: 38 92% 50%;
+    --warning-foreground: 26 83% 14%;
+    --info: 212 75% 51%;
+    --info-foreground: 0 0% 100%;
+    --border: 240 6% 90%;
+    --input: 240 6% 88%;
+    --ring: 243 75% 59%;
+    --radius: 0.6rem;
+    --sidebar: 240 5% 98%;
+    --sidebar-foreground: 240 5% 26%;
+    /* Categorical data-viz slots (validated reference palette, light steps). */
+    --chart-1: 212 75% 51%;
+    --chart-2: 20 90% 57%;
+    --chart-3: 168 100% 36%;
+    --chart-4: 41 100% 47%;
+    --chart-5: 336 77% 72%;
+    --chart-6: 252 72% 59%;
+    --chart-grid: 240 6% 90%;
+  }
+
+  .dark {
+    --background: 240 10% 4%;
+    --foreground: 0 0% 96%;
+    --card: 240 8% 7%;
+    --card-foreground: 0 0% 96%;
+    --popover: 240 8% 8%;
+    --popover-foreground: 0 0% 96%;
+    --primary: 239 84% 70%;
+    --primary-foreground: 240 10% 6%;
+    --secondary: 240 4% 14%;
+    --secondary-foreground: 0 0% 96%;
+    --muted: 240 4% 13%;
+    --muted-foreground: 240 5% 64%;
+    --accent: 240 4% 15%;
+    --accent-foreground: 0 0% 96%;
+    --destructive: 0 72% 58%;
+    --destructive-foreground: 0 0% 100%;
+    --success: 152 60% 45%;
+    --success-foreground: 150 80% 8%;
+    --warning: 38 92% 55%;
+    --warning-foreground: 26 83% 10%;
+    --info: 211 84% 56%;
+    --info-foreground: 0 0% 100%;
+    --border: 240 4% 16%;
+    --input: 240 4% 20%;
+    --ring: 239 84% 70%;
+    --sidebar: 240 8% 6%;
+    --sidebar-foreground: 240 5% 75%;
+    /* Dark steps of the same hues (not an automatic flip). */
+    --chart-1: 211 84% 56%;
+    --chart-2: 20 80% 52%;
+    --chart-3: 169 100% 33%;
+    --chart-4: 40 95% 42%;
+    --chart-5: 335 72% 59%;
+    --chart-6: 250 76% 73%;
+    --chart-grid: 240 4% 18%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv11", "ss01";
+    text-rendering: optimizeLegibility;
+  }
+
+  /* User content may be Hebrew, English or mixed: isolate it so it never reorders surrounding UI text. */
+  .user-text {
+    unicode-bidi: isolate;
+    overflow-wrap: anywhere;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+  }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

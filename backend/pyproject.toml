@@ -18,7 +18,7 @@ dependencies = [
   "python-multipart>=0.0.9",
   "itsdangerous>=2.2",
   "argon2-cffi>=23.1",
-  "mcp>=1.2",
+  "mcp>=2.3,<3",   # MCPServer API (mcp 2.x); v1 FastMCP is not compatible
 ]
 
 [project.optional-dependencies]

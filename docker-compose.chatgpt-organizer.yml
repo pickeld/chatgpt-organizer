@@ -1,0 +1,43 @@
+# Portainer Git stack "chatgpt-organizer" on srv3 (endpoint 5), branch `deploy`.
+# CI builds and pushes ghcr.io/pickeld/chatgpt-organizer:deploy; srv3 only pulls (see docs/DEPLOY.md).
+# LAN only: published on the srv3 LAN address, no public hostname. Secrets come from the stack Env.
+services:
+  app:
+    image: ghcr.io/pickeld/chatgpt-organizer:deploy
+    pull_policy: always
+    container_name: chatgpt-organizer
+    restart: unless-stopped
+    ports:
+      - "192.168.127.253:3100:8000"
+    environment:
+      ORGANIZER_ADMIN_USER: ${ORGANIZER_ADMIN_USER:-admin}
+      ORGANIZER_ADMIN_PASSWORD_HASH: ${ORGANIZER_ADMIN_PASSWORD_HASH:?missing}
+      ORGANIZER_SESSION_SECRET: ${ORGANIZER_SESSION_SECRET:?missing}
+      ORGANIZER_MCP_TOKEN: ${ORGANIZER_MCP_TOKEN:-}
+      ORGANIZER_LLM_API_KEY: ${ORGANIZER_LLM_API_KEY:-}
+      ORGANIZER_EMBED_API_KEY: ${ORGANIZER_EMBED_API_KEY:-}
+      ORGANIZER_EMBED_THREADS: ${ORGANIZER_EMBED_THREADS:-2}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      # Automated write path: disabled skeleton, kill switch stays off until the owner decides.
+      ORGANIZER_WEB_ADAPTER_ENABLED: "false"
+      ORGANIZER_DRY_RUN: "true"
+      OMP_NUM_THREADS: "2"
+    volumes:
+      - /home/pickeld/docker/chatgpt-organizer/data:/data
+    user: "1000:1000"
+    mem_limit: 3g
+    cpus: 2.0
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
