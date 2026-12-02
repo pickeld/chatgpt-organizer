@@ -12,6 +12,7 @@ from _exec_helpers import (
     FIN,
     HOME,
     P3D,
+    gate_open,
     insert_name_proposal,
     insert_result,
     insert_review,
@@ -51,7 +52,7 @@ def plan(seeded_db, settings):
     r = insert_result(seeded_db, "c-fin-3", HOME, "REVIEW", confidence=0.8)  # into the unnamed project
     insert_review(seeded_db, "c-fin-3", r, "accept")
     insert_name_proposal(seeded_db, P3D, "הדפסת תלת מימד – Bambu")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     its = {i["entity_id"]: i for i in items(seeded_db, pid)}
     mark_item(seeded_db, pid, its["c-un-2"]["id"], "marked_applied", actor="user:dana")
     return pid
@@ -96,7 +97,7 @@ def test_markdown_checklist(seeded_db, plan):
 
 
 def test_markdown_empty_plan(seeded_db, settings):
-    md = export_markdown(seeded_db, generate_plan(seeded_db, settings, actor="system"))
+    md = export_markdown(seeded_db, generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open))
     assert "Nothing to do" in md
 
 

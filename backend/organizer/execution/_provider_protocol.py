@@ -10,7 +10,7 @@ the documented surface:
   ``rename_project``, ``verify``);
 * async (or plain) ``get_conversation(id)``, ``get_project(id)``, ``move_conversation(id, project_id)``,
   ``remove_from_project(id)``, ``rename_project(id, new_name)``, ``list_projects()``, ``list_conversations()``;
-* typed errors ``CapabilityNotSupported``, ``PermissionDenied``, ``RateLimited``, ``StaleState``,
+* typed errors ``CapabilityNotSupported``, ``PermissionDenied``, ``NotFound``, ``RateLimited``, ``StaleState``,
   ``UnknownOutcome``, ``ProviderError``. Writes return only after the provider re-read the postcondition.
 
 Read results may be mappings or objects. A conversation exposes its membership as ``project_id`` (or
@@ -24,8 +24,8 @@ import inspect
 from typing import Any, Protocol, runtime_checkable
 
 CAPABILITIES = ("read", "move_conversation", "remove_from_project", "rename_project", "verify")
-_ERROR_NAMES = ("ProviderError", "CapabilityNotSupported", "PermissionDenied", "RateLimited", "StaleState",
-                "UnknownOutcome")
+_ERROR_NAMES = ("ProviderError", "CapabilityNotSupported", "PermissionDenied", "NotFound", "RateLimited",
+                "StaleState", "UnknownOutcome")
 
 
 class _FallbackProviderError(Exception):
@@ -37,6 +37,10 @@ class _FallbackCapabilityNotSupported(_FallbackProviderError):
 
 
 class _FallbackPermissionDenied(_FallbackProviderError):
+    pass
+
+
+class _FallbackNotFound(_FallbackProviderError):
     pass
 
 
@@ -63,6 +67,7 @@ def _load_errors() -> dict[str, type[Exception]]:
         "ProviderError": _FallbackProviderError,
         "CapabilityNotSupported": _FallbackCapabilityNotSupported,
         "PermissionDenied": _FallbackPermissionDenied,
+        "NotFound": _FallbackNotFound,
         "RateLimited": _FallbackRateLimited,
         "StaleState": _FallbackStaleState,
         "UnknownOutcome": _FallbackUnknownOutcome,
@@ -73,6 +78,7 @@ _errors = _load_errors()
 ProviderError: type[Exception] = _errors["ProviderError"]
 CapabilityNotSupported: type[Exception] = _errors["CapabilityNotSupported"]
 PermissionDenied: type[Exception] = _errors["PermissionDenied"]
+NotFound: type[Exception] = _errors["NotFound"]
 RateLimited: type[Exception] = _errors["RateLimited"]
 StaleState: type[Exception] = _errors["StaleState"]
 UnknownOutcome: type[Exception] = _errors["UnknownOutcome"]

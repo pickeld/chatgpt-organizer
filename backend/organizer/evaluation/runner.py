@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from ..classification.confidence_calibrator import METHODS, Calibrator, deactivate_all, log_loss
-from ..classification.results import result_from_row
+from ..classification.results import result_from_row, runner_up_probability
 from ..config import Settings
 from ..models import NO_MATCH, ClassificationResult
 from ..storage.db import Database, dumps, new_id, utcnow
@@ -102,7 +102,9 @@ def _items(rows: list[Labelled], cal: Calibrator | None) -> list[EvalItem]:
         raw = float(res.raw_score or 0.0)
         runner = _runner_raw(res)
         conf = cal.predict(raw) if cal is not None else raw
-        runner_conf = (cal.predict(runner) if cal is not None else runner) if runner is not None else None
+        # same basis as the live pipeline (classification.results.runner_up_probability)
+        runner_conf = ((runner_up_probability(conf, cal.predict(runner)) if cal is not None else runner)
+                       if runner is not None else None)
         out.append(EvalItem(
             conversation_id=lab.conversation_id,
             label=lab.label,

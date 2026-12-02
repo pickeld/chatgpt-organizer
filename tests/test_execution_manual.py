@@ -8,6 +8,7 @@ from _exec_helpers import (
     P3D,
     PRX,
     audit_actions,
+    gate_open,
     insert_name_proposal,
     insert_result,
     items,
@@ -26,7 +27,7 @@ def plan(seeded_db, settings):
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE", confidence=0.99)
     insert_result(seeded_db, "c-un-2", P3D, "AUTO_MOVE", confidence=0.97)
     insert_result(seeded_db, "c-un-3", PRX, "AUTO_MOVE", confidence=0.95)
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     return pid, {i["entity_id"]: i for i in items(seeded_db, pid)}
 
 
@@ -120,7 +121,7 @@ def test_partial_verification_marks_plan_partially_applied(seeded_db, plan):
 
 def test_rename_verified_when_name_matches(seeded_db, settings):
     insert_name_proposal(seeded_db, FIN, "Personal Finance & Investments")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     [it] = items(seeded_db, pid)
     mark_item(seeded_db, pid, it["id"], "marked_applied", actor="user:dana")
     snap = make_snapshot(seeded_db, {})

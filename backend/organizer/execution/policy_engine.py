@@ -90,6 +90,12 @@ def evaluate(
         reasons.append(f"independent verification {result.verification_status.value}")
     if not state.target_exists or not state.target_active:
         reasons.append("target project missing or inactive")
+    # Unknown sharing and unverified permissions yield REVIEW with reasons, not BLOCKED, on purpose. The export has
+    # no sharing information, so "unknown" is the default for every project until the user records it; mapping it
+    # to BLOCKED would empty the review queue and hide every suggestion. Spec §7 "block execution" is enforced at
+    # execution time instead, fail closed: eligible() requires target_shared is False, the planner never plans an
+    # auto-move into such a target, and the executor's destination check (executor.destination_blocker) refuses
+    # any automated write, including human-reviewed moves, unless the provider or the local record says private.
     if state.target_shared is None:
         reasons.append("target sharing status unknown")
     elif state.target_shared:

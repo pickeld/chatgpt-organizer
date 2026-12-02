@@ -14,6 +14,28 @@ NOTE = "pipeline: "
 ERROR_NOTE = NOTE + "classification failed"
 
 
+MEMBERSHIP_UNKNOWN_NOTE = NOTE + "current project membership is unknown in the source"
+
+
+def runner_up_probability(confidence: float, runner_calibrated: float | None) -> float | None:
+    """Calibrated probability that the runner-up is the right project, on a sound basis.
+
+    The calibrator models P(the *leader* is correct | raw score); passing the runner-up's raw score through it
+    answers a different question ("how often is a leader with this score right?"). With isotonic plateaus or a
+    steep Platt fit, leader and runner-up then get (nearly) the same value and the margin gate blocks confident,
+    well-separated results. The runner-up can only be right when the leader is wrong, so its probability is at
+    most ``1 - confidence``; the calibrated value of its own score is kept as a second upper bound. The spec's
+    margin ``calibrated_confidence - runner_up_confidence >= minimum_candidate_margin`` then compares two
+    probabilities of the same event space: it is ``>= 2 * confidence - 1`` at least, so a leader at the 0.90
+    auto-move threshold clears a 0.15 margin unless the margin is configured above 0.80, and below the threshold
+    the margin still reports a genuinely close runner-up (review reason). Uncalibrated (gate closed) results keep
+    raw scores for both, where the margin is the raw-score gap.
+    """
+    if runner_calibrated is None:
+        return None
+    return max(0.0, min(1.0 - confidence, float(runner_calibrated)))
+
+
 def is_error_result(result: ClassificationResult) -> bool:
     return any(r.startswith(ERROR_NOTE) for r in result.decision_reasons)
 

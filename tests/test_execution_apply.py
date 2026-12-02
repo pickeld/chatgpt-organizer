@@ -41,7 +41,7 @@ def plan(seeded_db, live):
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE", confidence=0.99)
     insert_result(seeded_db, "c-un-2", P3D, "AUTO_MOVE", confidence=0.97)
     insert_result(seeded_db, "c-un-3", PRX, "AUTO_MOVE", confidence=0.95)
-    return generate_plan(seeded_db, live, actor="system")
+    return generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)
 
 
 def _status(db, pid):
@@ -156,7 +156,7 @@ async def test_apply_success_journals_before_write(seeded_db, live, plan):
 async def test_rename_through_provider(seeded_db, live):
     set_sharing(seeded_db, FIN, "private")
     insert_name_proposal(seeded_db, FIN, "Personal Finance & Investments")
-    pid = generate_plan(seeded_db, live, actor="system")
+    pid = generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)
     prov = provider_from_db(seeded_db)
     rep = await apply_plan(seeded_db, live, pid, prov, actor="x", gate_status_fn=gate_open)
     assert rep["succeeded"] == 1
@@ -206,10 +206,12 @@ async def test_already_in_target_needs_no_write(seeded_db, live, plan):
     assert rep["already_satisfied"] == 1 and len(prov.writes) == 2
 
 
-@pytest.mark.parametrize("sharing,frag", [("shared", "shared"), ("unknown", "unknown")])
-async def test_destination_must_be_private_at_provider(seeded_db, live, plan, sharing, frag):
+async def test_destination_must_be_private_at_provider(seeded_db, live, plan):
+    # locally private, but the provider reports it shared: the provider wins (see test_execution_fixes for the
+    # unknown-at-provider fallback and the fail-closed cases)
+    frag = "shared"
     prov = provider_from_db(seeded_db)
-    prov.projects[FIN]["sharing_status"] = sharing
+    prov.projects[FIN]["sharing_status"] = "shared"
     rep = await apply_plan(seeded_db, live, plan, prov, actor="x", gate_status_fn=gate_open)
     assert rep["failed"] == 1
     item = next(i for i in items(seeded_db, plan) if i["entity_id"] == "c-un-1")
@@ -321,7 +323,7 @@ async def test_rerun_and_replan_make_zero_duplicate_operations(seeded_db, live, 
     await apply_plan(seeded_db, live, plan, prov, actor="x", gate_status_fn=gate_open)
     with pytest.raises(ExecutionRefused):  # applied plans are not re-run
         await apply_plan(seeded_db, live, plan, prov, actor="x", gate_status_fn=gate_open)
-    p2 = generate_plan(seeded_db, live, actor="system")
+    p2 = generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, p2) == []
     rep = await apply_plan(seeded_db, live, p2, prov, actor="x", gate_status_fn=gate_open)
     assert rep["processed"] == 0

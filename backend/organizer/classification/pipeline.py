@@ -11,9 +11,9 @@ conservative caps:
   verifier PASS is downgraded to UNSURE (so the result can reach review at most);
 - verification runs only for potential moves (leader is a project other than the current one).
 
-Incremental runs (``only_changed=True``): a conversation whose latest result has the same content hash and was
-produced under the same configuration fingerprint (project profile versions, names, models, weights) is not
-re-classified; its stored raw scores are re-calibrated and its decision re-evaluated against the current world
+Incremental runs (``only_changed=True``): a conversation whose latest result has the same content hash, was
+produced under the same configuration fingerprint (project profile versions, names, models, weights) and for the
+same membership (current project, membership known) is not re-classified; its stored raw scores are re-calibrated and its decision re-evaluated against the current world
 state (sharing status, gate, applied plan items), and a new result row is written only if that changed.
 
 Per-conversation errors never abort a run: the conversation gets a BLOCKED result explaining the failure (and is
@@ -48,7 +48,15 @@ from . import _data
 from .candidate_retrieval import RetrievalContext
 from .confidence_calibrator import Calibrator, load_active
 from .llm_classifier import ClassifierOutcome, classify_with_llm_detailed
-from .results import ERROR_NOTE, NOTE, latest_row, result_from_row, write_result
+from .results import (
+    ERROR_NOTE,
+    MEMBERSHIP_UNKNOWN_NOTE,
+    NOTE,
+    latest_row,
+    result_from_row,
+    runner_up_probability,
+    write_result,
+)
 from .scoring import HEURISTIC_FEATURES, combine, leader_and_runner_up, validate_weights
 from .verifier import VerificationOutcome, verify_detailed
 
@@ -163,6 +171,17 @@ def _already_applied(db: Database, conv_id: str, target: str | None) -> bool:
     return False
 
 
+def _same_membership(row: Any, live: Any) -> bool:
+    """The stored result was produced for the conversation's current membership (project and whether it is known).
+
+    Membership is not part of the content hash or the configuration fingerprint, but it changes the result: the
+    verifier only runs for potential moves, and a conversation already in a project needs review rather than an
+    automatic move. A conversation filed elsewhere since its last classification is therefore re-classified.
+    """
+    stored_unknown = any(r.startswith(MEMBERSHIP_UNKNOWN_NOTE) for r in loads(row["decision_reasons"], []) or [])
+    return row["current_project_id"] == live["current_project_id"] and stored_unknown == (not live["membership_known"])
+
+
 def _policy_state(db: Database, conv: _data.ConversationView, result: ClassificationResult,
                   content_available: bool) -> tuple[PolicyState, list[str]]:
     target = result.target_project_id
@@ -171,7 +190,7 @@ def _policy_state(db: Database, conv: _data.ConversationView, result: Classifica
     private = sharing == "private"
     notes: list[str] = []
     if not conv.membership_known:
-        notes.append(NOTE + "current project membership is unknown in the source")
+        notes.append(MEMBERSHIP_UNKNOWN_NOTE)
     current_hash = db.scalar("SELECT content_hash FROM conversations WHERE id = ?", (conv.id,))
     state = PolicyState(
         target_exists=prow is not None,
@@ -189,10 +208,14 @@ def _policy_state(db: Database, conv: _data.ConversationView, result: Classifica
 
 def _calibrate(env: _RunEnv, raw: float | None, runner_raw: float | None
                ) -> tuple[float | None, float | None, str | None]:
-    """(calibrated confidence, runner-up confidence on the same basis, calibrator id)."""
+    """(calibrated confidence, runner-up confidence on the same basis, calibrator id).
+
+    The runner-up's calibrated probability is bounded by ``1 - confidence`` (see
+    ``results.runner_up_probability``); without a calibrator both stay raw scores.
+    """
     if env.gate_open and env.calibrator is not None and raw is not None:
         conf = env.calibrator.predict(raw)
-        runner = env.calibrator.predict(runner_raw) if runner_raw is not None else None
+        runner = runner_up_probability(conf, env.calibrator.predict(runner_raw) if runner_raw is not None else None)
         return conf, runner, env.calibrator.id
     return None, runner_raw, None
 
@@ -357,6 +380,7 @@ def _refresh(env: _RunEnv, run_id: str, row: Any) -> str:
     conf, runner_conf, cal_id = _calibrate(env, old.raw_score, runner.combined_score if runner else None)
     new = old.model_copy(deep=True)
     new.id = None
+    new.current_project_id = conv.current_project_id  # decide against the live membership, never a stale copy
     new.calibrated_confidence, new.runner_up_confidence, new.calibrator_id = conf, runner_conf, cal_id
     notes = [r for r in old.decision_reasons if r.startswith(NOTE) and "membership is unknown" not in r]
     new = _decide(env, conv, new, _content_available(env.db, conv.id), notes)
@@ -423,8 +447,10 @@ async def classify_conversations(
         refresh: list[Any] = []
         for cid in ids:
             row = latest_row(db, cid) if only_changed else None
-            conv_hash = db.scalar("SELECT content_hash FROM conversations WHERE id = ?", (cid,))
-            if row is not None and row["content_hash"] == conv_hash and row["run_id"]:
+            live = db.one("SELECT content_hash, current_project_id, membership_known FROM conversations WHERE id = ?",
+                          (cid,))
+            conv_hash = live["content_hash"] if live is not None else None
+            if row is not None and row["content_hash"] == conv_hash and row["run_id"] and _same_membership(row, live):
                 if row["run_id"] not in run_fp:
                     st = loads(db.scalar("SELECT stats FROM classification_runs WHERE id = ?", (row["run_id"],)),
                                {}) or {}

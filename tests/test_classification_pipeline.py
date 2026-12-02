@@ -400,3 +400,47 @@ def test_failed_run_is_recorded(seeded_db, settings):
     with pytest.raises(RuntimeError):
         run_classification(seeded_db, settings, None, Broken())
     assert seeded_db.scalar("SELECT status FROM classification_runs") == "failed"
+
+
+async def test_manual_move_is_not_hidden_by_the_incremental_refresh(rich, settings):
+    """Review #19/#8: a chat filed by hand after an AUTO_MOVE must not keep the stale AUTO_MOVE (no profile rebuild
+    in between, so the configuration fingerprint is unchanged) and must not be planned out of the user's project."""
+    from _classification_support import R_CAR
+    from organizer.execution.planner import generate_plan
+
+    db, truth = rich
+    open_gate(db)
+    set_all_private(db)
+    llm = RecordingLLM(oracle_handler(truth))
+    await classify_conversations(db, settings, llm, HashingEmbedder())
+    assert latest_result(db, "u-prn").decision == Decision.AUTO_MOVE
+    with db.tx() as c:  # the user filed it in "car" by hand; the next import saw that (content unchanged)
+        c.execute("UPDATE conversations SET current_project_id = ?, membership_known = 1 WHERE id = 'u-prn'",
+                  (R_CAR,))
+    run_id = await classify_conversations(db, settings, llm, HashingEmbedder())
+    r = latest_result(db, "u-prn")
+    assert r.current_project_id == R_CAR and r.decision != Decision.AUTO_MOVE
+    assert _run_stats(db, run_id)[1]["classified"] == 1  # re-classified for the new membership, not refreshed
+    pid = generate_plan(db, settings, actor="system")
+    assert db.scalar("SELECT COUNT(*) FROM plan_items WHERE plan_id = ? AND entity_id = 'u-prn'", (pid,)) == 0
+
+
+async def test_refresh_decides_against_live_membership(rich, settings):
+    from _classification_support import R_CAR
+    from organizer.classification.pipeline import _refresh, _RunEnv
+    from organizer.classification.results import latest_row
+
+    db, truth = rich
+    open_gate(db)
+    set_all_private(db)
+    await classify_conversations(db, settings, RecordingLLM(oracle_handler(truth)), HashingEmbedder())
+    with db.tx() as c:
+        c.execute("UPDATE conversations SET current_project_id = ?, membership_known = 1 WHERE id = 'u-prn'",
+                  (R_CAR,))
+    from collections import Counter
+
+    from organizer.classification.confidence_calibrator import load_active
+    env = _RunEnv(db, settings, None, {}, True, load_active(db), "m", {"decisions": Counter()})
+    assert _refresh(env, None, latest_row(db, "u-prn")) == "refreshed"
+    r = latest_result(db, "u-prn")
+    assert r.current_project_id == R_CAR and r.decision == Decision.REVIEW
