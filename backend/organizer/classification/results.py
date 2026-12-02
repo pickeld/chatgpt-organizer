@@ -1,0 +1,98 @@
+"""Reading and writing `classification_results` rows as `models.ClassificationResult`."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from ..models import NO_MATCH, Candidate, ClassificationResult, Decision, Evidence, VerificationStatus
+from ..storage.db import Database, dumps, loads, new_id, utcnow
+
+# Reasons the classification pipeline adds next to the policy engine's own start with NOTE; a result written
+# because classification itself failed starts with ERROR_NOTE (such results are retried on the next run).
+NOTE = "pipeline: "
+ERROR_NOTE = NOTE + "classification failed"
+
+
+def is_error_result(result: ClassificationResult) -> bool:
+    return any(r.startswith(ERROR_NOTE) for r in result.decision_reasons)
+
+
+def result_from_row(r: sqlite3.Row) -> ClassificationResult:
+    return ClassificationResult(
+        id=r["id"],
+        conversation_id=r["conversation_id"],
+        current_project_id=r["current_project_id"],
+        target_project_id=r["target_project_id"],
+        raw_score=r["raw_score"],
+        calibrated_confidence=r["confidence"],
+        runner_up_project_id=r["runner_up_project_id"],
+        runner_up_confidence=r["runner_up_confidence"],
+        candidates=[Candidate.model_validate(c) for c in loads(r["candidates"], []) or []],
+        verification_status=VerificationStatus(r["verification_status"]),
+        verifier_notes=r["verifier_notes"] or "",
+        evidence=[Evidence.model_validate(e) for e in loads(r["evidence"], []) or []],
+        contradictions=list(loads(r["contradictions"], []) or []),
+        reasoning_summary=r["reasoning_summary"] or "",
+        decision=Decision(r["decision"]),
+        decision_reasons=list(loads(r["decision_reasons"], []) or []),
+        profile_version=r["profile_version"],
+        model_version=r["model_version"] or "",
+        calibrator_id=r["calibrator_id"],
+        content_hash=r["content_hash"],
+    )
+
+
+def latest_row(db: Database, conv_id: str) -> sqlite3.Row | None:
+    return db.one(
+        "SELECT * FROM classification_results WHERE conversation_id = ? AND is_latest = 1 "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (conv_id,),
+    )
+
+
+def latest_result(db: Database, conv_id: str) -> ClassificationResult | None:
+    r = latest_row(db, conv_id)
+    return None if r is None else result_from_row(r)
+
+
+def write_result(db: Database, run_id: str | None, result: ClassificationResult) -> str:
+    """Insert `result` as the conversation's latest result (older ones get is_latest = 0); sets and returns its
+    new id. A NO_MATCH runner-up is stored as the literal ``"NO_MATCH"`` in ``runner_up_project_id``."""
+    rid = new_id("res")
+    leader = next((c for c in result.candidates
+                   if c.project_id == (result.target_project_id or NO_MATCH)), None)
+    row: dict[str, Any] = {
+        "id": rid,
+        "run_id": run_id,
+        "conversation_id": result.conversation_id,
+        "current_project_id": result.current_project_id,
+        "target_project_id": result.target_project_id,
+        "raw_score": result.raw_score,
+        "confidence": result.calibrated_confidence,
+        "runner_up_project_id": result.runner_up_project_id,
+        "runner_up_confidence": result.runner_up_confidence,
+        "candidates": dumps([c.model_dump() for c in result.candidates]),
+        "features": dumps(leader.features if leader else {}),
+        "evidence": dumps([e.model_dump() for e in result.evidence]),
+        "contradictions": dumps(result.contradictions),
+        "reasoning_summary": result.reasoning_summary,
+        "verification_status": result.verification_status.value,
+        "verifier_notes": result.verifier_notes,
+        "decision": result.decision.value,
+        "decision_reasons": dumps(result.decision_reasons),
+        "model_version": result.model_version,
+        "profile_version": result.profile_version,
+        "calibrator_id": result.calibrator_id,
+        "content_hash": result.content_hash,
+        "is_latest": 1,
+        "created_at": utcnow(),
+    }
+    cols = ", ".join(row)
+    with db.tx() as c:
+        c.execute("UPDATE classification_results SET is_latest = 0 WHERE conversation_id = ? AND is_latest = 1",
+                  (result.conversation_id,))
+        c.execute(f"INSERT INTO classification_results ({cols}) VALUES ({', '.join('?' * len(row))})",  # noqa: S608
+                  tuple(row.values()))
+    result.id = rid
+    return rid
