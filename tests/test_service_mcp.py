@@ -61,6 +61,14 @@ def test_mcp_http_initialize_and_list_tools(mcp_settings):
         assert EXPECTED_TOOLS <= names
 
 
+def test_mcp_trailing_slash_url_works(mcp_settings):
+    auth = {**ACCEPT, "Authorization": f"Bearer {TOKEN}"}
+    with TestClient(create_app(mcp_settings)) as c:
+        assert c.post("/mcp/", json=INIT, headers=ACCEPT).status_code == 401
+        r = c.post("/mcp/", json=INIT, headers=auth)
+        assert r.status_code == 200, r.text
+
+
 def test_mcp_host_allowlist(mcp_settings):
     mcp_settings.mcp_allowed_hosts = ["localhost:*"]
     with TestClient(create_app(mcp_settings)) as c:
