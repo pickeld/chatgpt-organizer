@@ -77,3 +77,34 @@ def test_review_quit(tmp_path):
 
 def test_mcp_requires_stdio_flag(tmp_path):
     assert runner.invoke(app, [*base_args(tmp_path), "mcp"]).exit_code == 2
+
+
+def test_import_refuses_while_another_import_runs(tmp_path):
+    import subprocess
+    import sys
+
+    s = seeded_settings(tmp_path)
+    args = ["--config", str(tmp_path / "missing.yaml"), "--data-dir", str(s.data_dir)]
+    export = tmp_path / "conversations.json"
+    export.write_text("[]", encoding="utf-8")
+    code = ("import fcntl, sys\n"
+            "f = open(sys.argv[1], 'a+'); fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+            "print('locked', flush=True); sys.stdin.read()\n")
+    holder = subprocess.Popen([sys.executable, "-c", code, f"{s.db_path}.import-lock"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)  # e.g. the server's import job
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        r = runner.invoke(app, [*args, "import", "--export", str(export), "--no-pipeline", "--json"])
+        assert r.exit_code == 1 and "already running" in r.output
+    finally:
+        holder.stdin.close()
+        holder.wait(5)
+    r = runner.invoke(app, [*args, "import", "--export", str(export), "--no-pipeline", "--json"])
+    assert r.exit_code == 0, r.output
+
+
+def test_import_reports_a_bad_export(tmp_path):
+    export = tmp_path / "conversations.json"
+    export.write_text('[{"id": "a", "mapping": ', encoding="utf-8")
+    r = runner.invoke(app, [*base_args(tmp_path), "import", "--export", str(export), "--no-pipeline"])
+    assert r.exit_code == 1 and "malformed" in r.output

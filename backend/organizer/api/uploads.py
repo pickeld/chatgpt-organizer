@@ -6,6 +6,7 @@ taken from its first bytes (zip or JSON), and only a sanitised copy of the origi
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from fastapi import HTTPException, Request
 from python_multipart.multipart import MultipartParser, parse_options_header
 
 MAX_FIELD_BYTES = 64 * 1024
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -134,3 +136,23 @@ async def receive_upload(request: Request, dest_dir: Path, *, max_bytes: int, fi
         tmp.unlink(missing_ok=True)
         raise HTTPException(400, f"malformed upload ({type(e).__name__})") from e
     return SavedUpload(path=final, display_name=safe_display_name(str(state["name"] or "")), size=size, kind=kind)
+
+
+def sweep_uploads(dest_dir: Path, *, older_than: float) -> int:
+    """Delete regular files in `dest_dir` last modified before `older_than` (epoch seconds). Returns the count.
+
+    Run at startup: an upload belongs to one request or one job of the process that received it, so files a
+    previous process left behind (a failed, interrupted or never-run import, a half-written `.part`) are
+    orphans holding a full copy of private chat history.
+    """
+    if not dest_dir.is_dir():
+        return 0
+    removed = 0
+    for p in dest_dir.iterdir():
+        try:
+            if p.is_file() and not p.is_symlink() and p.stat().st_mtime < older_than:
+                p.unlink()
+                removed += 1
+        except OSError:
+            log.warning("could not delete a leftover upload", exc_info=True)
+    return removed
