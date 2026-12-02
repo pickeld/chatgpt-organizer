@@ -5,6 +5,7 @@ Secrets (API keys, password hash, session secret) only ever come from the enviro
 
 from __future__ import annotations
 
+import base64
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -208,6 +209,9 @@ def load_settings(config_path: str | os.PathLike[str] | None = None) -> Settings
         raw = yaml.safe_load(path.read_text()) or {}
     for env, dotted in _ENV_MAP.items():
         v = _read_file_env(env)
+        if v is not None and v.startswith("b64:"):
+            # docker compose interpolates `$` in env files; argon2 hashes are passed base64-encoded.
+            v = base64.b64decode(v[4:]).decode()
         if v is not None:
             if v.lower() in ("true", "false"):
                 _set_path(raw, dotted, v.lower() == "true")
