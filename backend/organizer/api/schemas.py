@@ -214,7 +214,7 @@ class ProjectRow(Out):
     purpose: str | None
     primary_topics: list[str]
     aliases: list[str]
-    deep_link: str
+    deep_link: str | None = None
 
 
 class ConvRow(Out):

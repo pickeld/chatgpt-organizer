@@ -68,7 +68,8 @@ def test_projects_list_and_detail(client):
     assert fin["conversation_count"] == 3 and fin["purpose"] == "Personal finance" and fin["primary_topics"] == ["RSU", "tax"]
     assert fin["suggested_name"] == "Personal Finance & Investments"
     assert rows[EMPTY]["is_empty"] and rows[HOME]["name_known"] is False
-    assert fin["deep_link"].startswith("https://chatgpt.com/")
+    # no slug known -> no guessed project URL (execution.deep_links never guesses slugs)
+    assert fin["deep_link"] is None or fin["deep_link"].startswith("https://chatgpt.com/")
     d = client.get(f"/api/projects/{FIN}").json()
     assert [c["id"] for c in d["representative"]] == ["c-fin-1"] and [c["id"] for c in d["outliers"]] == ["c-fin-3"]
     assert d["name_proposal"]["proposed_name"] == "Personal Finance & Investments"
@@ -159,7 +160,7 @@ def test_plans_detail_and_export(client):
     d = client.get("/api/plans/plan-1").json()
     move, rename = d["items"]
     assert move["entity_title"] == "Stock options question" and move["to_name"] == "Finance"
-    assert move["from_name"] is None and move["deep_link"].endswith("c-un-1") and move["project_deep_link"]
+    assert move["from_name"] is None and move["deep_link"].endswith("c-un-1") and move["project_deep_link"] is None
     assert rename["from_name"] == "Finance" and rename["to_name"] == "Personal Finance & Investments"
     r = client.get("/api/plans/plan-1/export", params={"format": "csv"})
     assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]

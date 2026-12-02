@@ -10,8 +10,11 @@ subclasses that the API maps to HTTP status codes (the CLI and MCP turn them int
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import csv
 import importlib
+import inspect
 import io
 import json
 import logging
@@ -266,14 +269,26 @@ def conversation_link(conv_id: str) -> str:
     return f"https://chatgpt.com/c/{conv_id}"
 
 
-def project_link(project_id: str, name: str | None) -> str:
+def project_link(project_id: str, slug: str | None) -> str | None:
+    """Project page URL, only when the real slug is known (from a user-supplied project URL); never guessed."""
     mod = _deep_links_module()
     if mod is not None:
         try:
-            return str(mod.project_link(project_id, name))
+            link = mod.project_link(project_id, None, slug=slug)
+            return str(link) if link else None
         except Exception:  # noqa: BLE001
             log.debug("deep_links.project_link failed", exc_info=True)
-    return f"https://chatgpt.com/g/{project_id}/project"
+    return f"https://chatgpt.com/g/{project_id}-{slug}/project" if slug else None
+
+
+def _slug_of(metadata_json: str | None) -> str | None:
+    meta = loads(metadata_json, {}) or {}
+    slug = meta.get("url_slug") or meta.get("slug")
+    return slug if isinstance(slug, str) and slug else None
+
+
+def _project_slugs(db: Database) -> dict[str, str | None]:
+    return {r["id"]: _slug_of(r["metadata"]) for r in db.query("SELECT id, metadata FROM projects")}
 
 
 def _project_names(db: Database) -> dict[str, str]:
@@ -559,7 +574,7 @@ def _project_row(r: sqlite3.Row, aliases: list[str], proposal_name: str | None) 
         "purpose": prof.get("purpose"),
         "primary_topics": list(prof.get("primary_topics") or []),
         "aliases": aliases,
-        "deep_link": project_link(r["id"], r["current_name"] if r["name_known"] else None),
+        "deep_link": project_link(r["id"], _slug_of(r["metadata"])),
     }
 
 
@@ -1010,7 +1025,8 @@ def _require_plan(db: Database, plan_id: str) -> sqlite3.Row:
     return r
 
 
-def _plan_item_row(r: sqlite3.Row, names: dict[str, str], titles: dict[str, str | None]) -> dict[str, Any]:
+def _plan_item_row(r: sqlite3.Row, names: dict[str, str], titles: dict[str, str | None],
+                   slugs: dict[str, str | None] | None = None) -> dict[str, Any]:
     if r["kind"] == "move":
         entity_title = titles.get(r["entity_id"])
         from_name = names.get(r["from_value"] or "") if r["from_value"] else None
@@ -1040,7 +1056,7 @@ def _plan_item_row(r: sqlite3.Row, names: dict[str, str], titles: dict[str, str 
         "entity_title": entity_title,
         "from_name": from_name,
         "to_name": to_name,
-        "project_deep_link": project_link(target, names.get(target)) if target else None,
+        "project_deep_link": project_link(target, (slugs or {}).get(target)) if target else None,
     }
 
 
@@ -1059,7 +1075,8 @@ def _plan_items(db: Database, plan_id: str, item_id: str | None = None) -> list[
         for t in db.query(f"SELECT id, title FROM conversations WHERE id IN ({','.join('?' * len(chunk))})",  # noqa: S608
                           chunk):
             titles[t["id"]] = t["title"]
-    return [_plan_item_row(r, names, titles) for r in rows]
+    slugs = _project_slugs(db)
+    return [_plan_item_row(r, names, titles, slugs) for r in rows]
 
 
 def plan_detail(db: Database, plan_id: str) -> dict[str, Any]:
@@ -1141,6 +1158,18 @@ def _md_escape(s: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", s.replace("\n", " "))
 
 
+def await_result(value: Any) -> Any:
+    """Run a coroutine to completion from sync code, also when called inside a running event loop."""
+    if not inspect.isawaitable(value):
+        return value
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(value)  # type: ignore[arg-type]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, value).result()  # type: ignore[arg-type]
+
+
 def apply_plan(db: Database, settings: Settings, plan_id: str, *, actor: str) -> dict[str, Any]:
     """The ONLY apply path (API, CLI, MCP): executor + provider + policy engine. Raises Refused."""
     _require_plan(db, plan_id)
@@ -1153,7 +1182,7 @@ def apply_plan(db: Database, settings: Settings, plan_id: str, *, actor: str) ->
         raise Refused("plan cannot be applied", reasons) from e
     provider = provider_mod.get_write_provider(settings)
     try:
-        result = executor.apply_plan(db, settings, plan_id, provider, actor=actor)
+        result = await_result(executor.apply_plan(db, settings, plan_id, provider, actor=actor))
     except Exception as e:
         reasons = getattr(e, "reasons", None)
         if reasons is not None:
@@ -1211,7 +1240,7 @@ def rollback(db: Database, settings: Settings, operation_id: str, *, actor: str)
         raise Refused("rollback unavailable", [f"organizer.{e.module} is not installed"]) from e
     provider = provider_mod.get_write_provider(settings)
     try:
-        rb.rollback_operation(db, settings, operation_id, provider, actor=actor)
+        res = as_dict(await_result(rb.rollback_operation(db, settings, operation_id, provider, actor=actor)))
     except Exception as e:
         reasons = getattr(e, "reasons", None)
         if reasons is not None or isinstance(e, ValueError | LookupError | PermissionError | NotImplementedError):
@@ -1219,7 +1248,12 @@ def rollback(db: Database, settings: Settings, operation_id: str, *, actor: str)
             db.audit(actor, "operation.rollback_refused", "operation", operation_id, {"reasons": rs})
             raise Refused("rollback refused", rs) from e
         raise
-    return get_operation(db, operation_id)
+    if res.get("status") in ("conflict", "failed", "unknown"):
+        detail = res.get("error") or (res.get("conflict") or {}).get("reason") or res["status"]
+        raise Refused(f"rollback {res['status']}", [str(detail)])
+    out = get_operation(db, operation_id)
+    out["rollback"] = {k: res.get(k) for k in ("status", "instruction")}
+    return out
 
 
 def list_audit(db: Database, *, limit: int = 50, offset: int = 0, action: str | None = None) -> dict[str, Any]:
