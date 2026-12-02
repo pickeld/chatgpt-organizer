@@ -141,13 +141,14 @@ class RetrievalContext:
         for batch in _data.chunked(todo, 256):
             views = {i: v for i in batch if (v := _data.load_conversation(self.db, i)) is not None}
             stored = _data.read_vectors(self.db, "conversation", model, list(views))
+            doc_hashes = _indexing_doc_hashes(self.db, list(views))
             msgs = {i: _data.active_messages(self.db, i) for i in views}
             vecs: dict[str, np.ndarray] = {}
             to_embed: list[str] = []
             for i, v in views.items():
                 hit = stored.get(i)
                 dim_ok = hit is not None and (not self.embedder.dim or hit[0].shape[0] == self.embedder.dim)
-                if hit is not None and dim_ok and hit[1] == v.content_hash:
+                if hit is not None and dim_ok and hit[1] in (v.content_hash, doc_hashes.get(i)):
                     vecs[i] = hit[0]
                 else:
                     to_embed.append(i)
@@ -443,3 +444,12 @@ def retrieve_candidates(
 
 
 __all__ = ["DEFAULT_K", "ProjectInfo", "RetrievalContext", "retrieve_candidates"]
+
+
+def _indexing_doc_hashes(db: Database, ids: list[str]) -> dict[str, str]:
+    """Hashes under which indexing.vector_store stored current conversation vectors (content + analysis)."""
+    try:
+        from ..indexing.vector_store import _conversation_rows, document_hash
+    except ImportError:  # indexing not installed: only content-hash matches count
+        return {}
+    return {r["id"]: document_hash(r) for r in _conversation_rows(db, ids)}
