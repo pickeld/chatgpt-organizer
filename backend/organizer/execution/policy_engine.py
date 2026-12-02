@@ -7,16 +7,28 @@ No model output can bypass it: it re-derives everything from numbers and facts.
 from __future__ import annotations
 
 from ..config import ClassificationCfg
-from ..models import ClassificationResult, Decision, PolicyDecision, PolicyState, VerificationStatus
+from ..models import NO_MATCH, ClassificationResult, Decision, PolicyDecision, PolicyState, VerificationStatus
+
+# Thresholds are inclusive (spec: ">= 0.90", ">= 0.15"). Differences of floats are not exact
+# (0.95 - 0.80 == 0.1499999999999999), so comparisons allow this much rounding error.
+_EPS = 1e-9
+
+
+def _ge(value: float, threshold: float) -> bool:
+    return value >= threshold - _EPS
+
+
+def _is_no_match(target: str | None) -> bool:
+    return target is None or target == NO_MATCH
 
 
 def eligible(result: ClassificationResult, state: PolicyState, policy: ClassificationCfg) -> bool:
     """Literal translation of the spec's `eligible()`; every AUTO_MOVE gate."""
     return (
-        result.target_project_id is not None
+        not _is_no_match(result.target_project_id)
         and result.calibrated_confidence is not None
-        and result.calibrated_confidence >= policy.auto_move_threshold
-        and result.calibrated_confidence - (result.runner_up_confidence or 0.0) >= policy.minimum_candidate_margin
+        and _ge(result.calibrated_confidence, policy.auto_move_threshold)
+        and _ge(result.calibrated_confidence - (result.runner_up_confidence or 0.0), policy.minimum_candidate_margin)
         and result.verification_status == VerificationStatus.PASS
         and state.target_exists
         and state.target_active
@@ -51,7 +63,7 @@ def evaluate(
         return PolicyDecision(decision=Decision.BLOCKED, eligible=False, reasons=["snapshot is stale; re-import"])
 
     # No match / abstain.
-    if result.target_project_id is None:
+    if _is_no_match(result.target_project_id):
         return PolicyDecision(decision=Decision.NO_MATCH, eligible=False, reasons=["best candidate is NO_MATCH"])
 
     # Existing correct assignment: no operation.
@@ -59,7 +71,7 @@ def evaluate(
         return PolicyDecision(decision=Decision.ALREADY_CORRECT, eligible=False,
                               reasons=["already in the predicted project"])
 
-    if score is None or score < policy.review_threshold:
+    if score is None or not _ge(score, policy.review_threshold):
         return PolicyDecision(
             decision=Decision.NO_CHANGE,
             eligible=False,
@@ -69,10 +81,10 @@ def evaluate(
     # Gate checks, collected so the UI can explain exactly why something is not eligible.
     if not calibration_ready or conf is None:
         reasons.append("calibration not validated: live auto-move disabled until the release gate passes")
-    elif conf < policy.auto_move_threshold:
+    elif not _ge(conf, policy.auto_move_threshold):
         reasons.append(f"calibrated confidence {conf:.2f} < {policy.auto_move_threshold:.2f}")
     margin = (score or 0.0) - (result.runner_up_confidence or 0.0)
-    if margin < policy.minimum_candidate_margin:
+    if not _ge(margin, policy.minimum_candidate_margin):
         reasons.append(f"margin {margin:.2f} over runner-up < {policy.minimum_candidate_margin:.2f}")
     if result.verification_status != VerificationStatus.PASS:
         reasons.append(f"independent verification {result.verification_status.value}")
