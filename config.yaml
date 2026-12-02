@@ -1,0 +1,64 @@
+# ChatGPT Organizer configuration (spec §14).
+# Secrets never go in this file: use environment variables (see .env.example).
+organizer:
+  language: [he, en]
+  classification:
+    auto_move_threshold: 0.90      # hard minimum (user requirement)
+    review_threshold: 0.70
+    minimum_candidate_margin: 0.15
+    independent_verification: true
+    allow_no_match: true
+    top_k_candidates: 5
+  project_management:
+    auto_rename: true
+    rename_threshold: 0.95
+    auto_create: false
+    auto_merge: false
+    auto_delete: false
+    preserve_aliases: true
+  conversations:
+    scan_existing_projects: true
+    scan_unassigned: true
+    reclassify_existing: true
+    auto_move: true
+    auto_delete: false
+    auto_archive: false
+    modify_shared_projects: false
+  execution:
+    dry_run: true
+    require_authorized_adapter: true
+    max_operations_per_batch: 25
+    verify_after_operation: true
+    stop_on_unexpected_error: true
+    rollback_enabled: true
+  sync:
+    incremental: true
+    interval_minutes: 60
+  privacy:
+    store_credentials: false
+    redact_sensitive_data: true
+    local_processing_preferred: true
+  calibration:
+    # Live auto-move stays disabled unless the held-out evaluation passes these gates (spec §17).
+    min_heldout_labels: 200
+    max_ece: 0.05
+    min_auto_move_precision: 0.98
+  llm:
+    # Cloud model through the owner's existing gateway (OpenRouter, OpenAI-compatible), with redaction.
+    # provider: openai_compatible | ollama | fake.  The API key only comes from ORGANIZER_LLM_API_KEY(_FILE).
+    # Without a key the pipeline runs in offline heuristic mode and says so in the UI.
+    provider: openai_compatible
+    base_url: https://openrouter.ai/api/v1
+    chat_model: openai/gpt-4.1-mini
+    verifier_model: google/gemini-3.5-flash-lite   # a different model family for independent verification
+    timeout_seconds: 90
+    max_concurrency: 4
+  embeddings:
+    # provider: openai_compatible | ollama | fastembed | hashing
+    # Default matches the owner's other services (text-embedding-3-large @1024 via OpenRouter).
+    # Without a key it falls back to local fastembed (multilingual-e5-large), then to hashing.
+    provider: openai_compatible
+    base_url: https://openrouter.ai/api/v1
+    model: openai/text-embedding-3-large
+    dimensions: 1024
+    local_fallback_model: intfloat/multilingual-e5-large
