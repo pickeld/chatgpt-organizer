@@ -1,0 +1,190 @@
+"""Background job runner: one worker thread draining a FIFO queue; state persisted in the `jobs` table.
+
+One worker means only one pipeline-type job (import, pipeline, sync, evaluation) runs at a time; the others wait
+in the queue. A failing job is recorded as `failed` and the worker keeps going. On start, jobs left `running`
+or `queued` by a previous process are marked failed (interrupted).
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from ..services import job_dict
+from ..storage.db import Database, dumps, new_id, utcnow
+
+log = logging.getLogger(__name__)
+
+JobFn = Callable[["JobContext"], dict[str, Any] | None]
+_STOP = object()
+
+
+class JobContext:
+    """Handed to a job function: progress reporting (throttled DB writes) and the job id."""
+
+    _MIN_INTERVAL = 0.5
+
+    def __init__(self, db: Database, job_id: str):
+        self.db = db
+        self.job_id = job_id
+        self._last = 0.0
+        self._stage: str | None = None
+
+    def set_stage(self, stage: str) -> None:
+        self._stage = stage
+        self._write(None, None, force=True)
+
+    def progress(self, fraction: float, message: str = "") -> None:
+        """`Callable[[float, str], None]`: the progress contract every module accepts."""
+        self._write(max(0.0, min(1.0, float(fraction))), message[:500] if message else None,
+                    force=fraction >= 1.0)
+
+    def _write(self, fraction: float | None, message: str | None, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last < self._MIN_INTERVAL:
+            return
+        self._last = now
+        sets, params = ["stage = COALESCE(?, stage)"], [self._stage]
+        if fraction is not None:
+            sets.append("progress = ?")
+            params.append(fraction)  # type: ignore[arg-type]
+        if message is not None:
+            sets.append("message = ?")
+            params.append(message)
+        try:
+            with self.db.tx() as c:
+                c.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", (*params, self.job_id))  # noqa: S608
+        except Exception:  # noqa: BLE001 - progress is best effort
+            log.debug("job progress write failed", exc_info=True)
+
+
+@dataclass
+class _Queued:
+    job_id: str
+    kind: str
+    fn: JobFn
+
+
+class JobRunner:
+    def __init__(self, db: Database):
+        self.db = db
+        self._q: queue.Queue[Any] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._current: str | None = None
+
+    # -- lifecycle ----------------------------------------------------------
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self.recover_stale()
+            self._thread = threading.Thread(target=self._loop, name="organizer-jobs", daemon=True)
+            self._thread.start()
+
+    def recover_stale(self) -> int:
+        """Mark jobs a previous process left running/queued as failed (they cannot resume)."""
+        with self.db.tx() as c:
+            cur = c.execute(
+                "UPDATE jobs SET status = 'failed', finished_at = ?, error = COALESCE(error, ?) "
+                "WHERE status IN ('running', 'queued')",
+                (utcnow(), "interrupted: the server stopped before the job finished"),
+            )
+            n = cur.rowcount
+        if n:
+            log.warning("marked interrupted jobs as failed", extra={"count": n})
+        return n
+
+    def stop(self, timeout: float = 10.0) -> None:
+        t = self._thread
+        if t is None:
+            return
+        self._q.put(_STOP)
+        t.join(timeout)
+        self._thread = None
+
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    # -- api ----------------------------------------------------------------
+    def submit(self, kind: str, fn: JobFn, *, dedupe: bool = False, message: str = "queued") -> str:
+        """Queue a job; returns its id. With `dedupe`, an already queued/running job of `kind` is reused."""
+        with self._lock:
+            if dedupe:
+                existing = self.db.scalar(
+                    "SELECT id FROM jobs WHERE kind = ? AND status IN ('queued', 'running') "
+                    "ORDER BY created_at LIMIT 1", (kind,))
+                if existing:
+                    return str(existing)
+            job_id = new_id("job")
+            with self.db.tx() as c:
+                c.execute("INSERT INTO jobs (id, kind, status, progress, message, created_at) "
+                          "VALUES (?,?,?,?,?,?)", (job_id, kind, "queued", 0.0, message, utcnow()))
+            self._q.put(_Queued(job_id, kind, fn))
+        if not self.running:
+            self.start()
+        return job_id
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        r = self.db.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        return None if r is None else job_dict(r)
+
+    def wait(self, job_id: str, timeout: float = 30.0) -> dict[str, Any]:
+        """Block until the job finishes (tests and the CLI)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            j = self.get(job_id)
+            if j and j["status"] in ("succeeded", "failed"):
+                return j
+            time.sleep(0.05)
+        raise TimeoutError(f"job {job_id} did not finish within {timeout}s")
+
+    @property
+    def current_job(self) -> str | None:
+        return self._current
+
+    # -- worker -------------------------------------------------------------
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is _STOP:
+                return
+            self._run(item)
+
+    def _run(self, item: _Queued) -> None:
+        self._current = item.job_id
+        ctx = JobContext(self.db, item.job_id)
+        started = time.monotonic()
+        try:
+            with self.db.tx() as c:
+                c.execute("UPDATE jobs SET status = 'running', started_at = ?, message = ? WHERE id = ?",
+                          (utcnow(), "running", item.job_id))
+            log.info("job started", extra={"job_id": item.job_id, "kind": item.kind})
+            result = item.fn(ctx) or {}
+            with self.db.tx() as c:
+                c.execute("UPDATE jobs SET status = 'succeeded', progress = 1.0, finished_at = ?, message = ?, "
+                          "result = ? WHERE id = ?", (utcnow(), "done", dumps(result), item.job_id))
+            log.info("job succeeded", extra={"job_id": item.job_id, "kind": item.kind,
+                                             "seconds": round(time.monotonic() - started, 2)})
+        except BaseException as e:  # noqa: BLE001 - the worker must survive every job failure
+            err = f"{type(e).__name__}: {str(e)[:1000]}"
+            partial = getattr(e, "partial", None)
+            try:
+                with self.db.tx() as c:
+                    c.execute("UPDATE jobs SET status = 'failed', finished_at = ?, error = ?, message = ?, "
+                              "result = COALESCE(?, result) WHERE id = ?",
+                              (utcnow(), err, "failed", dumps({"partial": partial}) if partial else None,
+                               item.job_id))
+            except Exception:  # noqa: BLE001
+                log.exception("could not record job failure")
+            log.error("job failed", extra={"job_id": item.job_id, "kind": item.kind, "error_type": type(e).__name__})
+            if isinstance(e, KeyboardInterrupt | SystemExit):
+                raise
+        finally:
+            self._current = None
