@@ -1,0 +1,17 @@
+import type { Api } from "./api";
+import { createHttpApi } from "./client";
+
+export type { Api } from "./api";
+export { ApiError, errorMessage, isApiError } from "./errors";
+
+/** True when the app runs against the in-memory mock (VITE_MOCK=1). Constant-folded at build time. */
+export const MOCK_MODE = import.meta.env.VITE_MOCK === "1" || import.meta.env.VITE_MOCK === "true";
+
+/** The API for this build. The mock (and its synthetic data) is only bundled when VITE_MOCK=1. */
+export async function createAppApi(): Promise<Api> {
+  if (MOCK_MODE) {
+    const { createMockApi } = await import("./mock");
+    return createMockApi({ latencyMs: 250 });
+  }
+  return createHttpApi();
+}
