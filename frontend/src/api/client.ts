@@ -91,7 +91,8 @@ export function createHttpApi(options: HttpApiOptions = {}): Api {
       res = await doFetch(url, {
         credentials: "same-origin",
         ...init,
-        headers: { Accept: "application/json", ...(init.headers ?? {}) },
+        // The backend's CSRF check: every state-changing request carries this header (docs/API.md).
+        headers: { Accept: "application/json", "X-Requested-With": "organizer", ...(init.headers ?? {}) },
       });
     } catch (e) {
       if (e instanceof DOMException && e.name === "AbortError") throw e;
@@ -123,6 +124,7 @@ export function createHttpApi(options: HttpApiOptions = {}): Api {
       const xhr = createXhr();
       xhr.open("POST", `${base}${path}${buildQuery(query)}`);
       xhr.setRequestHeader("Accept", "application/json");
+      xhr.setRequestHeader("X-Requested-With", "organizer");
       xhr.upload.onprogress = (ev: ProgressEvent) => {
         if (ev.lengthComputable && onProgress) onProgress(ev.loaded / ev.total);
       };
