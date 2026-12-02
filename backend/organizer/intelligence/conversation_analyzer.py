@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 
@@ -176,9 +177,26 @@ def _valid_ids(ids: Sequence[str], allowed: set[str]) -> tuple[list[str], list[s
     return valid, dropped
 
 
+_FENCED_CODE = re.compile(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)", re.S)
+_INLINE_CODE = re.compile(r"`[^`\n]*`")
+
+
+def _prose(text: str) -> str:
+    """Text without fenced or inline code (code is Latin-script whatever language the person writes in)."""
+    return _INLINE_CODE.sub(" ", _FENCED_CODE.sub(" ", text or ""))
+
+
 def _language(title: str, messages: Sequence[Msg]) -> str:
-    text = " ".join(m.text for m in messages) or title
-    return detect_language(text)
+    """The language the person writes in: detected on the user's own messages (code stripped); assistant text
+    only when the user's messages hold too few letters, then the title."""
+    user = " ".join(_prose(m.text) for m in messages if m.role == "user")
+    lang = detect_language(user)
+    if lang != "unknown":
+        return lang
+    lang = detect_language(" ".join(_prose(m.text) for m in messages))
+    if lang != "unknown":
+        return lang
+    return detect_language(title)
 
 
 # --------------------------------------------------------------------------- heuristic

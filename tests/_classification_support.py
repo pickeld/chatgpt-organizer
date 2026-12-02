@@ -7,7 +7,12 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from organizer.classification.confidence_calibrator import Calibrator
+from organizer.classification.confidence_calibrator import (
+    Calibrator,
+    scoring_fingerprint,
+)
+from organizer.classification.scoring import validate_weights
+from organizer.config import ClassificationCfg
 from organizer.llm.base import LLMError, Message, T
 from organizer.models import NO_MATCH
 from organizer.storage.db import Database, dumps, new_id, utcnow
@@ -145,14 +150,38 @@ def oracle_handler(truth: dict[str, str], *, verifier_conf: float = 0.95,
 # --------------------------------------------------------------------------- gate
 
 
-def open_gate(db: Database, *, a: float = 30.0, b: float = -10.0, n: int = 500) -> str:
-    """Store a passing evaluation run and an active Platt calibrator tied to it (test-only shortcut)."""
+HASHING_EMBED = "hashing:v1@512"
+HEURISTIC_MODEL = f"heuristic; embed={HASHING_EMBED}"
+RECORDING_MODEL = f"fake:recording; embed={HASHING_EMBED}"
+
+
+def pipeline_fp(model_version: str = RECORDING_MODEL, cfg: ClassificationCfg | None = None) -> str:
+    """The scoring fingerprint the classification pipeline computes for this model and default weights."""
+    return scoring_fingerprint(model_version, validate_weights({}), cfg or ClassificationCfg())
+
+
+def record_classification_run(db: Database, fingerprint: str | None) -> str:
+    """A succeeded classification run row recording `fingerprint` (test-only)."""
+    run_id = new_id("crun")
+    stats = {"scoring_fingerprint": fingerprint} if fingerprint else {}
+    with db.tx() as c:
+        c.execute("INSERT INTO classification_runs (id, started_at, finished_at, status, model_version, stats) "
+                  "VALUES (?,?,?,?,?,?)", (run_id, utcnow(), utcnow(), "succeeded", "test", dumps(stats)))
+    return run_id
+
+
+def open_gate(db: Database, *, a: float = 30.0, b: float = -10.0, n: int = 500,
+              fingerprint: str | None = None) -> str:
+    """Store a passing evaluation run and an active Platt calibrator tied to it (test-only shortcut). The run is
+    validated for `fingerprint` (default: the RecordingLLM + hashing embedder pipeline)."""
     run_id = new_id("eval")
     metrics = {"n": n, "ece": 0.01, "precision_auto": 0.995, "precision_auto_ci": [0.98, 0.999], "n_auto": 300}
+    config = {"scoring_fingerprint": fingerprint or pipeline_fp()}
     with db.tx() as c:
         c.execute("INSERT INTO evaluation_runs (id, created_at, dataset, split, metrics, reliability, gate_passed, "
                   "gate_reasons, config) VALUES (?,?,?,?,?,?,?,?,?)",
-                  (run_id, utcnow(), "default", dumps({}), dumps(metrics), dumps([]), 1, dumps([]), dumps({})))
+                  (run_id, utcnow(), "default", dumps({}), dumps(metrics), dumps([]), 1, dumps([]),
+                   dumps(config)))
     Calibrator("platt", {"a": a, "b": b}, trained_on=n).save(db, evaluation_run_id=run_id, active=True)
     return run_id
 

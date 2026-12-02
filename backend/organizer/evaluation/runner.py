@@ -5,8 +5,13 @@
 2. Groups (``labels.group_key``, else the conversation id) are split deterministically: groups holding human
    labels by ``GOLD_FRACTIONS`` (calibration / test; no human label is spent on the currently unused train split),
    weak-only groups go to train. Related conversations always share a split.
-3. Each labelled conversation's latest classification result gives a raw score and a prediction; correct means
-   predicted target == label (NO_MATCH == NO_MATCH counts).
+3. Each label is scored against a result the label could not have influenced, produced by the *current* scoring
+   pipeline (``scoring_fingerprint`` of the latest succeeded classification run): the newest result of that
+   pipeline whose ``current_project_id`` is the membership the conversation had when it was labelled (the result
+   the reviewer saw, ``review_decisions.result_id``; else the newest result before the label). A result made after
+   an approved move was applied scores a member against a profile built from its own content (ALREADY_CORRECT
+   with an inflated score) and is never used. Labels without such a result are counted as stale and skipped.
+   Correct means predicted target == label (NO_MATCH == NO_MATCH counts).
 4. Platt and isotonic calibrators are fitted on the calibration split; the method with the lower grouped
    cross-validated (out-of-fold) log-loss on that split is chosen, so the test split stays untouched.
 5. The chosen calibrator is evaluated on the test split (`metrics.compute_metrics`), the gate conditions are
@@ -23,12 +28,19 @@ from typing import Any
 
 import numpy as np
 
-from ..classification.confidence_calibrator import METHODS, Calibrator, deactivate_all, log_loss
+from ..classification.confidence_calibrator import (
+    METHODS,
+    Calibrator,
+    current_scoring_fingerprint,
+    deactivate_all,
+    log_loss,
+    run_scoring_fingerprint,
+)
 from ..classification.results import result_from_row
 from ..config import Settings
 from ..models import NO_MATCH, ClassificationResult
 from ..storage.db import Database, dumps, new_id, utcnow
-from .gate import metric_reasons
+from .gate import NO_CLASSIFICATION_REASON, metric_reasons
 from .labels import GOLD_SOURCES
 from .metrics import EvalItem, compute_metrics, reliability_bins
 from .splits import split_of, unit_hash
@@ -53,8 +65,32 @@ class Labelled:
     language: str
 
 
-def _collect(db: Database, dataset: str) -> tuple[list[Labelled], list[Labelled], int]:
-    """(gold, weak, labels without a classification result)."""
+@dataclass
+class _Collected:
+    gold: list[Labelled]
+    weak: list[Labelled]
+    unclassified: int = 0      # labels whose conversation has no usable result at all
+    stale: int = 0             # results exist, but none from the current pipeline with the pre-label membership
+
+
+def _membership_when_labelled(db: Database, cid: str, lab: Any) -> tuple[bool, str | None]:
+    """(known, current_project_id at labelling time). Review labels: the result the reviewer decided on; other
+    labels: the newest result created up to the label."""
+    if lab["source"] == "review":
+        r = db.one("SELECT r.current_project_id FROM review_decisions d "
+                   "JOIN classification_results r ON r.id = d.result_id "
+                   "WHERE d.conversation_id = ? AND d.action != 'skip' "
+                   "ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1", (cid,))
+        if r is not None:
+            return True, r["current_project_id"]
+    r = db.one("SELECT current_project_id FROM classification_results WHERE conversation_id = ? AND created_at <= ? "
+               "ORDER BY created_at DESC, rowid DESC LIMIT 1", (cid, lab["created_at"]))
+    if r is not None:
+        return True, r["current_project_id"]
+    return False, None
+
+
+def _collect(db: Database, dataset: str, scoring_fp: str | None) -> _Collected:
     rank = {"review": 0, "import": 1, "weak_membership": 2}
     best: dict[str, Any] = {}
     weak: dict[str, Any] = {}
@@ -65,26 +101,39 @@ def _collect(db: Database, dataset: str) -> tuple[list[Labelled], list[Labelled]
                 best[r["conversation_id"]] = r
         elif r["source"] == "weak_membership":
             weak.setdefault(r["conversation_id"], r)
-    unclassified = 0
+    out = _Collected([], [])
+    fps: dict[str | None, str | None] = {}
 
-    def build(rows: dict[str, Any]) -> list[Labelled]:
-        nonlocal unclassified
-        out = []
+    def fp_of(run_id: str | None) -> str | None:
+        if run_id not in fps:
+            fps[run_id] = run_scoring_fingerprint(db, run_id)
+        return fps[run_id]
+
+    def build(rows: dict[str, Any], *, pre_label: bool) -> list[Labelled]:
+        items = []
         for cid, lab in sorted(rows.items()):
-            res = db.one("SELECT r.*, c.language AS conv_language FROM classification_results r "
-                         "JOIN conversations c ON c.id = r.conversation_id "
-                         "WHERE r.conversation_id = ? AND r.is_latest = 1 ORDER BY r.created_at DESC LIMIT 1",
-                         (cid,))
-            if res is None or res["raw_score"] is None:
-                unclassified += 1
+            results = db.query("SELECT r.*, c.language AS conv_language FROM classification_results r "
+                               "JOIN conversations c ON c.id = r.conversation_id "
+                               "WHERE r.conversation_id = ? AND r.raw_score IS NOT NULL "
+                               "ORDER BY r.created_at DESC, r.rowid DESC", (cid,))
+            if not results:
+                out.unclassified += 1
                 continue
-            out.append(Labelled(cid, lab["project_id"], lab["source"], lab["group_key"] or cid,
-                                result_from_row(res), res["conv_language"] or "unknown"))
-        return out
+            known, membership = _membership_when_labelled(db, cid, lab) if pre_label else (False, None)
+            chosen = next((r for r in results
+                           if (not known or r["current_project_id"] == membership)
+                           and (scoring_fp is None or fp_of(r["run_id"]) == scoring_fp)), None)
+            if chosen is None:
+                out.stale += 1
+                continue
+            items.append(Labelled(cid, lab["project_id"], lab["source"], lab["group_key"] or cid,
+                                  result_from_row(chosen), chosen["conv_language"] or "unknown"))
+        return items
 
-    gold = build(best)
-    weak_only = build({c: r for c, r in weak.items() if c not in best})
-    return gold, weak_only, unclassified
+    out.gold = build(best, pre_label=True)
+    # weak labels ARE the current membership: no pre-label state to restore
+    out.weak = build({c: r for c, r in weak.items() if c not in best}, pre_label=False)
+    return out
 
 
 def _runner_raw(res: ClassificationResult) -> float | None:
@@ -161,7 +210,9 @@ def run_evaluation(db: Database, settings: Settings, *, dataset: str = "default"
     cal_cfg = settings.organizer.calibration
     policy = settings.organizer.classification
     report(0.05, "collecting labels")
-    gold, weak, unclassified = _collect(db, dataset)
+    scoring_fp = current_scoring_fingerprint(db)
+    collected = _collect(db, dataset, scoring_fp)
+    gold, weak = collected.gold, collected.weak
 
     gold_groups = {r.group_key for r in gold}
     splits: dict[str, list[Labelled]] = {"train": [], "calibration": [], "test": []}
@@ -198,9 +249,12 @@ def run_evaluation(db: Database, settings: Settings, *, dataset: str = "default"
         "n_labels_gold": len(gold),
         "n_labels_weak": len(weak),
         "n_weak_unused": weak_unused,
-        "n_labels_unclassified": unclassified,
+        "n_labels_unclassified": collected.unclassified,
+        "n_labels_stale": collected.stale,
     })
     reasons = metric_reasons(metrics, cal_cfg)
+    if scoring_fp is None:
+        reasons.append(NO_CLASSIFICATION_REASON)
     if chosen is None:
         reasons.append("no calibrator could be fitted: the calibration split has no human-reviewed labels")
     passed = not reasons
@@ -215,7 +269,7 @@ def run_evaluation(db: Database, settings: Settings, *, dataset: str = "default"
              dumps(metrics),
              dumps(reliability_bins([i.confidence for i in test_items], [i.correct for i in test_items])),
              int(passed), dumps(reasons),
-             dumps({"gold_fractions": list(GOLD_FRACTIONS), "cv_folds": CV_FOLDS,
+             dumps({"gold_fractions": list(GOLD_FRACTIONS), "cv_folds": CV_FOLDS, "scoring_fingerprint": scoring_fp,
                     "calibration": cal_cfg.model_dump(), "classification": policy.model_dump()})),
         )
         ids = {}

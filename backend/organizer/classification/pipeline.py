@@ -46,7 +46,7 @@ from ..models import (
 from ..storage.db import Database, dumps, loads, new_id, utcnow
 from . import _data
 from .candidate_retrieval import RetrievalContext
-from .confidence_calibrator import Calibrator, load_active
+from .confidence_calibrator import Calibrator, load_active, scoring_fingerprint
 from .llm_classifier import ClassifierOutcome, classify_with_llm_detailed
 from .results import ERROR_NOTE, NOTE, latest_row, result_from_row, write_result
 from .scoring import HEURISTIC_FEATURES, combine, leader_and_runner_up, validate_weights
@@ -408,13 +408,14 @@ async def classify_conversations(
         "decisions": Counter(), "verification": Counter(),
     }
     try:
-        gate_open = bool(release_gate_status(db, settings)["open"])
+        scoring_fp = scoring_fingerprint(model_version, w_table, settings.organizer.classification)
+        gate_open = bool(release_gate_status(db, settings, scoring_fingerprint=scoring_fp)["open"])
         calibrator = load_active(db) if gate_open else None
         env = _RunEnv(db, settings, llm, w_table, gate_open and calibrator is not None, calibrator,
                       model_version, stats)
         fingerprint = config_fingerprint(db, settings, llm, embedder, w_table)
         stats.update(gate_open=env.gate_open, calibrator_id=calibrator.id if calibrator else None,
-                     fingerprint=fingerprint)
+                     fingerprint=fingerprint, scoring_fingerprint=scoring_fp)
 
         ids = _select(db, settings, conversation_ids)
         stats["selected"] = len(ids)

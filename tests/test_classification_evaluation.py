@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 
 import pytest
-from _classification_support import R_GDN, R_PRN, open_gate, seed_rich
+from _classification_support import (
+    HEURISTIC_MODEL,
+    R_GDN,
+    R_PRN,
+    open_gate,
+    pipeline_fp,
+    record_classification_run,
+    seed_rich,
+)
 from organizer.classification.confidence_calibrator import load_active
 from organizer.classification.pipeline import run_classification
 from organizer.classification.results import ERROR_NOTE, latest_result, write_result
@@ -147,6 +155,7 @@ def test_gate_closed_without_evaluation(db, settings):
 
 
 def test_gate_open_and_reasons_follow_current_settings(db, settings):
+    record_classification_run(db, pipeline_fp())
     run_id = open_gate(db)
     assert release_gate_status(db, settings) == {"open": True, "reasons": []}
     rep = gate_report(db, settings)
@@ -161,6 +170,7 @@ def test_gate_open_and_reasons_follow_current_settings(db, settings):
 
 
 def test_gate_requires_calibrator_from_latest_run(db, settings):
+    record_classification_run(db, pipeline_fp())
     open_gate(db)
     open_gate(db)  # newer run activates its own calibrator
     assert release_gate_status(db, settings)["open"]
@@ -177,6 +187,7 @@ def _synthetic(db, n: int, *, good_frac: float = 0.5) -> None:
     """n labelled, classified conversations: confident correct predictions and weak wrong ones."""
     upsert_project(db, "g-p-x", "X")
     upsert_project(db, "g-p-y", "Y")
+    run_id = record_classification_run(db, pipeline_fp(HEURISTIC_MODEL))
     for i in range(n):
         cid = f"s{i:04d}"
         insert_simple_conversation(db, cid, f"t{i}", None, [("user", f"m{i}")])
@@ -191,7 +202,7 @@ def _synthetic(db, n: int, *, good_frac: float = 0.5) -> None:
             verification_status=VerificationStatus.PASS, decision=Decision.REVIEW,
             content_hash=db.scalar("SELECT content_hash FROM conversations WHERE id = ?", (cid,)),
         )
-        write_result(db, None, res)
+        write_result(db, run_id, res)
         upsert_label(db, cid, "g-p-x" if good else "g-p-y", source="review", group_key=f"grp{i // 2}")
 
 
@@ -244,10 +255,11 @@ def test_evaluation_passing_opens_gate_and_pipeline_calibrates(db, settings):
 
 def test_weak_labels_never_reach_held_out(db, settings):
     _synthetic(db, 40)
+    crun = db.scalar("SELECT id FROM classification_runs")
     for i in range(40, 60):
         cid = f"w{i}"
         insert_simple_conversation(db, cid, "w", "g-p-x", [("user", "w")])
-        write_result(db, None, ClassificationResult(
+        write_result(db, crun, ClassificationResult(
             conversation_id=cid, current_project_id="g-p-x", target_project_id="g-p-x", raw_score=0.9,
             calibrated_confidence=None, content_hash=db.scalar("SELECT content_hash FROM conversations "
                                                                "WHERE id = ?", (cid,))))

@@ -9,12 +9,20 @@ Two methods, both monotone non-decreasing in the raw score:
 
 A calibrator is fitted on human-reviewed labels of the calibration split only (see `evaluation.runner`), stored in
 the ``calibrators`` table and used by the pipeline only while the release gate is open.
+
+A calibrator is only valid for the raw-score scale it was fitted on. That scale is identified by
+`scoring_fingerprint`: the classifier / verifier / embedder models, the feature weights and the scoring options.
+Every classification run records it (``classification_runs.stats.scoring_fingerprint``), every evaluation run
+records the one its results came from (``evaluation_runs.config.scoring_fingerprint``), and the release gate
+closes when the current pipeline's fingerprint differs from the validated one.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, overload
 
 import numpy as np
@@ -23,6 +31,41 @@ from ..storage.db import Database, dumps, loads, new_id, utcnow
 
 METHODS = ("platt", "isotonic")
 _EPS = 1e-6
+SCORING_FINGERPRINT_VERSION = 1
+
+
+def scoring_fingerprint(model_version: str, weights: Mapping[str, float], cfg: Any) -> str:
+    """Identity of the raw-score scale: models (classifier, verifier, embedder), weights and scoring options.
+
+    Unlike the pipeline's ``config_fingerprint`` it leaves out project profiles, names and aliases: those change
+    with every import and do not change what a raw score means. ``cfg`` is the ``ClassificationCfg``.
+    """
+    payload = {
+        "model": model_version,
+        "weights": {k: float(v) for k, v in sorted(weights.items())},
+        "top_k": int(cfg.top_k_candidates),
+        "allow_no_match": bool(cfg.allow_no_match),
+        "verification": bool(cfg.independent_verification),
+        "version": SCORING_FINGERPRINT_VERSION,
+    }
+    return "sf1:" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def run_scoring_fingerprint(db: Database, run_id: str | None) -> str | None:
+    """The scoring fingerprint a classification run recorded (None for unknown runs or older runs)."""
+    if not run_id:
+        return None
+    stats = loads(db.scalar("SELECT stats FROM classification_runs WHERE id = ?", (run_id,)), {}) or {}
+    fp = stats.get("scoring_fingerprint") if isinstance(stats, dict) else None
+    return fp if isinstance(fp, str) and fp else None
+
+
+def current_scoring_fingerprint(db: Database) -> str | None:
+    """Fingerprint of the latest succeeded classification run: the scale today's stored results are on."""
+    for r in db.query("SELECT id FROM classification_runs WHERE status = 'succeeded' "
+                      "ORDER BY started_at DESC, rowid DESC LIMIT 1"):
+        return run_scoring_fingerprint(db, r["id"])
+    return None
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:
