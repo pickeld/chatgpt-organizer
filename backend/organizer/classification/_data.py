@@ -173,3 +173,40 @@ def project_aliases(db: Database) -> dict[str, list[str]]:
     for r in db.query("SELECT project_id, alias FROM project_aliases ORDER BY created_at, alias"):
         out.setdefault(r["project_id"], []).append(r["alias"])
     return out
+
+
+def cached_embed(db: Database, embedder, owner_type: str, items: list[tuple[str, str]]) -> dict[str, np.ndarray]:
+    """Embed (id, text) pairs, reusing vectors stored under `owner_type` whose text hash still matches.
+
+    Retrieval needs auxiliary vectors (conversation intents, project profile texts) on every run; caching them in
+    the embeddings table keeps a re-run from re-embedding the whole corpus.
+    """
+    import hashlib
+
+    from ..storage.db import utcnow
+
+    model = embedder.model_id
+    hashes = {i: "sha256:" + hashlib.sha256(t.encode("utf-8")).hexdigest() for i, t in items}
+    stored = read_vectors(db, owner_type, model, [i for i, _ in items])
+    out: dict[str, np.ndarray] = {}
+    todo: list[tuple[str, str]] = []
+    for i, t in items:
+        hit = stored.get(i)
+        if hit is not None and hit[1] == hashes[i] and (not embedder.dim or hit[0].shape[0] == embedder.dim):
+            out[i] = hit[0]
+        else:
+            todo.append((i, t))
+    if todo:
+        vecs = embedder.embed([t for _, t in todo], "passage")
+        now = utcnow()
+        with db.tx() as c:
+            for (i, _t), v in zip(todo, vecs, strict=True):
+                v = np.asarray(v, dtype=np.float32)
+                out[i] = v
+                c.execute(
+                    "INSERT INTO embeddings (owner_type, owner_id, model, dim, vector, content_hash, created_at) "
+                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_type, owner_id, model) DO UPDATE SET dim = excluded.dim, "
+                    "vector = excluded.vector, content_hash = excluded.content_hash, created_at = excluded.created_at",
+                    (owner_type, i, model, int(v.shape[0]), v.astype("<f4").tobytes(), hashes[i], now),
+                )
+    return out

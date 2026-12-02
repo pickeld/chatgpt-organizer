@@ -60,7 +60,7 @@ def project_slug(db: Database, project_id: str | None) -> str | None:
         meta = loads(raw, {}) or {}
     except ValueError:
         return None
-    slug = meta.get("slug") if isinstance(meta, dict) else None
+    slug = (meta.get("slug") or meta.get("url_slug")) if isinstance(meta, dict) else None  # importer stores url_slug
     return slug if isinstance(slug, str) and slug else None
 
 

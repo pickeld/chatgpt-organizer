@@ -155,8 +155,10 @@ class RetrievalContext:
                 emb = self.embedder.embed([_data.embedding_text(views[i], msgs[i]) for i in to_embed], "passage")
                 vecs.update(zip(to_embed, emb, strict=True))
             ids_in = list(views)
-            intents = self.embedder.embed([_data.intent_text(views[i], msgs[i]) for i in ids_in], "passage")
-            for i, intent in zip(ids_in, intents, strict=True):
+            intent_map = _data.cached_embed(self.db, self.embedder, "intent",
+                                            [(i, _data.intent_text(views[i], msgs[i])) for i in ids_in])
+            for i in ids_in:
+                intent = intent_map[i]
                 v = views[i]
                 user_text = [m.text for m in msgs[i] if m.role == "user"]
                 a = v.analysis
@@ -243,8 +245,10 @@ class RetrievalContext:
             self._name_tris[pid] = [t for t in (trigram_set(n) for n in names) if t]
             self._member_title_tris[pid] = title_tris
         if texts:
-            vecs = self.embedder.embed([t for _, t, _ in texts], "passage")
-            for (pid, _t, substantive), v in zip(texts, vecs, strict=True):
+            vec_map = _data.cached_embed(self.db, self.embedder, "project_text",
+                                         [(f"{pid}:{int(sub)}", t) for pid, t, sub in texts])
+            for pid, _t, substantive in texts:
+                v = vec_map[f"{pid}:{int(substantive)}"]
                 (self._profile_vec if substantive else self._name_only_vec)[pid] = np.asarray(v, np.float32)
         self._lex = LexicalIndex(docs)
 

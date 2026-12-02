@@ -144,14 +144,30 @@ def test_prefers_profiler_project_vector(rich_db):
     assert boosted == pytest.approx(1.0)
 
 
+def _drop_aux_cache(db):
+    with db.tx() as c:
+        c.execute("DELETE FROM embeddings WHERE owner_type IN ('intent', 'project_text')")
+
+
+def test_aux_vectors_are_cached_between_runs(rich_db):
+    first = CountingEmbedder()
+    RetrievalContext(rich_db, first)
+    again = CountingEmbedder()
+    RetrievalContext(rich_db, again)
+    assert len(again.texts) < len(first.texts)
+    assert rich_db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'intent'") > 0
+
+
 def test_uses_stored_conversation_vectors_when_hash_matches(rich_db):
     plain = CountingEmbedder()
     RetrievalContext(rich_db, plain)
+    _drop_aux_cache(rich_db)
     stored = CountingEmbedder()
     ref = HashingEmbedder()
     for r in rich_db.query("SELECT id, content_hash FROM conversations"):
         _store_vector(rich_db, "conversation", r["id"], ref.embed([r["id"]])[0], stored.model_id, r["content_hash"])
     RetrievalContext(rich_db, stored)
+    _drop_aux_cache(rich_db)
     n_conv = rich_db.scalar("SELECT COUNT(*) FROM conversations WHERE current_project_id IS NOT NULL")
     assert len(plain.texts) - len(stored.texts) == n_conv  # no conversation re-embedded
     # a stale hash means the stored vector is ignored
