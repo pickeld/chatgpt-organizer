@@ -183,6 +183,8 @@ thresholds and margin in 0..1, `auto_move_threshold` 0.90..1.0, `review_threshol
 `organizer mcp --stdio`. No token configured: `404`; missing or wrong token: `401`. The `Host` header must be in
 `ORGANIZER_MCP_ALLOWED_HOSTS` (comma separated, `host:*` = any port; default `127.0.0.1`, `localhost`, `[::1]` on
 any port and `192.168.127.253:3100`), otherwise `421`. Tools are listed in spec §16 and use the same service
-functions as these routes. Tool results are JSON `{notice, data}` in which chat-derived text is clipped and
-wrapped in `<untrusted-chat-…>` tags; errors are `{ok: false, error}` and refusals
+functions as these routes. Tool results are JSON `{notice, data}` in which every string except
+server-generated fields (ids, statuses, decisions, timestamps, hashes) is clipped and wrapped in
+`<untrusted-chat-…>` tags. Answers over the size budget are trimmed to whole items with `truncated: true`,
+`returned`, `hint` and (for paged tools) `next_offset`; `get_review_queue` defaults to 5 items; errors are `{ok: false, error}` and refusals
 `{ok: false, refused: true, detail, reasons}`.

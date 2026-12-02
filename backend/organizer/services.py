@@ -259,26 +259,34 @@ def _deep_links_module() -> Any | None:
         return None
 
 
-def conversation_link(conv_id: str) -> str:
+_SAFE_LINK = re.compile(r"^https://chatgpt\.com/[A-Za-z0-9/_-]+$")
+
+
+def conversation_link(conv_id: str) -> str | None:
+    """``https://chatgpt.com/c/<id>`` for a valid id; None for an id that is not URL safe (imported ids are
+    untrusted: a crafted one must never become a link, e.g. in the Markdown checklist)."""
     mod = _deep_links_module()
-    if mod is not None:
-        try:
-            return str(mod.conversation_link(conv_id))
-        except Exception:  # noqa: BLE001 - fall back to the documented URL shape
-            log.debug("deep_links.conversation_link failed", exc_info=True)
-    return f"https://chatgpt.com/c/{conv_id}"
+    if mod is None:
+        return None
+    try:
+        link = str(mod.conversation_link(conv_id))
+    except Exception:  # noqa: BLE001 - invalid id: no link rather than an unvalidated one
+        log.debug("deep_links.conversation_link refused an id")
+        return None
+    return link if _SAFE_LINK.match(link) else None
 
 
 def project_link(project_id: str, slug: str | None) -> str | None:
     """Project page URL, only when the real slug is known (from a user-supplied project URL); never guessed."""
     mod = _deep_links_module()
-    if mod is not None:
-        try:
-            link = mod.project_link(project_id, None, slug=slug)
-            return str(link) if link else None
-        except Exception:  # noqa: BLE001
-            log.debug("deep_links.project_link failed", exc_info=True)
-    return f"https://chatgpt.com/g/{project_id}-{slug}/project" if slug else None
+    if mod is None:
+        return None
+    try:
+        link = mod.project_link(project_id, None, slug=slug)
+    except Exception:  # noqa: BLE001 - invalid id or slug: no link
+        log.debug("deep_links.project_link refused an id")
+        return None
+    return str(link) if link and _SAFE_LINK.match(str(link)) else None
 
 
 def _slug_of(metadata_json: str | None) -> str | None:
@@ -405,13 +413,7 @@ def get_stats(db: Database, settings: Settings) -> dict[str, Any]:
         key = r["lang"] if r["lang"] in languages else "unknown"
         languages[key] += r["n"]
 
-    plan = {"pending": 0, "marked_applied": 0, "verified": 0}
-    latest_plan = db.one("SELECT id FROM plans WHERE status != 'superseded' ORDER BY created_at DESC LIMIT 1")
-    if latest_plan:
-        for r in db.query("SELECT status, COUNT(*) AS n FROM plan_items WHERE plan_id = ? GROUP BY status",
-                          (latest_plan["id"],)):
-            if r["status"] in plan:
-                plan[r["status"]] = r["n"]
+    plan = plan_counts(db)
 
     last_eval = db.one("SELECT created_at, metrics, gate_passed FROM evaluation_runs ORDER BY created_at DESC LIMIT 1")
     return {
@@ -443,6 +445,23 @@ def get_stats(db: Database, settings: Settings) -> dict[str, Any]:
             "gate_passed": bool(last_eval["gate_passed"]),
         },
     }
+
+
+def plan_counts(db: Database) -> dict[str, int]:
+    """Dashboard plan progress across organize plans: ``pending`` = open items of the current (newest
+    non-superseded) organize plan; ``marked_applied`` / ``verified`` = items in that state in ANY organize plan,
+    superseded ones included (regenerating a plan does not undo the user's marks, and verification still runs on
+    them). Manual rollback plans are not counted."""
+    out = {"pending": 0, "marked_applied": 0, "verified": 0}
+    current = db.one("SELECT id FROM plans WHERE kind = 'organize' AND status != 'superseded' "
+                     "ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    if current is not None:
+        out["pending"] = int(db.scalar("SELECT COUNT(*) FROM plan_items WHERE plan_id = ? AND status = 'pending'",
+                                       (current["id"],)) or 0)
+    for r in db.query("SELECT i.status, COUNT(*) AS n FROM plan_items i JOIN plans p ON p.id = i.plan_id "
+                      "WHERE p.kind = 'organize' AND i.status IN ('marked_applied', 'verified') GROUP BY i.status"):
+        out[r["status"]] = int(r["n"])
+    return out
 
 
 def confidence_histogram(db: Database, bins: int = 10) -> dict[str, Any]:
@@ -689,12 +708,24 @@ def update_project(db: Database, project_id: str, update: ProjectUpdate, *, acto
             changes["sharing_status"] = {"from": cur["sharing_status"], "to": update.sharing_status.value}
     if changes:
         db.audit(actor, "project.update", "project", project_id, changes)
+    if "name" in changes:
+        _retire_stale_names(db, [project_id])
     return get_project(db, project_id)
+
+
+def _retire_stale_names(db: Database, project_ids: list[str] | None = None) -> int:
+    """Name proposals made for a name the project no longer has are retired (see project_namer)."""
+    try:
+        namer = lazy("intelligence.project_namer")
+    except Unavailable:
+        return 0
+    return int(namer.retire_stale_proposals(db, project_ids))
 
 
 def apply_project_metadata(db: Database, entries: list[dict[str, Any]], *, actor: str) -> dict[str, Any]:
     importer = lazy("integrations.export_importer")
     res = as_dict(importer.apply_project_metadata(db, entries, actor=actor))
+    _retire_stale_names(db)  # supplied names make proposals for the old (or unknown) names stale
     return {"updated": res.get("updated", 0), "created": res.get("created", 0), "errors": list(res.get("errors") or [])}
 
 
@@ -703,7 +734,7 @@ def apply_project_metadata(db: Database, entries: list[dict[str, Any]], *, actor
 
 class ConversationFilters(BaseModel):
     q: str | None = None
-    project_id: str | None = None       # "none" = unassigned
+    project_id: str | None = None       # "none" = unassigned (membership known), "unknown" = membership unknown
     decision: str | None = None         # a Decision, or "UNCLASSIFIED"
     language: str | None = None
     limit: int = 50
@@ -723,8 +754,10 @@ def list_conversations(db: Database, filters: ConversationFilters | None = None)
         where.append("(c.title LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\' OR c.id = ?)")
         params += [like, like, f.q.strip()]
     if f.project_id:
-        if f.project_id == "none":
-            where.append("c.current_project_id IS NULL")
+        if f.project_id == "none":  # same definition as stats.unassigned
+            where.append("c.current_project_id IS NULL AND c.membership_known = 1")
+        elif f.project_id == "unknown":  # same definition as stats.membership_unknown
+            where.append("c.current_project_id IS NULL AND c.membership_known = 0")
         else:
             where.append("c.current_project_id = ?")
             params.append(f.project_id)
@@ -890,16 +923,22 @@ def name_decision(db: Database, project_id: str, action: str, *, name: str | Non
         raise Invalid("name must not be blank")
     if new_name and len(new_name) > 200:
         raise Invalid("name is too long (max 200 characters)")
+    stale = row is not None and row["current_name"] != proj["current_name"]
     if action == "approve":
+        if stale and not new_name:
+            raise Conflict(f"the proposal was made for the name {row['current_name']!r}, but the project is now "
+                           f"called {proj['current_name']!r}: run naming again, or pass `name`")
         final = new_name or (row["proposed_name"] if row else None)
         if not final:
             raise Invalid("nothing to approve: no proposed name; pass `name`")
-        clash = db.one("SELECT id FROM projects WHERE id != ? AND current_name = ? COLLATE NOCASE",
-                       (project_id, final))
-        if clash:
-            raise Conflict(f"another project is already named {final!r}")
+        if (other := _name_taken(db, project_id, final)) is not None:
+            raise Conflict(f"the name {final!r} is already used by project {other!r} "
+                           "(its name, an alias or an approved rename)")
     now = utcnow()
     with db.tx() as c:
+        if stale and action == "approve":  # a user name for the current name: start a fresh proposal
+            c.execute("UPDATE name_proposals SET is_latest = 0 WHERE project_id = ?", (project_id,))
+            row = None
         if row is None:
             if action == "reject":
                 raise NotFound(f"no name proposal for project {project_id}")
@@ -924,6 +963,32 @@ def name_decision(db: Database, project_id: str, action: str, *, name: str | Non
     r = db.one("SELECT * FROM name_proposals WHERE id = ?", (prop_id,))
     assert r is not None
     return _name_dict(r)
+
+
+def _name_key(name: str) -> str:
+    try:
+        return str(lazy("intelligence.project_namer").normalise_name(name))
+    except Unavailable:
+        return " ".join(re.sub(r"[\W_]+", " ", name.casefold()).split())
+
+
+def _name_taken(db: Database, project_id: str, name: str) -> str | None:
+    """Display name of another project already using `name` (normalised): its current name, one of its aliases,
+    or an approved rename not applied yet. None when free."""
+    key = _name_key(name)
+    for r in db.query("SELECT id, current_name FROM projects WHERE id != ?", (project_id,)):
+        if _name_key(r["current_name"]) == key:
+            return str(r["current_name"])
+    for r in db.query("SELECT a.alias, p.current_name FROM project_aliases a JOIN projects p ON p.id = a.project_id "
+                      "WHERE a.project_id != ?", (project_id,)):
+        if _name_key(r["alias"]) == key:
+            return str(r["current_name"])
+    for r in db.query("SELECT n.proposed_name, p.current_name FROM name_proposals n JOIN projects p "
+                      "ON p.id = n.project_id WHERE n.project_id != ? AND n.is_latest = 1 AND n.status = 'approved' "
+                      "AND n.proposed_name IS NOT NULL", (project_id,)):
+        if _name_key(r["proposed_name"]) == key:
+            return str(r["current_name"])
+    return None
 
 
 def list_overlaps(db: Database, *, project_id: str | None = None) -> list[dict[str, Any]]:
@@ -1086,6 +1151,7 @@ def plan_detail(db: Database, plan_id: str) -> dict[str, Any]:
 
 
 def create_plan(db: Database, settings: Settings, *, actor: str) -> str:
+    _retire_stale_names(db)  # never plan a rename approved for a name the project no longer has
     planner = lazy("execution.planner")
     return str(planner.generate_plan(db, settings, actor=actor))
 
@@ -1144,7 +1210,9 @@ def export_plan(db: Database, plan_id: str, fmt: str = "json") -> tuple[str, str
                 conf = f" ({it['confidence']:.2f})" if isinstance(it.get("confidence"), int | float) else ""
                 title = _md_escape(it.get("entity_title") or it["entity_id"])
                 if kind == "move":
-                    lines.append(f"- [{box}] [{title}]({it['deep_link']}) → **{_md_escape(it.get('to_name') or '')}**"
+                    link = it.get("deep_link")
+                    label = f"[{title}]({link})" if isinstance(link, str) and _SAFE_LINK.match(link) else title
+                    lines.append(f"- [{box}] {label} → **{_md_escape(it.get('to_name') or '')}**"
                                  f"{conf} · {it['status']}")
                 else:
                     lines.append(f"- [{box}] **{_md_escape(it.get('from_name') or '')}** → "

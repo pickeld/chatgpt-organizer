@@ -232,7 +232,7 @@ class ConvRow(Out):
     confidence: float | None
     raw_score: float | None
     verification_status: str | None
-    deep_link: str
+    deep_link: str | None  # None when the conversation id is not URL safe (never an unvalidated link)
 
 
 class ConvPage(Out):

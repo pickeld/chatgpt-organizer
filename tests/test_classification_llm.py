@@ -45,7 +45,7 @@ def good(target: str, probs: dict[str, float], evidence=None) -> dict:
 
 
 async def test_valid_output_is_validated_and_renormalised(seeded_db):
-    llm = FakeLLM(lambda p, m, s: good(FIN, {FIN: 0.96, P3D: 0.12, NO_MATCH: 0.12}))
+    llm = FakeLLM(lambda p, m, s: good(FIN, {FIN: 0.84, P3D: 0.105, NO_MATCH: 0.105}))
     out = await classify_with_llm_detailed(seeded_db, "c-un-1", cands(FIN, P3D), llm)
     assert out.classification is not None and not out.evidence_missing
     assert out.classification.target_project_id == FIN

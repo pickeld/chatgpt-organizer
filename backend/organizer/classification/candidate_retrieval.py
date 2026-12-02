@@ -21,6 +21,13 @@ between member conversations and projects they do NOT belong to (mean ``mu``, st
 deviations above it scores 1. Existing membership is only a weak label; it sets the feature scale and is never used
 as a probability. With too little data (fewer than 10 member/other-project pairs) the raw value is clamped.
 
+Leave-one-out for members: a conversation scored against its own project never sees anything derived from itself.
+The stored project vector and the profile text vector (purpose / topics / entities are summarised from the members,
+so with few members they *are* this conversation's topics) are not used for it; semantic and intent alignment use
+the centroid / mean intent of the *other* members, or, when it is the only member, the vector of what the user
+stated about the project (name, aliases, instructions). Profile topics, entities and purpose terms that no other
+member supports are removed from its lexical document and entity set together with its own terms.
+
 The fused ``retrieval_score`` is the weighted mean of these features with the spec weights (LLM weight dropped);
 see ``scoring``. All scores are uncalibrated.
 
@@ -38,6 +45,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..llm.base import Embedder
+from ..llm.embeddings import tokens
+from ..llm.prompts import clip_head
 from ..models import NO_MATCH, Candidate, ProjectProfile
 from ..storage.db import Database
 from . import _data
@@ -191,8 +200,17 @@ class RetrievalContext:
             parts += [prof.purpose or "", ", ".join(prof.primary_topics), ", ".join(prof.unique_entities)]
         if info.instructions and info.instructions.strip():
             substantive = True
-            parts.append(info.instructions[:1500])
+            parts.append(clip_head(info.instructions, 1500))  # masks secrets before cutting
         return "\n".join(p for p in parts if p), substantive
+
+    @staticmethod
+    def _static_text(info: ProjectInfo) -> str:
+        """What the user stated about a project (name, aliases, instructions): nothing derived from members."""
+        parts: list[str] = [info.display_name] if info.name_known else []
+        parts += info.aliases
+        if info.instructions and info.instructions.strip():
+            parts.append(clip_head(info.instructions, 1500))  # masks secrets before cutting
+        return "\n".join(p for p in parts if p)
 
     def _build_project_aggregates(self) -> None:
         model = self.embedder.model_id
@@ -207,12 +225,18 @@ class RetrievalContext:
         self._intent_sum: dict[str, np.ndarray] = {}
         self._profile_vec: dict[str, np.ndarray] = {}
         self._name_only_vec: dict[str, np.ndarray] = {}
+        self._static_vec: dict[str, np.ndarray] = {}
         self._entities: dict[str, Counter[str]] = {}
+        self._profile_terms: dict[str, Counter[str]] = {}     # profile-derived part of the lexical document
+        self._profile_entities: dict[str, list[str]] = {}
+        self._member_term_df: dict[str, Counter[str]] = {}    # members whose own terms contain the term
+        self._member_entity_df: dict[str, Counter[str]] = {}  # members naming the (normalised) entity
         self._name_tris: dict[str, list[set[str]]] = {}
         self._member_title_tris: dict[str, dict[str, set[str]]] = {}
         docs: dict[str, Counter[str]] = {}
 
         texts: list[tuple[str, str, bool]] = []
+        static_texts: list[tuple[str, str]] = []
         for pid, info in self.projects.items():
             mids = [m for m in info.members if m in self._cache]
             self._member_ids[pid] = mids
@@ -224,24 +248,37 @@ class RetrievalContext:
             text, substantive = self._profile_text(info)
             if text:
                 texts.append((pid, text, substantive))
+            if static := self._static_text(info):
+                static_texts.append((pid, static))
             prof = info.profile
             doc: Counter[str] = Counter()
             names = ([info.display_name] if info.name_known else []) + info.aliases
             doc.update(term_counts(names, weight=3))
+            prof_terms: Counter[str] = Counter()
             if prof is not None:
-                doc.update(term_counts([prof.purpose or ""]))
-                doc.update(term_counts([*prof.primary_topics, *prof.unique_entities], weight=2))
+                prof_terms.update(term_counts([prof.purpose or ""]))
+                prof_terms.update(term_counts([*prof.primary_topics, *prof.unique_entities], weight=2))
+            doc.update(prof_terms)
+            self._profile_terms[pid] = prof_terms
             if info.instructions:
                 doc.update(term_counts([info.instructions]))
-            ents: Counter[str] = Counter(prof.unique_entities if prof is not None else [])
+            prof_ents = list(prof.unique_entities) if prof is not None else []
+            self._profile_entities[pid] = prof_ents
+            ents: Counter[str] = Counter(prof_ents)
+            term_df: Counter[str] = Counter()
+            ent_df: Counter[str] = Counter()
             title_tris: dict[str, set[str]] = {}
             for c in mids:
                 cc = self._cache[c]
                 doc.update(cc.terms)
                 ents.update(cc.entities)
+                term_df.update(cc.terms.keys())
+                ent_df.update({_entity_key(e) for e in cc.entities})
                 if cc.title_tri:
                     title_tris[c] = cc.title_tri
             docs[pid] = doc
+            self._member_term_df[pid] = term_df
+            self._member_entity_df[pid] = ent_df
             self._entities[pid] = ents
             self._name_tris[pid] = [t for t in (trigram_set(n) for n in names) if t]
             self._member_title_tris[pid] = title_tris
@@ -251,7 +288,36 @@ class RetrievalContext:
             for pid, _t, substantive in texts:
                 v = vec_map[f"{pid}:{int(substantive)}"]
                 (self._profile_vec if substantive else self._name_only_vec)[pid] = np.asarray(v, np.float32)
+        if static_texts:
+            vec_map = _data.cached_embed(self.db, self.embedder, "project_text",
+                                         [(f"{pid}:static", t) for pid, t in static_texts])
+            for pid, _t in static_texts:
+                self._static_vec[pid] = np.asarray(vec_map[f"{pid}:static"], np.float32)
         self._lex = LexicalIndex(docs)
+
+    def _own_profile_terms(self, cid: str, pid: str) -> Counter[str]:
+        """Profile-derived terms of `pid` that no member other than `cid` contains (they came from `cid`)."""
+        c = self._cache[cid]
+        df = self._member_term_df.get(pid, Counter())
+        return Counter({t: v for t, v in self._profile_terms.get(pid, Counter()).items()
+                        if df.get(t, 0) - (1 if c.terms.get(t, 0) > 0 else 0) <= 0})
+
+    def _loo_entities(self, cid: str, pid: str) -> list[str]:
+        """The project's entities without the member `cid`'s own ones nor profile entities only it supports."""
+        c = self._cache[cid]
+        ents = self._entities.get(pid, Counter()) - Counter(c.entities)
+        own = {_entity_key(e) for e in c.entities}
+        df = self._member_entity_df.get(pid, Counter())
+        tdf = self._member_term_df.get(pid, Counter())
+        for e in self._profile_entities.get(pid, []):
+            key = _entity_key(e)
+            others = df.get(key, 0) - (1 if key in own else 0)
+            words = list(term_counts([e]))
+            in_other_text = bool(words) and all(tdf.get(w, 0) - (1 if c.terms.get(w, 0) > 0 else 0) > 0
+                                                for w in words)
+            if others <= 0 and not in_other_text:
+                ents = ents - Counter([e])
+        return list(ents)
 
     # ------------------------------------------------------------------ features
     def _raw(self, cid: str, pid: str) -> dict[str, float]:
@@ -262,23 +328,32 @@ class RetrievalContext:
         n = len(self._member_ids.get(pid, []))
         n_other = n - (1 if member else 0)
 
-        # semantic alignment
+        # semantic alignment (members: never a vector built from their own content)
         centroid: np.ndarray | None = None
-        if not member and pid in self._project_vec:
-            centroid = self._project_vec[pid]
-        elif n_other > 0:
-            s = self._member_sum[pid] - (c.vec if member else 0.0)
-            centroid = _unit(s)
-        if centroid is None:
-            centroid = self._profile_vec.get(pid, self._name_only_vec.get(pid))
+        if member:
+            if n_other > 0:
+                centroid = _unit(self._member_sum[pid] - c.vec)
+            else:
+                centroid = self._static_vec.get(pid)
+        else:
+            centroid = self._project_vec.get(pid)
+            if centroid is None and n > 0:
+                centroid = _unit(self._member_sum[pid])
+            if centroid is None:
+                centroid = self._profile_vec.get(pid, self._name_only_vec.get(pid))
         semantic = _cos(c.vec, centroid)
 
         # intent alignment
-        intent_target = self._profile_vec.get(pid)
-        if intent_target is None and n_other > 0:
-            intent_target = _unit(self._intent_sum[pid] - (c.intent if member else 0.0))
-        if intent_target is None:
-            intent_target = self._name_only_vec.get(pid)
+        intent_target: np.ndarray | None
+        if member:
+            intent_target = (_unit(self._intent_sum[pid] - c.intent) if n_other > 0
+                             else self._static_vec.get(pid))
+        else:
+            intent_target = self._profile_vec.get(pid)
+            if intent_target is None and n > 0:
+                intent_target = _unit(self._intent_sum[pid])
+            if intent_target is None:
+                intent_target = self._name_only_vec.get(pid)
         intent = _cos(c.intent, intent_target)
 
         # representative similarity (kNN over member conversations)
@@ -298,11 +373,9 @@ class RetrievalContext:
             rep = 0.5 * top[0] + 0.5 * float(np.mean(top[:3]))
 
         # unique entities and terminology
-        lex = self._lex.score(c.terms, pid, minus=c.terms if member else None)
-        proj_ents = self._entities.get(pid, Counter())
-        if member and c.entities:
-            proj_ents = proj_ents - Counter(c.entities)
-        ent = entity_overlap(c.entities, list(proj_ents))
+        lex = self._lex.score(c.terms, pid, minus=(c.terms + self._own_profile_terms(cid, pid)) if member else None)
+        proj_ents = self._loo_entities(cid, pid) if member else list(self._entities.get(pid, Counter()))
+        ent = entity_overlap(c.entities, proj_ents)
         unique = lex if ent is None else 0.5 * lex + 0.5 * ent
 
         # title similarity
@@ -408,9 +481,10 @@ class RetrievalContext:
         ranked = sorted(pool, key=lambda p: (-scores[p], p))
         k = max(1, k)
         chosen = ranked[:k]
+        kth = scores[chosen[-1]] if chosen else 0.0  # expansion is measured against the k-th, never drifts
         limit = k * MAX_EXPANSION_FACTOR
         for p in ranked[k:]:
-            if len(chosen) >= limit or scores[p] <= 0.0 or scores[p] < scores[chosen[-1]] - self.close_margin:
+            if len(chosen) >= limit or scores[p] <= 0.0 or scores[p] < kth - self.close_margin:
                 break
             chosen.append(p)
         if current is not None and current in feats and current not in chosen:
@@ -453,3 +527,7 @@ def _indexing_doc_hashes(db: Database, ids: list[str]) -> dict[str, str]:
     except ImportError:  # indexing not installed: only content-hash matches count
         return {}
     return {r["id"]: document_hash(r) for r in _conversation_rows(db, ids)}
+
+
+def _entity_key(entity: str) -> str:
+    return " ".join(tokens(entity))

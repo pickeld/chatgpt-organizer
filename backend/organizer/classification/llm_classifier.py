@@ -5,8 +5,11 @@ candidate's profile (purpose, topics, exclusions, representative examples), and 
 `models.LLMClassification`. Its output is never trusted:
 
 - ``target_project_id`` must be one of the candidate ids or NO_MATCH, else the output is rejected;
-- ``probabilities`` keys must be a subset of the candidate ids; values must be finite and in 0..1; they are
-  renormalised to sum to 1, and the target must be the most probable candidate;
+- ``probabilities`` keys must be a subset of the candidate ids; values must be finite and in 0..1; their sum must be
+  within ``PROBABILITY_SUM_TOLERANCE`` of 1, else the output is rejected (a partial or low-mass answer is the model
+  saying it is unsure, and scaling it up would turn that into confidence). Inside the tolerance only rounding is
+  repaired: missing mass goes to NO_MATCH (never to a project), excess mass is scaled down. The target must be the
+  most probable candidate;
 - evidence must cite message ids of *this* conversation; other evidence is dropped. A project target left with no
   evidence is flagged ``evidence_missing`` (the pipeline then routes it to review at most).
 
@@ -38,6 +41,7 @@ PURPOSE = "classify"
 MAX_EVIDENCE = 10
 MAX_CONTRADICTIONS = 10
 _TIE_TOLERANCE = 1e-6
+PROBABILITY_SUM_TOLERANCE = 0.1
 
 
 @dataclass
@@ -104,7 +108,13 @@ def validate_classification(raw: LLMClassification, allowed_ids: list[str] | set
     total = sum(raw.probabilities.values())
     if total <= 0.0:
         return ClassifierOutcome(None, "LLM output rejected: probabilities sum to zero")
-    probs = {k: raw.probabilities.get(k, 0.0) / total for k in sorted(allowed)}
+    if abs(total - 1.0) > PROBABILITY_SUM_TOLERANCE:
+        return ClassifierOutcome(None, f"LLM output rejected: probabilities sum to {total:.2f}, not 1")
+    probs = {k: float(raw.probabilities.get(k, 0.0)) for k in sorted(allowed)}
+    if total < 1.0:
+        probs[NO_MATCH] += 1.0 - total  # unassigned mass means "none of these", never a project
+    else:
+        probs = {k: v / total for k, v in probs.items()}
     if probs[target] + _TIE_TOLERANCE < max(probs.values()):
         return ClassifierOutcome(None, "LLM output rejected: target is not the most probable candidate")
 

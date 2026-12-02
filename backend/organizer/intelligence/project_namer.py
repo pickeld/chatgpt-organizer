@@ -5,7 +5,9 @@ proposes a better one only when the evidence supports it:
 
 - never for empty or ambiguous projects (status ``keep`` with the reason);
 - brand and code names are preserved (a code name stays as the prefix: ``Orion – AI agent harness``);
-- obvious spelling errors are corrected;
+- obvious spelling errors are corrected, conservatively: only a word the project's own evidence never uses, one
+  edit from exactly one vocabulary word with the same first letter ('Finanse' -> 'Finance'); a correctly spelled
+  word ('Printing') must never be "fixed" into another word ('Writing');
 - projects whose name is unknown (the export has no names) get a *suggested* name for review, never applied;
 - proposals are checked for collisions with other projects' names, suggestions and aliases;
 - shared projects, or projects whose sharing status is unknown, are never auto-renamed.
@@ -14,6 +16,11 @@ proposes a better one only when the evidence supports it:
 yet, so ``calibrated_confidence`` stays None and every proposal is ``review`` at most (stated in
 ``blocked_reasons``). Results go to ``name_proposals`` (one ``is_latest`` row per project) and
 ``projects.suggested_name``. Nothing here renames anything.
+
+A user's approval is never silently dropped: while the project still has the name the approval was made for, an
+approved (not yet applied) proposal stays the latest one, whatever the machine proposes now. When the project's
+name changes (user-supplied metadata, PATCH, or an applied rename), proposals made for the old name are retired
+(`retire_stale_proposals`).
 
 Heuristic path (llm=None): only a generic one-word name (Finance, Misc, כללי, ...) is expanded with the
 project's top topics (``Finance – RSU, Spreadsheet & Budget``); other names are kept, apart from spelling fixes.
@@ -149,22 +156,29 @@ def _match_case(src: str, word: str) -> str:
     return word
 
 
-def spelling_fix(name: str, vocabulary: set[str]) -> tuple[str, list[str]]:
-    """Correct words that are one edit (two for long words) away from exactly one vocabulary word.
+def spelling_fix(name: str, vocabulary: set[str], *, attested: set[str] | frozenset[str] = frozenset()
+                 ) -> tuple[str, list[str]]:
+    """Correct words that are one edit away from exactly one vocabulary word sharing their first letter.
 
-    Returns (fixed name, list of 'old -> new'). Identity tokens and known words are never touched.
+    Without a dictionary a valid word cannot be told from a typo ('Printing' is two edits from 'Writing',
+    'Shipping' one from 'Shopping'), so this is deliberately conservative: a word in ``attested`` (words the
+    project's own conversations and profile use) is never touched, the distance limit is 1 for every length, and
+    the first letter must match. Returns (fixed name, list of 'old -> new'). Identity tokens and known words are
+    never touched.
     """
     fixes: list[str] = []
     out = name
     vocab = {v.lower() for v in vocabulary if v and _LATIN.search(v) and " " not in v and len(v) >= 4}
+    seen = {a.lower() for a in attested}
     for w in _words(name):
         lw = w.lower()
         if len(lw) < 4 or not lw.isalpha() or not lw.isascii() or lw in vocab or _IDENTITY.match(w):
             continue
         if singular(lw) in vocab or topic_key(lw) in _GENERIC_KEYS:
             continue
-        limit = 2 if len(lw) >= 8 else 1
-        hits = sorted({v for v in vocab if _damerau(lw, v, limit) <= limit})
+        if lw in seen or singular(lw) in seen:
+            continue  # the project's own evidence uses this word: it is not a typo
+        hits = sorted({v for v in vocab if v[0] == lw[0] and _damerau(lw, v, 1) <= 1})
         if len(hits) == 1:
             fixed = _match_case(w, hits[0])
             out = re.sub(rf"(?<!\w){re.escape(w)}(?!\w)", fixed, out, count=1)
@@ -213,6 +227,30 @@ class _Ctx:
         for r in db.query("SELECT project_id, alias FROM project_aliases"):
             self.aliases.setdefault(r["project_id"], []).append(r["alias"])
         self.proposed: dict[str, str] = {}  # names proposed earlier in this run
+        self.approved: dict[str, str] = {    # renames the user approved that are not applied yet
+            r["project_id"]: r["proposed_name"]
+            for r in db.query("SELECT project_id, proposed_name FROM name_proposals WHERE is_latest = 1 "
+                              "AND status = 'approved' AND proposed_name IS NOT NULL")
+        }
+        self._attested: dict[str, frozenset[str]] = {}
+
+    def attested(self, project: dict, profile: ProjectProfile) -> frozenset[str]:
+        """Lower-case words the project's own evidence uses: member titles, summaries, intents, topics,
+        entities and the profile's purpose, topics and entities."""
+        pid = project["id"]
+        if pid not in self._attested:
+            texts: list[str] = [profile.purpose or "", *profile.primary_topics, *profile.unique_entities]
+            for r in self.db.query("SELECT title, summary, primary_intent, topics, entities FROM conversations "
+                                   "WHERE current_project_id = ? AND missing_in_source = 0", (pid,)):
+                texts += [r["title"] or "", r["summary"] or "", r["primary_intent"] or ""]
+                for col in ("topics", "entities"):
+                    vals = loads(r[col], []) or []
+                    texts += [v for v in vals if isinstance(v, str)] if isinstance(vals, list) else []
+            words: set[str] = set()
+            for t in texts:
+                words.update(w.lower() for w in _words(t))
+            self._attested[pid] = frozenset(words)
+        return self._attested[pid]
 
     def collision(self, project_id: str, name: str) -> str | None:
         key = normalise_name(name)
@@ -225,6 +263,8 @@ class _Ctx:
                 taken.append(p["suggested_name"])
             if p["id"] in self.proposed:
                 taken.append(self.proposed[p["id"]])
+            if p["id"] in self.approved:
+                taken.append(self.approved[p["id"]])
             if any(normalise_name(t) == key for t in taken if t):
                 return p["current_name"]
         return None
@@ -237,16 +277,21 @@ def _keep(project: dict, reason: str, confidence: float = 0.0, *, blocked: bool 
                         blocked_reasons=[reason] if blocked else [])
 
 
-def _spelling(current: str, profile: ProjectProfile) -> tuple[str, list[str]]:
+def _spelling(current: str, profile: ProjectProfile, attested: frozenset[str] = frozenset()
+              ) -> tuple[str, list[str]]:
     """Spelling fixes for a known name. A one-word name is only corrected towards a generic word
-    ('Finanse' -> 'Finance'): any other single word may be a code name ('Orion' must not become 'Orin')."""
-    vocab = set(GENERIC_EN)
+    ('Finanse' -> 'Finance'): any other single word may be a code name ('Orion' must not become 'Orin'). A longer
+    name is only corrected towards the project's own topics and entities, never towards the generic word list
+    ('Bambu 3D Printing' must not become 'Bambu 3D Writing')."""
     if len(_words(current)) > 1:
-        vocab |= set(profile.primary_topics + profile.unique_entities)
-    return spelling_fix(current, vocab)
+        vocab = {w for t in profile.primary_topics + profile.unique_entities for w in _words(t)}
+    else:
+        vocab = set(GENERIC_EN)
+    return spelling_fix(current, vocab, attested=attested)
 
 
-def _heuristic(project: dict, profile: ProjectProfile) -> tuple[str | None, str, list[str]]:
+def _heuristic(project: dict, profile: ProjectProfile, attested: frozenset[str] = frozenset()
+               ) -> tuple[str | None, str, list[str]]:
     """(proposed name or None, rationale, evidence) without a model."""
     current = project["current_name"]
     evidence = [f"topic: {t}" for t in profile.primary_topics[:5]]
@@ -256,7 +301,7 @@ def _heuristic(project: dict, profile: ProjectProfile) -> tuple[str | None, str,
             return None, "current name unknown and no topics to suggest one from", evidence
         return phrase, "current name unknown; suggestion from the project's top topics", evidence
 
-    base, fixes = _spelling(current, profile)
+    base, fixes = _spelling(current, profile, attested)
     notes = [f"spelling: {f}" for f in fixes]
     if is_generic(base):
         phrase = topic_phrase(profile.primary_topics, prefer_script_of=base, exclude=base,
@@ -307,11 +352,12 @@ def _starts_with_identity(proposed: str, code: str) -> bool:
     return len(code) >= 4 and _damerau(first, code.casefold(), 1) <= 1
 
 
-def _apply_identity(project: dict, profile: ProjectProfile, proposed: str) -> tuple[str | None, str | None]:
+def _apply_identity(project: dict, profile: ProjectProfile, proposed: str,
+                    attested: frozenset[str] = frozenset()) -> tuple[str | None, str | None]:
     """Enforce brand / code name preservation. Returns (name, problem)."""
     if not project["name_known"]:
         return proposed, None
-    current, _ = _spelling(project["current_name"], profile)  # identity is the corrected spelling
+    current, _ = _spelling(project["current_name"], profile, attested)  # identity is the corrected spelling
     code = code_name(current)
     if code and not _starts_with_identity(proposed, code):
         rest = re.sub(rf"(?<!\w){re.escape(code)}(?!\w)", "", proposed, flags=re.I)
@@ -333,7 +379,8 @@ async def _propose_one(project: dict, profile: ProjectProfile | None, llm: LLMCl
     if profile.is_ambiguous:
         return _keep(project, "profile is ambiguous (too few or unrelated conversations): not renamed on guesswork")
 
-    proposed, rationale, evidence = _heuristic(project, profile)
+    attested = ctx.attested(project, profile)
+    proposed, rationale, evidence = _heuristic(project, profile, attested)
     raw_conf = round(0.6 * profile.profile_confidence, 3)
     if llm is not None:
         out = await _llm(llm, project, profile, ctx)
@@ -356,7 +403,7 @@ async def _propose_one(project: dict, profile: ProjectProfile | None, llm: LLMCl
 
     blocked: list[str] = []
     if proposed:
-        fixed, problem = _apply_identity(project, profile, proposed)
+        fixed, problem = _apply_identity(project, profile, proposed, attested)
         if problem:
             return _keep(project, problem, raw_conf)
         proposed = fixed
@@ -395,11 +442,19 @@ def _row_to_proposal(r: dict) -> NameProposal:
 
 
 def _persist(db: Database, p: NameProposal, profile_version: int | None) -> NameProposal:
-    """Store as the latest proposal unless it equals the latest one or the user already decided on it."""
+    """Store as the latest proposal unless it equals the latest one or the user already decided on it.
+
+    An approved, not yet applied proposal for the project's current name always stays the latest one: the user's
+    decision wins over whatever the machine proposes now (it is retired only when the name changes).
+    """
     latest = db.one("SELECT * FROM name_proposals WHERE project_id = ? AND is_latest = 1 "
                     "ORDER BY created_at DESC LIMIT 1", (p.project_id,))
     if latest is not None:
         same_name = (latest["proposed_name"] or None) == (p.proposed_name or None)
+        if latest["status"] == "approved" and latest["current_name"] == p.current_name:
+            if not same_name:
+                log.info("name proposal for %s kept: the user approved a rename", p.project_id)
+            return _row_to_proposal(dict(latest))
         if same_name and latest["status"] in _USER_DECIDED:
             return _row_to_proposal(dict(latest))
         if (same_name and latest["status"] == p.status and latest["current_name"] == p.current_name
@@ -420,6 +475,31 @@ def _persist(db: Database, p: NameProposal, profile_version: int | None) -> Name
         conn.execute("UPDATE projects SET suggested_name = ? WHERE id = ?",
                      (p.proposed_name if p.status in ("review", "auto_eligible") else None, p.project_id))
     return p
+
+
+def retire_stale_proposals(db: Database, project_ids: list[str] | None = None) -> int:
+    """Retire latest proposals made for a name the project no longer has (``current_name`` differs).
+
+    Call after a project's name changes outside the namer. Retired rows stay in the history (``is_latest = 0``);
+    ``projects.suggested_name`` is cleared, and the next 'name' stage proposes afresh for the new name. Applied
+    proposals are history already and are left alone. Returns the number of retired proposals.
+    """
+    sql = ("SELECT n.id, n.project_id FROM name_proposals n JOIN projects p ON p.id = n.project_id "
+           "WHERE n.is_latest = 1 AND n.status != 'applied' AND n.current_name != p.current_name")
+    params: list[str] = []
+    if project_ids is not None:
+        if not project_ids:
+            return 0
+        sql += f" AND n.project_id IN ({','.join('?' * len(project_ids))})"
+        params = list(project_ids)
+    rows = db.query(sql, params)
+    if not rows:
+        return 0
+    with db.tx() as conn:
+        for r in rows:
+            conn.execute("UPDATE name_proposals SET is_latest = 0 WHERE id = ?", (r["id"],))
+            conn.execute("UPDATE projects SET suggested_name = NULL WHERE id = ?", (r["project_id"],))
+    return len(rows)
 
 
 async def propose_names(db: Database, llm: LLMClient | None, settings: Settings) -> list[NameProposal]:
