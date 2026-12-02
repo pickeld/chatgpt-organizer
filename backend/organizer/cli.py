@@ -131,9 +131,18 @@ def import_cmd(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Import an official ChatGPT export, then analyze, profile and classify."""
+    from .integrations.export_importer import ExportError, ImportBusy
+
     st = _state(ctx)
-    res = services.import_and_process(st.db, st.settings, export, actor=ACTOR, source_name=export.name,
-                                      pipeline=False, progress=None if as_json else _progress_printer())
+    try:
+        # import_export takes the import lock: a server job or another CLI importing the same database makes
+        # this fail at once instead of running two imports side by side.
+        res = services.import_and_process(st.db, st.settings, export, actor=ACTOR, source_name=export.name,
+                                          pipeline=False, progress=None if as_json else _progress_printer())
+    except ImportBusy as e:
+        raise services.Conflict(str(e)) from e
+    except ExportError as e:
+        raise services.Invalid(str(e)) from e
     if names is not None:
         entries = json.loads(names.read_text(encoding="utf-8"))
         if not isinstance(entries, list):
@@ -331,11 +340,16 @@ def sync(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> N
     if as_json:
         _print_json(res)
         return
+    drift = (res.get("drift") or {}).get("counts") or {}
     console.print(_kv_table("Sync", [("status", res["status"]), ("files", res["files_seen"]),
                                      ("imported", len(res["imported"])), ("duplicates", len(res["duplicates"])),
-                                     ("errors", len(res["errors"])), ("pipeline", res["pipeline"] is not None)]))
+                                     ("errors", len(res["errors"])), ("pipeline", res["pipeline"] is not None),
+                                     *[(f"drift: {k}", v) for k, v in drift.items() if v]]))
+    if res.get("message"):
+        err.print(f"[yellow]{res['message']}[/yellow]")
     for e in res["errors"]:
-        err.print(f"[red]{e['file']}[/red]: {e['error']}")
+        retry = " (left in the inbox; retried next run)" if e.get("retry") else ""
+        err.print(f"[red]{e['file']}[/red]: {e['error']}{retry}")
 
 
 # --------------------------------------------------------------------------- review

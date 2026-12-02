@@ -1,8 +1,9 @@
 """Background job runner: one worker thread draining a FIFO queue; state persisted in the `jobs` table.
 
 One worker means only one pipeline-type job (import, pipeline, sync, evaluation) runs at a time; the others wait
-in the queue. A failing job is recorded as `failed` and the worker keeps going. On start, jobs left `running`
-or `queued` by a previous process are marked failed (interrupted).
+in the queue. A failing job is recorded as `failed` and the worker keeps going. On the first start, jobs left
+`running` or `queued` by a previous process are marked failed (interrupted), imports it left `running` are marked
+failed, and uploaded exports no job will read any more are deleted.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..services import job_dict
@@ -71,33 +73,58 @@ class _Queued:
 
 
 class JobRunner:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, *, uploads_dir: Path | None = None):
         self.db = db
+        self.uploads_dir = uploads_dir
         self._q: queue.Queue[Any] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._current: str | None = None
+        self._own: set[str] = set()  # jobs this runner created: never "stale"
+        self._recovered = False
+        self._created = time.time()
 
     # -- lifecycle ----------------------------------------------------------
     def start(self) -> None:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
-            self.recover_stale()
+            if not self._recovered:  # once: a lazy (re)start must not touch jobs this process queued
+                self._recovered = True
+                self.recover_stale()
             self._thread = threading.Thread(target=self._loop, name="organizer-jobs", daemon=True)
             self._thread.start()
 
     def recover_stale(self) -> int:
-        """Mark jobs a previous process left running/queued as failed (they cannot resume)."""
+        """Clean up after a previous process; returns how many jobs were marked failed.
+
+        Jobs it left running/queued are marked failed (they cannot resume); jobs this runner created are left
+        alone. Imports it left `running` are marked failed, and uploads older than this runner are deleted: no
+        job of this process uses them and a job of the previous one can never run.
+        """
+        own = sorted(self._own)
+        marks = ",".join("?" * len(own))
         with self.db.tx() as c:
             cur = c.execute(
-                "UPDATE jobs SET status = 'failed', finished_at = ?, error = COALESCE(error, ?) "
-                "WHERE status IN ('running', 'queued')",
-                (utcnow(), "interrupted: the server stopped before the job finished"),
+                "UPDATE jobs SET status = 'failed', finished_at = ?, error = COALESCE(error, ?) "  # noqa: S608
+                f"WHERE status IN ('running', 'queued'){f' AND id NOT IN ({marks})' if own else ''}",
+                (utcnow(), "interrupted: the server stopped before the job finished", *own),
             )
             n = cur.rowcount
         if n:
             log.warning("marked interrupted jobs as failed", extra={"count": n})
+        try:
+            from ..integrations.export_importer import recover_interrupted_imports
+
+            if imports := recover_interrupted_imports(self.db):
+                log.warning("marked interrupted imports as failed", extra={"count": imports})
+        except ImportError:
+            pass
+        if self.uploads_dir is not None:
+            from .uploads import sweep_uploads
+
+            if removed := sweep_uploads(self.uploads_dir, older_than=self._created):
+                log.warning("deleted leftover uploads", extra={"count": removed})
         return n
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -106,6 +133,11 @@ class JobRunner:
             return
         self._q.put(_STOP)
         t.join(timeout)
+        if t.is_alive():
+            # Still busy with a long job: keep the handle so a later submit() does not start a second worker
+            # next to it (one job at a time). It exits after the job, at the stop marker.
+            log.warning("job worker still running after stop timeout")
+            return
         self._thread = None
 
     @property
@@ -123,6 +155,7 @@ class JobRunner:
                 if existing:
                     return str(existing)
             job_id = new_id("job")
+            self._own.add(job_id)
             with self.db.tx() as c:
                 c.execute("INSERT INTO jobs (id, kind, status, progress, message, created_at) "
                           "VALUES (?,?,?,?,?,?)", (job_id, kind, "queued", 0.0, message, utcnow()))
@@ -169,7 +202,7 @@ class JobRunner:
             result = item.fn(ctx) or {}
             with self.db.tx() as c:
                 c.execute("UPDATE jobs SET status = 'succeeded', progress = 1.0, finished_at = ?, message = ?, "
-                          "result = ? WHERE id = ?", (utcnow(), "done", dumps(result), item.job_id))
+                          "result = ?, error = NULL WHERE id = ?", (utcnow(), "done", dumps(result), item.job_id))
             log.info("job succeeded", extra={"job_id": item.job_id, "kind": item.kind,
                                              "seconds": round(time.monotonic() - started, 2)})
         except BaseException as e:  # noqa: BLE001 - the worker must survive every job failure

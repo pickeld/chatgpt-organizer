@@ -161,7 +161,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = open_db(base.db_path)
     auth = AuthManager(base.auth, db)  # refuses to start when misconfigured
     effective = services.effective_settings(db, base)
-    runner = JobRunner(db)
+    runner = JobRunner(db, uploads_dir=base.uploads_dir)
 
     scheduler = None
     if base.scheduler_enabled:

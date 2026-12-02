@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi.concurrency import run_in_threadpool
 
 from .. import services
 from ..config import Settings
@@ -26,17 +27,27 @@ async def upload_import(request: Request, pipeline: bool = Query(True), actor: s
     """Upload a ChatGPT export (.zip or conversations JSON); a job imports it, then runs the pipeline."""
     base: Settings = request.app.state.settings
     saved = await receive_upload(request, base.uploads_dir, max_bytes=base.max_upload_bytes)
-    db.audit(actor, "import.upload", "import", None,
-             {"source_name": saved.display_name, "size": saved.size, "kind": saved.kind})
     app_state = request.app.state
 
     def job(ctx: JobContext) -> dict[str, Any]:
-        res = services.import_and_process(db, app_state.settings, saved.path, actor=actor,
-                                          source_name=saved.display_name, pipeline=pipeline, progress=ctx.progress)
-        saved.path.unlink(missing_ok=True)  # the content now lives in the database
-        return res
+        try:
+            return services.import_and_process(db, app_state.settings, saved.path, actor=actor,
+                                               source_name=saved.display_name, pipeline=pipeline,
+                                               progress=ctx.progress)
+        finally:
+            # Imported or not, the raw export must not linger on disk (the content now lives in the database).
+            saved.path.unlink(missing_ok=True)
 
-    return {"job_id": runner.submit("import", job)}
+    try:
+        # DB writes run in a worker thread: they may wait for the database write lock (a running import),
+        # which must never block the event loop.
+        await run_in_threadpool(db.audit, actor, "import.upload", "import", None,
+                                {"source_name": saved.display_name, "size": saved.size, "kind": saved.kind})
+        job_id = await run_in_threadpool(runner.submit, "import", job)
+    except BaseException:
+        saved.path.unlink(missing_ok=True)
+        raise
+    return {"job_id": job_id}
 
 
 @router.get("/imports", response_model=list[ImportRow])

@@ -1316,10 +1316,7 @@ def import_and_process(db: Database, settings: Settings, path: Path, *, actor: s
         return lambda f, m: progress(lo + (hi - lo) * max(0.0, min(1.0, f)), m)
 
     imp_hi = 0.3 if pipeline else 0.9
-    res = as_dict(importer.import_export(db, path, actor=actor, progress=sub(0.0, imp_hi)))
-    if source_name and res.get("import_id"):
-        with db.tx() as c:
-            c.execute("UPDATE imports SET source_name = ? WHERE id = ?", (source_name, res["import_id"]))
+    res = as_dict(importer.import_export(db, path, actor=actor, progress=sub(0.0, imp_hi), source_name=source_name))
     verification: dict[str, Any]
     try:
         executor = lazy("execution.executor")

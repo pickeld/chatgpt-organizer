@@ -7,7 +7,8 @@ parsed one conversation at a time, and names inside the archive are never used a
 Public API (see docs/ARCHITECTURE.md and docs/EXPORT_FORMAT.md):
 
 - `parse_export(path) -> ParsedExport`
-- `import_export(db, path, *, actor, progress=None) -> ImportResult`
+- `import_export(db, path, *, actor, progress=None, source_name=None) -> ImportResult`
+- `import_lock(db)` (one import / inbox sync at a time, across processes), `recover_interrupted_imports(db)`
 - `apply_project_metadata(db, entries, *, actor) -> dict`
 - `parse_project_sidecar(path) -> list[dict]`
 - helpers: `parse_project_url`, `slug_to_name`, `project_membership`, `parse_conversation`, `iter_json_array`
@@ -21,14 +22,21 @@ import json
 import math
 import re
 import stat
+import threading
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, TypedDict
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not POSIX: the import lock is then per process only
+    fcntl = None  # type: ignore[assignment]
 
 from ..discovery.hashing import ROLE_WEIGHTS, content_hash
 from ..discovery.snapshots import SnapshotRow, create_snapshot
@@ -90,6 +98,9 @@ class ImportLimits:
 
 
 DEFAULT_LIMITS = ImportLimits()
+PRESCAN_SHARE = 0.3  # share of the reader's progress spent on the validating first pass
+IMPORT_BATCH_CONVERSATIONS = 200  # conversations written per transaction (other writers run in between)
+IMPORT_BATCH_MESSAGES = 20_000
 
 
 class ImportStats(TypedDict, total=False):
@@ -105,6 +116,8 @@ class ImportStats(TypedDict, total=False):
     export_complete: bool
     duplicates: int
     messages_imported: int
+    conversations_stale: int
+    missing_protected: int
     content: dict[str, Any]
 
 
@@ -158,6 +171,34 @@ def _epoch(value: Any) -> float | None:
     if iso is None:
         return None
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def _raw_conversation_id(obj: Any) -> str | None:
+    """The id `parse_conversation` would use, without parsing the rest."""
+    if not isinstance(obj, dict):
+        return None
+    cid = obj.get("conversation_id") or obj.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        return None
+    return cid.strip()
+
+
+def _raw_update_epoch(obj: dict[str, Any]) -> float:
+    """Ordering time of a raw conversation: update_time, else its newest message, else create_time."""
+    ts = _epoch(obj.get("update_time"))
+    if ts is not None:
+        return ts
+    mapping = obj.get("mapping")
+    times: list[float] = []
+    if isinstance(mapping, dict):
+        for node in mapping.values():
+            msg = node.get("message") if isinstance(node, dict) else None
+            t = _epoch(msg.get("create_time")) if isinstance(msg, dict) else None
+            if t is not None:
+                times.append(t)
+    if times:
+        return max(times)
+    return _epoch(obj.get("create_time")) or 0.0
 
 
 def _strip_asset_scheme(pointer: str) -> str:
@@ -737,8 +778,12 @@ class ExportReader:
     `missing_fields`, `stats` and `projects()` describe what was read.
     """
 
-    def __init__(self, path: str | Path, limits: ImportLimits = DEFAULT_LIMITS):
+    def __init__(self, path: str | Path, limits: ImportLimits = DEFAULT_LIMITS, *, display_name: str | None = None):
         self.path = Path(path)
+        # The name the user gave the file. An upload is stored under a generated name, so the completeness
+        # rule for a bare file ("only conversations.json is the whole export") must use the original name.
+        shown = PurePosixPath((display_name or "").replace("\\", "/")).name
+        self.display_name = shown or self.path.name
         self.limits = limits
         self.files_seen: list[str] = []
         self.warnings: list[str] = []
@@ -750,7 +795,6 @@ class ExportReader:
         self._zip: zipfile.ZipFile | None = None
         self._members: list[_Member] = []
         self._projects: dict[str, int] = {}
-        self._seen: dict[str, float] = {}
         self._total = 0
         if not self.path.is_file():
             raise ExportError(f"export file not found: {self.path.name}")
@@ -783,7 +827,7 @@ class ExportReader:
 
     # -- opening ------------------------------------------------------------
     def _open_bare(self) -> None:
-        name = self.path.name
+        name = self.display_name
         m = CONVERSATION_FILE_RE.match(name)
         size = self.path.stat().st_size
         if size > self.limits.max_conversation_file_bytes:
@@ -896,11 +940,12 @@ class ExportReader:
                 f"export_manifest.json lists {len(missing)} conversation file(s) missing from the zip")
 
     # -- streaming ----------------------------------------------------------
-    def iter_conversations(self, progress: Progress = None) -> Iterator[ParsedConversation]:
-        """Yield parsed conversations. A duplicate id is yielded again only if it is newer."""
+    def _raw_items(self, progress: Progress, lo: float, hi: float, label: str) -> Iterator[Any]:
+        """Yield every raw conversation object of every member, in file order (one full read of the export)."""
         total_bytes = sum(m.size for m in self._members) or 1
         done_bytes = 0
         lim = self.limits
+        n = 0
         for member in self._members:
             text, counter = _open_text(member.opener(), lim.max_conversation_file_bytes, member.name)
             with text:
@@ -919,24 +964,10 @@ class ExportReader:
                     else:
                         raise ExportError(f"{PurePosixPath(member.name).name}: not a JSON array of conversations")
                     for raw in items:
-                        self._total += 1
-                        if self._total > lim.max_conversations:
-                            raise UnsafeExportError("export has too many conversations")
-                        conv = parse_conversation(raw, asset_names=self.asset_names, stats=self.stats)
-                        if conv is None:
-                            self.completeness_issues.append("a conversation record without an id was skipped")
-                            continue
-                        ts = _epoch(conv.updated_at) or 0.0
-                        if conv.id in self._seen:
-                            self.duplicates += 1
-                            if ts <= self._seen[conv.id]:
-                                continue
-                        self._seen[conv.id] = ts
-                        if conv.project_id:
-                            self._projects[conv.project_id] = self._projects.get(conv.project_id, 0) + 1
-                        _safe_progress(progress, (done_bytes + counter.consumed) / total_bytes,
-                                       f"parsed {len(self._seen)} conversations")
-                        yield conv
+                        n += 1
+                        _safe_progress(progress, lo + (hi - lo) * (done_bytes + counter.consumed) / total_bytes,
+                                       f"{label} {n} conversations")
+                        yield raw
                 except json.JSONDecodeError as e:
                     raise ExportError(f"{PurePosixPath(member.name).name}: malformed JSON ({e.msg})") from None
                 except RecursionError:
@@ -944,6 +975,53 @@ class ExportReader:
                 except UnicodeDecodeError:
                     raise ExportError(f"{PurePosixPath(member.name).name}: not UTF-8") from None
             done_bytes += member.size
+
+    def _prescan(self, progress: Progress) -> dict[str, int]:
+        """First pass: validate the whole export and pick, per conversation id, the copy to keep.
+
+        Returns `{conversation id: ordinal of the newest copy}` (ties keep the first copy). Nothing is parsed
+        beyond the id and the update time, and nothing is written, so a malformed or oversized export fails here
+        before the database is touched.
+        """
+        best: dict[str, tuple[float, int]] = {}
+        for ordinal, raw in enumerate(self._raw_items(progress, 0.0, PRESCAN_SHARE, "checked")):
+            self._total += 1
+            if self._total > self.limits.max_conversations:
+                raise UnsafeExportError("export has too many conversations")
+            cid = _raw_conversation_id(raw)
+            if cid is None:
+                continue
+            ts = _raw_update_epoch(raw)
+            prev = best.get(cid)
+            if prev is None:
+                best[cid] = (ts, ordinal)
+                continue
+            self.duplicates += 1
+            if ts > prev[0]:
+                best[cid] = (ts, ordinal)
+        return {cid: ordinal for cid, (_, ordinal) in best.items()}
+
+    def iter_conversations(self, progress: Progress = None) -> Iterator[ParsedConversation]:
+        """Yield parsed conversations, one per id: the newest copy when an id appears more than once.
+
+        Reads the export twice: a validating pre-scan picks the newest copy of every id, then the second pass
+        parses and yields only those copies, so an older duplicate is never handed to the caller.
+        """
+        winners = self._prescan(progress)
+        ordinal = -1
+        for ordinal, raw in enumerate(self._raw_items(progress, PRESCAN_SHARE, 1.0, "parsed")):
+            cid = _raw_conversation_id(raw)
+            if cid is not None and winners.get(cid) != ordinal:
+                continue  # an older (or equally old, later) copy of a duplicated id
+            conv = parse_conversation(raw, asset_names=self.asset_names, stats=self.stats)
+            if conv is None:
+                self.completeness_issues.append("a conversation record without an id was skipped")
+                continue
+            if conv.project_id:
+                self._projects[conv.project_id] = self._projects.get(conv.project_id, 0) + 1
+            yield conv
+        if ordinal + 1 != self._total:
+            raise ExportError("the export file changed while it was being read")
         if self.duplicates:
             self.warnings.append(f"{self.duplicates} duplicate conversation id(s) in the export (newest kept)")
         for ctype, n in sorted(self.stats.unknown_content_types.items()):
@@ -1078,6 +1156,83 @@ def _insert_messages(c: Any, conv: ParsedConversation) -> None:
     )
 
 
+class ImportBusy(RuntimeError):
+    """Another import or inbox sync holds the import lock (a server job, or the CLI in another process)."""
+
+
+@dataclass
+class _HeldLock:
+    handle: IO[str] | None
+    owner: int
+    depth: int
+
+
+_LOCKS_GUARD = threading.Lock()
+_LOCKS: dict[str, _HeldLock] = {}
+INTERRUPTED_IMPORT = "interrupted: the process stopped before the import finished"
+
+
+def _lock_file(db: Database) -> str | None:
+    return None if db.path == ":memory:" else f"{db.path}.import-lock"
+
+
+@contextmanager
+def import_lock(db: Database) -> Iterator[None]:
+    """Hold the import lock: at most one import / inbox sync per database, across threads and processes.
+
+    Cross-process exclusion uses `flock` on a file next to the database, so the kernel releases it when the
+    holder dies (no stale lease to expire). Re-entrant within one thread (a sync holds it around its imports).
+    Raises `ImportBusy` at once when someone else holds it.
+    """
+    key = _lock_file(db) or f"memory:{id(db)}"
+    me = threading.get_ident()
+    with _LOCKS_GUARD:
+        held = _LOCKS.get(key)
+        if held is not None:
+            if held.owner != me:
+                raise ImportBusy("another import or sync is already running; try again when it has finished")
+            held.depth += 1
+        else:
+            handle: IO[str] | None = None
+            path = _lock_file(db)
+            if path is not None and fcntl is not None:
+                handle = open(path, "a+", encoding="utf-8")  # noqa: SIM115 - closed on release
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    handle.close()
+                    raise ImportBusy("another import or sync is already running (perhaps the CLI or the server); "
+                                     "try again when it has finished") from None
+            held = _HeldLock(handle, me, 1)
+            _LOCKS[key] = held
+    try:
+        yield
+    finally:
+        with _LOCKS_GUARD:
+            held.depth -= 1
+            if held.depth == 0:
+                _LOCKS.pop(key, None)
+                if held.handle is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(held.handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        held.handle.close()
+
+
+def recover_interrupted_imports(db: Database) -> int:
+    """Mark `imports` rows left `running` by a process that died as failed. Returns how many.
+
+    Only runs when the import lock is free: a row is `running` for real only while its importer holds the lock.
+    """
+    try:
+        with import_lock(db), db.tx() as c:
+            return c.execute("UPDATE imports SET status = 'failed', error = COALESCE(error, ?) "
+                             "WHERE status = 'running'", (INTERRUPTED_IMPORT,)).rowcount
+    except ImportBusy:
+        return 0
+
+
 def import_export(
     db: Database,
     path: str | Path,
@@ -1086,129 +1241,216 @@ def import_export(
     progress: Progress = None,
     limits: ImportLimits = DEFAULT_LIMITS,
     assume_complete: bool | None = None,
+    source_name: str | None = None,
 ) -> ImportResult:
-    """Import an export transactionally and take an immutable snapshot.
+    """Import an export and take an immutable snapshot.
 
-    - Conversations are deduplicated by stable id; unchanged ones only get `last_seen_at` bumped.
-    - Changed ones get fresh messages and content hash (their `analyzed_hash` then no longer matches).
-    - Conversations absent from the export are flagged `missing_in_source = 1` (never deleted), and only when
-      the export looks complete (`assume_complete` overrides the heuristic).
-    - Raises `ExportError` / `UnsafeExportError`; the `imports` row is then marked failed and nothing else changes.
+    - `source_name` is the user's name for the file (an upload is stored under a generated name); it is recorded
+      on the import and decides whether a bare JSON file counts as the whole export (`conversations.json`).
+    - The whole export is validated first (a pre-scan); a malformed or oversized export fails before anything
+      is written. Conversations are then written in short batched transactions, so job progress is visible and
+      other writers are not blocked for the whole import. Missing-marking, the snapshot and the `succeeded`
+      status are written together in one final transaction.
+    - Conversations are deduplicated by stable id (the newest copy in the export wins); unchanged ones only get
+      `last_seen_at` bumped. Changed ones get fresh messages and content hash (`analyzed_hash` no longer matches).
+    - A conversation whose stored copy is newer than the export's copy is left as it is (`conversations_stale`):
+      an older export never rolls back newer data.
+    - Conversations absent from the export are flagged `missing_in_source = 1` (never deleted), only when the
+      export looks complete, and never when a stored conversation was updated after the export's newest
+      conversation (the export is then older than data already imported). `assume_complete=True` is the
+      caller's word that this is the whole, current export and overrides both checks.
+    - Only one import runs at a time (`ImportBusy` otherwise, also across processes).
+    - Raises `ExportError` / `UnsafeExportError`; the `imports` row is then marked failed, no snapshot is taken
+      and nothing is marked missing.
     """
     path = Path(path)
     if not path.is_file():
         raise ExportError(f"export file not found: {path.name}")
-    import_id = new_id("imp")
-    sha = _sha256_file(path)
-    started = utcnow()
-    with db.tx() as c:
-        c.execute("INSERT INTO imports (id, source_name, source_sha256, imported_at, status) VALUES (?,?,?,?,?)",
-                  (import_id, path.name, sha, started, "running"))
-    _safe_progress(progress, 0.0, "reading export")
-    try:
-        result = _run_import(db, path, import_id, sha, actor=actor, progress=progress, limits=limits,
-                             assume_complete=assume_complete)
-    except Exception as e:
-        msg = str(e) if isinstance(e, ExportError) else f"{type(e).__name__}: import failed"
+    shown = PurePosixPath((source_name or "").replace("\\", "/")).name or path.name
+    with import_lock(db):
+        recover_interrupted_imports(db)  # we hold the lock: any row still 'running' belongs to a dead process
+        import_id = new_id("imp")
+        sha = _sha256_file(path)
+        started = utcnow()
         with db.tx() as c:
-            c.execute("UPDATE imports SET status = 'failed', error = ? WHERE id = ?", (msg, import_id))
-        db.audit(actor, "import.failed", "import", import_id, {"source_name": path.name, "error": msg})
-        raise
+            c.execute("INSERT INTO imports (id, source_name, source_sha256, imported_at, status) VALUES (?,?,?,?,?)",
+                      (import_id, shown, sha, started, "running"))
+        _safe_progress(progress, 0.0, "reading export")
+        try:
+            result = _run_import(db, path, import_id, sha, actor=actor, progress=progress, limits=limits,
+                                 assume_complete=assume_complete, source_name=shown)
+        except BaseException as e:
+            msg = str(e) if isinstance(e, ExportError) else f"{type(e).__name__}: import failed"
+            with db.tx() as c:
+                c.execute("UPDATE imports SET status = 'failed', error = ? WHERE id = ?", (msg, import_id))
+            db.audit(actor, "import.failed", "import", import_id, {"source_name": shown, "error": msg})
+            raise
     _safe_progress(progress, 1.0, "import finished")
     return result
 
 
+def _is_stale(conv: ParsedConversation, stored: Any) -> bool:
+    """True when the database already holds a newer copy of this conversation than the export does."""
+    if stored is None:
+        return False
+    new, old = _epoch(conv.updated_at), _epoch(stored["updated_at"])
+    return new is not None and old is not None and new < old
+
+
+class _ImportRun:
+    """State of one `_run_import`: what was seen, counted and must go into the snapshot."""
+
+    def __init__(self, db: Database, now: str):
+        self.db = db
+        self.now = now
+        self.counts: Counter[str] = Counter()
+        self.status_by_id: dict[str, str] = {}
+        self.snap_rows: dict[str, SnapshotRow] = {}
+        self.projects_seen: set[str] = set()
+        self.membership_events: list[dict[str, Any]] = []
+        self.export_newest: float | None = None
+
+    def write_batch(self, batch: list[ParsedConversation]) -> None:
+        if not batch:
+            return
+        with self.db.tx() as c:
+            for conv in batch:
+                self._write_one(c, conv)
+        batch.clear()
+
+    def _write_one(self, c: Any, conv: ParsedConversation) -> None:
+        ts = _epoch(conv.updated_at)
+        if ts is not None and (self.export_newest is None or ts > self.export_newest):
+            self.export_newest = ts
+        stored = c.execute("SELECT updated_at, content_hash, current_project_id, membership_known, "
+                           "membership_source FROM conversations WHERE id = ?", (conv.id,)).fetchone()
+        if _is_stale(conv, stored):
+            # An older copy than the one stored: keep the stored row (content, membership, missing flag, times).
+            # The snapshot repeats the stored state (membership only when the source itself stated it), so the
+            # newest snapshot never shows a rolled-back membership to verification or the provider.
+            self.status_by_id[conv.id] = "stale"
+            known = bool(stored["membership_known"]) and stored["membership_source"] == "export"
+            self.snap_rows[conv.id] = SnapshotRow(conv.id, stored["content_hash"],
+                                                  stored["current_project_id"] if known else None, known,
+                                                  stored["updated_at"])
+            return
+        if conv.project_id and conv.project_id not in self.projects_seen:
+            self.projects_seen.add(conv.project_id)
+            exists = c.execute("SELECT 1 FROM projects WHERE id = ?", (conv.project_id,)).fetchone()
+            upsert_project(self.db, conv.project_id, None, source="export")
+            if exists is None:
+                self.counts["projects_new"] += 1
+        chash = active_hash(conv)
+        status, membership_changed, old = _upsert_conversation(c, conv, chash, self.now)
+        self.status_by_id[conv.id] = status
+        if membership_changed and status != "new":
+            self.counts["membership_changed"] += 1
+            self.membership_events.append({"conversation_id": conv.id, "from": old.get("current_project_id"),
+                                           "to": conv.project_id})
+        self.counts["messages_imported"] += len(conv.messages) if status != "unchanged" else 0
+        self.snap_rows[conv.id] = SnapshotRow(conv.id, chash, conv.project_id if conv.membership_known else None,
+                                              conv.membership_known, conv.updated_at)
+
+
 def _run_import(
     db: Database, path: Path, import_id: str, sha: str, *, actor: str, progress: Progress, limits: ImportLimits,
-    assume_complete: bool | None,
+    assume_complete: bool | None, source_name: str,
 ) -> ImportResult:
-    now = utcnow()
-    counts: Counter[str] = Counter()
-    status_by_id: dict[str, str] = {}
-    snap_rows: dict[str, SnapshotRow] = {}
-    projects_seen: set[str] = set()
-    membership_events: list[dict[str, Any]] = []
-    with ExportReader(path, limits) as reader, db.tx() as c:
-        previously_present = c.execute(
-            "SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0").fetchone()[0]
+    run = _ImportRun(db, utcnow())
+    with ExportReader(path, limits, display_name=source_name) as reader:
+        previously_present = db.scalar("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0") or 0
+        batch: list[ParsedConversation] = []
+        batch_messages = 0
         for conv in reader.iter_conversations(
                 progress=(lambda f, m: _safe_progress(progress, 0.9 * f, m)) if progress else None):
-            if conv.project_id and conv.project_id not in projects_seen:
-                projects_seen.add(conv.project_id)
-                exists = c.execute("SELECT 1 FROM projects WHERE id = ?", (conv.project_id,)).fetchone()
-                upsert_project(db, conv.project_id, None, source="export")
-                if exists is None:
-                    counts["projects_new"] += 1
-            chash = active_hash(conv)
-            status, membership_changed, old = _upsert_conversation(c, conv, chash, now)
-            if conv.id not in status_by_id:  # duplicates in one export are counted once
-                status_by_id[conv.id] = status
-                if membership_changed and status != "new":
-                    counts["membership_changed"] += 1
-                    membership_events.append({"conversation_id": conv.id, "from": old.get("current_project_id"),
-                                              "to": conv.project_id})
-            counts["messages_imported"] += len(conv.messages) if status != "unchanged" else 0
-            snap_rows[conv.id] = SnapshotRow(conv.id, chash, conv.project_id if conv.membership_known else None,
-                                             conv.membership_known, conv.updated_at)
+            batch.append(conv)
+            batch_messages += len(conv.messages)
+            if len(batch) >= IMPORT_BATCH_CONVERSATIONS or batch_messages >= IMPORT_BATCH_MESSAGES:
+                run.write_batch(batch)
+                batch_messages = 0
+        run.write_batch(batch)
+        status_by_id = run.status_by_id
+        stale = sum(1 for v in status_by_id.values() if v == "stale")
 
-        # completeness: structural checks from the reader, then a shrink heuristic
-        complete = reader.complete
-        if complete and previously_present >= 20 and len(status_by_id) < 0.5 * previously_present:
-            complete = False
-            reader.warnings.append(
-                f"export has {len(status_by_id)} conversations but {previously_present} were present before; "
-                "treating it as partial")
-        if assume_complete is not None:
-            complete = assume_complete
+        with db.tx() as c:
+            # completeness: structural checks from the reader, then a shrink heuristic
+            complete = reader.complete
+            if complete and previously_present >= 20 and len(status_by_id) < 0.5 * previously_present:
+                complete = False
+                reader.warnings.append(
+                    f"export has {len(status_by_id)} conversations but {previously_present} were present before; "
+                    "treating it as partial")
+            if assume_complete is not None:
+                complete = assume_complete
 
-        absent = [r[0] for r in c.execute("SELECT id FROM conversations WHERE missing_in_source = 0").fetchall()
-                  if r[0] not in status_by_id]
-        if complete and absent:
-            c.executemany("UPDATE conversations SET missing_in_source = 1 WHERE id = ?", [(a,) for a in absent])
-        elif absent:
-            reader.warnings.append(f"{len(absent)} known conversation(s) absent from this export; not marked "
-                                   "missing because the export may be partial")
+            absent: list[str] = []
+            protected: list[str] = []
+            for r in c.execute("SELECT id, updated_at, created_at FROM conversations "
+                               "WHERE missing_in_source = 0").fetchall():
+                if r["id"] in status_by_id:
+                    continue
+                absent.append(r["id"])
+                newest = max((t for t in (_epoch(r["updated_at"]), _epoch(r["created_at"])) if t is not None),
+                             default=None)
+                if run.export_newest is not None and newest is not None and newest > run.export_newest:
+                    protected.append(r["id"])  # it existed after this export was taken: absence proves nothing
+            if assume_complete is True:
+                protected = []  # the caller vouches that this is the whole, current export
+            elif stale or protected:
+                reader.warnings.append(
+                    f"this export is older than data already imported ({stale} conversation(s) have a newer stored "
+                    f"copy, kept as is; {len(protected)} absent conversation(s) were updated after the export's "
+                    "newest conversation, not marked missing)")
+                complete = False
+            to_mark = absent if complete else []
+            if to_mark:
+                c.executemany("UPDATE conversations SET missing_in_source = 1 WHERE id = ?", [(a,) for a in to_mark])
+            elif absent and not complete:
+                reader.warnings.append(f"{len(absent)} known conversation(s) absent from this export; not marked "
+                                       "missing because the export may be partial")
 
-        snapshot_id = create_snapshot(db, import_id, source="export", is_complete=complete,
-                                      rows=list(snap_rows.values()))
-        by_status = Counter(status_by_id.values())
-        stats: ImportStats = {
-            "conversations_new": by_status["new"],
-            "conversations_changed": by_status["changed"],
-            "conversations_unchanged": by_status["unchanged"],
-            "conversations_missing": len(absent),
-            "projects_new": counts["projects_new"],
-            "projects_total": len(projects_seen),
-            "conversations_in_export": len(status_by_id),
-            "membership_changed": counts["membership_changed"],
-            "missing_marked": bool(complete and absent),
-            "export_complete": complete,
-            "duplicates": reader.duplicates,
-            "messages_imported": counts["messages_imported"],
-            "content": reader.stats.as_dict(),
-        }
-        missing_fields = reader.missing_fields
-        warnings = list(dict.fromkeys(reader.warnings))
-        c.execute(
-            "UPDATE imports SET status = 'succeeded', snapshot_id = ?, stats = ?, missing_fields = ?, error = NULL "
-            "WHERE id = ?",
-            (snapshot_id, dumps(stats), dumps(missing_fields), import_id),
-        )
-        c.execute(
-            "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES ('export', ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, cursor = excluded.cursor, "
-            "status = excluded.status, details = excluded.details",
-            (now, import_id, "complete" if complete else "partial",
-             dumps({"snapshot_id": snapshot_id, "source_sha256": sha, "files": len(reader.files_seen)})),
-        )
-        for ev in membership_events:
-            db.audit(actor, "conversation.membership_changed_in_source", "conversation", ev["conversation_id"],
-                     {"from": ev["from"], "to": ev["to"], "import_id": import_id})
-        db.audit(actor, "import.completed", "import", import_id, {
-            "source_name": path.name, "source_sha256": sha, "snapshot_id": snapshot_id,
-            "stats": {k: v for k, v in stats.items() if k != "content"}, "missing_fields": missing_fields,
-            "warnings": len(warnings),
-        })
+            snapshot_id = create_snapshot(db, import_id, source="export", is_complete=complete,
+                                          rows=list(run.snap_rows.values()))
+            by_status = Counter(status_by_id.values())
+            stats: ImportStats = {
+                "conversations_new": by_status["new"],
+                "conversations_changed": by_status["changed"],
+                "conversations_unchanged": by_status["unchanged"],
+                "conversations_stale": stale,
+                "conversations_missing": len(absent),
+                "missing_protected": len(protected),
+                "projects_new": run.counts["projects_new"],
+                "projects_total": len(run.projects_seen),
+                "conversations_in_export": len(status_by_id),
+                "membership_changed": run.counts["membership_changed"],
+                "missing_marked": bool(to_mark),
+                "export_complete": complete,
+                "duplicates": reader.duplicates,
+                "messages_imported": run.counts["messages_imported"],
+                "content": reader.stats.as_dict(),
+            }
+            missing_fields = reader.missing_fields
+            warnings = list(dict.fromkeys(reader.warnings))
+            c.execute(
+                "UPDATE imports SET status = 'succeeded', snapshot_id = ?, stats = ?, missing_fields = ?, error = NULL "
+                "WHERE id = ?",
+                (snapshot_id, dumps(stats), dumps(missing_fields), import_id),
+            )
+            c.execute(
+                "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES ('export', ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, cursor = excluded.cursor, "
+                "status = excluded.status, details = excluded.details",
+                (run.now, import_id, "complete" if complete else "partial",
+                 dumps({"snapshot_id": snapshot_id, "source_sha256": sha, "files": len(reader.files_seen)})),
+            )
+            for ev in run.membership_events:
+                db.audit(actor, "conversation.membership_changed_in_source", "conversation", ev["conversation_id"],
+                         {"from": ev["from"], "to": ev["to"], "import_id": import_id})
+            db.audit(actor, "import.completed", "import", import_id, {
+                "source_name": source_name, "source_sha256": sha, "snapshot_id": snapshot_id,
+                "stats": {k: v for k, v in stats.items() if k != "content"}, "missing_fields": missing_fields,
+                "warnings": len(warnings),
+            })
     return {"import_id": import_id, "snapshot_id": snapshot_id, "stats": stats, "warnings": warnings,
             "missing_fields": missing_fields}
 

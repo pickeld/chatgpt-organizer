@@ -1,8 +1,13 @@
 """Incremental sync: import new exports dropped in the inbox, verify marked plan items, refresh the pipeline.
 
 Runs from the scheduler (through the job runner), `organizer sync`, or the API. A new export is recognised by
-its sha256 (not its name); processed files move to `inbox/processed/`, files that fail to import move to
-`inbox/failed/` so a broken file is not retried every interval.
+its sha256 (not its name); processed files move to `inbox/processed/`. A file the importer rejects as a bad
+export (`ExportError`) moves to `inbox/failed/` so it is not retried every interval; any other failure (the
+database busy, a crash) leaves it in the inbox for the next run. Inbox processing holds the import lock, so a
+CLI sync or import in another process cannot process the same files at the same time.
+
+Drift (spec P9): every imported snapshot is compared with the snapshot before it (`reconcile.compare_snapshots`),
+and the result reports what moved between projects, appeared or went missing.
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from typing import Any
 
 from ..config import Settings
 from ..storage.db import Database, dumps, utcnow
+from . import reconcile
+from .snapshots import latest_snapshot
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +32,7 @@ Progress = Callable[[float, str], None] | None
 SYNC_STATE_ID = "incremental"
 EXPORT_SUFFIXES = (".zip", ".json")
 MIN_FILE_AGE_SECONDS = 30.0  # a file modified more recently may still be being copied in
+DRIFT_LIST_LIMIT = 200  # ids listed per drift category (counts are always exact)
 
 
 def sha256_file(path: Path) -> str:
@@ -42,7 +50,10 @@ def _already_imported(db: Database, sha: str) -> str | None:
     return None if v is None else str(v)
 
 
-def _move(src: Path, dest_dir: Path) -> Path:
+def _move(src: Path, dest_dir: Path) -> Path | None:
+    """Move `src` into `dest_dir` under a stamped name; None when `src` is already gone."""
+    if not src.exists():
+        return None
     dest_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     dest = dest_dir / f"{stamp}-{src.name}"
@@ -50,7 +61,10 @@ def _move(src: Path, dest_dir: Path) -> Path:
     while dest.exists():
         dest = dest_dir / f"{stamp}-{n}-{src.name}"
         n += 1
-    shutil.move(str(src), dest)
+    try:
+        shutil.move(str(src), dest)
+    except FileNotFoundError:
+        return None
     return dest
 
 
@@ -66,24 +80,21 @@ def inbox_candidates(inbox: Path, *, min_age: float = MIN_FILE_AGE_SECONDS) -> l
     return sorted(files, key=lambda p: (p.stat().st_mtime, p.name))
 
 
-def _drift(db: Database) -> dict[str, Any] | None:
-    """Drift info from discovery.reconcile when that module offers it (optional)."""
-    try:
-        from . import reconcile  # type: ignore[attr-defined]
-    except ImportError:
+def drift_summary(db: Database, old_snapshot_id: str | None, new_snapshot_id: str | None) -> dict[str, Any] | None:
+    """`reconcile.compare_snapshots` with id lists capped at DRIFT_LIST_LIMIT; None without two snapshots."""
+    if not old_snapshot_id or not new_snapshot_id or old_snapshot_id == new_snapshot_id:
         return None
-    for name in ("drift_report", "detect_drift", "drift_summary"):
-        fn = getattr(reconcile, name, None)
-        if callable(fn):
-            try:
-                res = fn(db)
-                from ..services import as_dict
-
-                return as_dict(res)
-            except Exception as e:  # noqa: BLE001 - drift is informational
-                log.warning("drift report failed", extra={"error_type": type(e).__name__})
-                return {"error": type(e).__name__}
-    return None
+    try:
+        d = reconcile.compare_snapshots(db, old_snapshot_id, new_snapshot_id)
+    except Exception as e:  # noqa: BLE001 - drift is informational
+        log.warning("drift report failed", extra={"error_type": type(e).__name__})
+        return {"error": type(e).__name__}
+    lists = ("moved", "new", "missing", "content_changed", "membership_became_known", "membership_became_unknown")
+    out = {k: v for k, v in d.items() if k not in lists}
+    for k in lists:
+        out[k] = d[k][:DRIFT_LIST_LIMIT]
+    out["truncated"] = any(len(d[k]) > DRIFT_LIST_LIMIT for k in lists)
+    return out
 
 
 def pending_conversations(db: Database) -> int:
@@ -96,7 +107,7 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
              min_file_age: float = MIN_FILE_AGE_SECONDS) -> dict[str, Any]:
     """Import new inbox exports, verify plan items against each new snapshot, run the incremental pipeline."""
     from ..pipeline import run_pipeline
-    from ..services import as_dict, lazy
+    from ..services import lazy
 
     def report(f: float, msg: str) -> None:
         if progress is not None:
@@ -108,45 +119,34 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
     files = inbox_candidates(inbox, min_age=min_file_age)
     imported: list[dict[str, Any]] = []
     duplicates: list[str] = []
-    errors: list[dict[str, str]] = []
+    errors: list[dict[str, Any]] = []
+    busy: str | None = None
+    before = latest_snapshot(db)
+    first_snapshot: str | None = None if before is None else str(before["id"])
+    prev_snapshot = first_snapshot
 
-    for i, path in enumerate(files):
-        base = 0.4 * i / max(1, len(files))
-        report(base, f"checking {path.name}")
-        sha = sha256_file(path)
-        if (prev := _already_imported(db, sha)) is not None:
-            _move(path, inbox / "processed")
-            duplicates.append(path.name)
-            log.info("inbox file already imported", extra={"import_id": prev})
-            continue
+    if files:
         importer = lazy("integrations.export_importer")  # Unavailable propagates: nothing can be imported
         try:
-            res = as_dict(importer.import_export(db, path, actor=actor, progress=None))
-            verification: dict[str, Any] = {}
-            if res.get("snapshot_id"):
-                try:
-                    executor = lazy("execution.executor")
-                    verification = as_dict(executor.verify_against_snapshot(db, res["snapshot_id"]))
-                except Exception as e:  # noqa: BLE001 - verification problems must not lose the import
-                    verification = {"error": f"{type(e).__name__}"}
-            _move(path, inbox / "processed")
-            imported.append({"file": path.name, "import_id": res.get("import_id"),
-                             "snapshot_id": res.get("snapshot_id"), "stats": res.get("stats"),
-                             "verification": verification})
-        except Exception as e:  # noqa: BLE001 - one bad file must not block the others
-            log.error("inbox import failed", extra={"error_type": type(e).__name__})
-            _move(path, inbox / "failed")
-            errors.append({"file": path.name, "error": f"{type(e).__name__}: {str(e)[:300]}"})
+            with importer.import_lock(db):
+                for i, path in enumerate(files):
+                    prev_snapshot = _sync_file(db, importer, path, inbox, actor=actor, prev_snapshot=prev_snapshot,
+                                               report=report, lo=0.4 * i / len(files),
+                                               hi=0.4 * (i + 1) / len(files), imported=imported,
+                                               duplicates=duplicates, errors=errors)
+        except importer.ImportBusy as e:
+            busy = str(e)
+            log.info("inbox left for the next run: another import is running")
 
     pending = pending_conversations(db)
     pipeline: dict[str, Any] | None = None
-    if imported or pending:
+    if busy is None and (imported or pending):
         def sub(f: float, m: str) -> None:
             report(0.4 + 0.6 * f, m)
 
         pipeline = run_pipeline(db, settings, only_changed=True, progress=sub, actor=actor)
-    drift = _drift(db)
-    status = "succeeded" if not errors else "partial"
+    drift = drift_summary(db, first_snapshot, prev_snapshot)
+    status = "busy" if busy is not None else "succeeded" if not errors else "partial"
     result = {
         "started_at": started,
         "finished_at": utcnow(),
@@ -158,6 +158,7 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
         "pending_before_pipeline": pending,
         "pipeline": pipeline,
         "drift": drift,
+        "message": busy,
     }
     with db.tx() as c:
         c.execute(
@@ -165,12 +166,61 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
             "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, status = excluded.status, "
             "details = excluded.details",
             (SYNC_STATE_ID, result["finished_at"], None, status,
-             dumps({k: result[k] for k in ("files_seen", "duplicates", "errors", "pending_before_pipeline")}
-                   | {"imported": [x["import_id"] for x in imported], "drift": drift})),
+             dumps({k: result[k] for k in ("files_seen", "duplicates", "errors", "pending_before_pipeline", "message")}
+                   | {"imported": [x["import_id"] for x in imported],
+                      "drift": None if drift is None else {k: drift.get(k) for k in
+                                                           ("old_snapshot_id", "new_snapshot_id", "counts",
+                                                            "missing_reliable", "error")}})),
         )
     db.audit(actor, "sync.run", "sync", SYNC_STATE_ID, {
         "files_seen": len(files), "imported": len(imported), "duplicates": len(duplicates), "errors": len(errors),
-        "pipeline": pipeline is not None,
+        "pipeline": pipeline is not None, "busy": busy is not None,
+        "drift": None if drift is None else drift.get("counts"),
     })
     report(1.0, "sync done")
     return result
+
+
+def _sync_file(db: Database, importer: Any, path: Path, inbox: Path, *, actor: str, prev_snapshot: str | None,
+               report: Callable[[float, str], None], lo: float, hi: float, imported: list[dict[str, Any]],
+               duplicates: list[str], errors: list[dict[str, Any]]) -> str | None:
+    """Import one inbox file (caller holds the import lock). Returns the newest snapshot id afterwards."""
+    from ..services import as_dict, lazy
+
+    report(lo, f"checking {path.name}")
+    try:
+        sha = sha256_file(path)
+    except FileNotFoundError:  # taken by someone else meanwhile
+        return prev_snapshot
+    if (prev := _already_imported(db, sha)) is not None:
+        _move(path, inbox / "processed")
+        duplicates.append(path.name)
+        log.info("inbox file already imported", extra={"import_id": prev})
+        return prev_snapshot
+    try:
+        res = as_dict(importer.import_export(db, path, actor=actor, source_name=path.name,
+                                             progress=lambda f, m: report(lo + (hi - lo) * f, m)))
+    except importer.ImportBusy:
+        raise
+    except importer.ExportError as e:  # the file itself is unusable: park it so it is not retried forever
+        log.error("inbox import failed", extra={"error_type": type(e).__name__})
+        _move(path, inbox / "failed")
+        errors.append({"file": path.name, "error": f"{type(e).__name__}: {str(e)[:300]}", "retry": False})
+        return prev_snapshot
+    except Exception as e:  # noqa: BLE001 - transient (database busy, crash): keep the file for the next run
+        log.error("inbox import failed; will retry", extra={"error_type": type(e).__name__})
+        errors.append({"file": path.name, "error": f"{type(e).__name__}: {str(e)[:300]}", "retry": True})
+        return prev_snapshot
+    verification: dict[str, Any] = {}
+    snapshot_id = res.get("snapshot_id")
+    if snapshot_id:
+        try:
+            executor = lazy("execution.executor")
+            verification = as_dict(executor.verify_against_snapshot(db, snapshot_id))
+        except Exception as e:  # noqa: BLE001 - verification problems must not lose the import
+            verification = {"error": f"{type(e).__name__}"}
+    _move(path, inbox / "processed")
+    imported.append({"file": path.name, "import_id": res.get("import_id"), "snapshot_id": snapshot_id,
+                     "stats": res.get("stats"), "verification": verification,
+                     "drift": drift_summary(db, prev_snapshot, snapshot_id)})
+    return snapshot_id or prev_snapshot
