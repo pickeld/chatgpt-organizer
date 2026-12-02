@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..llm.prompts import clip, fence
+from ..llm.prompts import clip, clip_head, fence
 from ..models import NO_MATCH, Candidate
 from ..storage.db import Database
 from . import _data
@@ -24,18 +24,18 @@ _DEFAULT_ROLE_CHARS = 150
 
 def transcript(messages: list[_data.MessageView], *, max_chars: int = TRANSCRIPT_MAX_CHARS) -> str:
     """Chronological "[message_id] ROLE: text" lines. User text gets most of the budget; when over budget the
-    assistant/tool lines are shortened first, then the whole transcript is clipped (head + tail kept)."""
+    assistant/tool lines are shortened first, then the whole transcript is clipped (head + tail kept).
+
+    Credentials are masked on each full message before it is cut (`clip_head`, `clip`), so no cut leaves a
+    fragment of a key that the client-side redaction would no longer recognise."""
+    texts = [(m, " ".join(m.text.split())) for m in messages]
 
     def render(limits: dict[str, int], default: int) -> str:
         lines = []
-        for m in messages:
-            text = " ".join(m.text.split())
+        for m, text in texts:
             if not text:
                 continue
-            lim = limits.get(m.role, default)
-            if len(text) > lim:
-                text = text[:lim] + " …"
-            lines.append(f"[{m.id}] {m.role.upper()}: {text}")
+            lines.append(f"[{m.id}] {m.role.upper()}: {clip_head(text, limits.get(m.role, default))}")
         return "\n".join(lines)
 
     out = render(_PER_ROLE_CHARS, _DEFAULT_ROLE_CHARS)
@@ -90,7 +90,7 @@ def _examples(db: Database, pid: str, exclude: str, context: RetrievalContext | 
         else:
             first = next((m.text for m in _data.active_messages(db, cid) if m.role == "user"), "")
             gist = first
-        out.append(f"- {v.title or '(untitled)'}: {' '.join(gist.split())[:200]}")
+        out.append(f"- {v.title or '(untitled)'}: {clip_head(' '.join(gist.split()), 200, '')}")
     return out
 
 

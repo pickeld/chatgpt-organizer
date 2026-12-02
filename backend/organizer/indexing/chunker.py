@@ -13,6 +13,7 @@ import json
 from dataclasses import dataclass, field
 
 from ..discovery.hashing import ROLE_WEIGHTS
+from ..llm.redaction import redact_secrets
 from ..storage.db import Database, dumps
 from . import cache
 from .normalize import Msg, active_messages, compact_code_blocks, sentences
@@ -40,7 +41,11 @@ def _render(m: Msg) -> str:
 
 
 def _split_long(text: str, target: int) -> list[str]:
-    """Split one oversized message into pieces <= target, preferring sentence boundaries."""
+    """Split one oversized message into pieces <= target, preferring sentence boundaries.
+
+    Credentials are masked on the whole message first: the embedder redacts each piece separately, and a key
+    split across pieces would no longer be recognised (messages from `active_messages` are already masked)."""
+    text = redact_secrets(text)
     pieces: list[str] = []
     cur = ""
     for sent in sentences(text) or [text]:

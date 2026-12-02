@@ -100,8 +100,9 @@ class OpenAICompatLLM:
                 model=model,
                 started=started,
                 ended=time.time(),
-                input_preview=msgs[-1]["content"][:2000],
-                output_preview=text[:2000],
+                # Unclipped: the tracer redacts the full text first, then clips (a cut key is not recognisable).
+                input_preview=msgs[-1]["content"],
+                output_preview=text,
                 usage=usage,
                 error=err,
                 metadata={**(metadata or {}), "attempt": attempt},

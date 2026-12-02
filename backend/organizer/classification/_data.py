@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..llm.redaction import redact_secrets
 from ..models import ConversationAnalysis, ProjectProfile
 from ..storage.db import Database, loads
 
@@ -57,13 +58,14 @@ def chunked(ids: list[str], n: int = _IN_CHUNK) -> Iterable[list[str]]:
 
 
 def active_messages(db: Database, conv_id: str) -> list[MessageView]:
-    """Messages on the active branch, in order."""
+    """Messages on the active branch, in order. Credentials are masked at the source, before any caller clips
+    the text (`embedding_text`, `intent_text`, prompt transcripts), see `llm.redaction.redact_secrets`."""
     rows = db.query(
         "SELECT id, role, text, position FROM messages WHERE conversation_id = ? AND on_active_branch = 1 "
         "ORDER BY CASE WHEN position IS NULL THEN 1 ELSE 0 END, position, created_at, id",
         (conv_id,),
     )
-    return [MessageView(r["id"], r["role"], r["text"] or "", r["position"]) for r in rows]
+    return [MessageView(r["id"], r["role"], redact_secrets(r["text"] or ""), r["position"]) for r in rows]
 
 
 def message_ids(db: Database, conv_id: str) -> set[str]:

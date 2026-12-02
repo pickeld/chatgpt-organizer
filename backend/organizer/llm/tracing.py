@@ -1,6 +1,7 @@
 """Minimal Langfuse tracing over OTLP/JSON (no SDK), the convention used by the owner's other services.
 
 Only metadata is traced: purpose, model, latency, token usage, cost and *redacted, clipped* prompt previews.
+Previews are redacted on the full text and clipped afterwards; callers pass them unclipped.
 Never full conversations, never vectors. Disabled unless LANGFUSE_HOST/PUBLIC/SECRET are all set.
 """
 
@@ -19,6 +20,7 @@ from .redaction import redact
 
 log = logging.getLogger(__name__)
 SERVICE = "chatgpt-organizer"
+PREVIEW_CHARS = 2000
 
 
 class Tracer:
@@ -48,8 +50,8 @@ class Tracer:
             "langfuse.trace.name": purpose,
             "langfuse.observation.model.name": model,
             "gen_ai.request.model": model,
-            "langfuse.observation.input": redact(input_preview)[:4000],
-            "langfuse.observation.output": redact(output_preview)[:4000],
+            "langfuse.observation.input": redact(input_preview)[:PREVIEW_CHARS],
+            "langfuse.observation.output": redact(output_preview)[:PREVIEW_CHARS],
             "service.name": SERVICE,
         }
         if usage:
@@ -63,7 +65,7 @@ class Tracer:
             attrs[f"langfuse.observation.metadata.{k}"] = str(v)[:200]
         if error:
             attrs["langfuse.observation.level"] = "ERROR"
-            attrs["langfuse.observation.status_message"] = redact(error)[:500]
+            attrs["langfuse.observation.status_message"] = redact(error)[:500]  # error is already short
         span = {
             "traceId": secrets.token_hex(16),
             "spanId": secrets.token_hex(8),

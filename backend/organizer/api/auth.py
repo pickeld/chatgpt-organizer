@@ -2,7 +2,10 @@
 
 - Login compares the user name in constant time and always runs one argon2 verification (against a dummy
   hash with the same parameters when the user name is wrong), so timing does not reveal which part failed.
-- Failed logins are rate limited per client IP and globally (HTTP 429 with Retry-After).
+- Login attempts are rate limited per client IP and globally (HTTP 429 with Retry-After). An attempt is
+  reserved under the limiter's lock *before* the password check and only released when it succeeds, so
+  concurrent requests cannot all pass the check before any failure is counted; at most
+  `MAX_CONCURRENT_VERIFICATIONS` argon2 checks (64 MiB each) run at once.
 - The session cookie is an itsdangerous-signed token (HttpOnly, SameSite=Lax, Secure when configured) that
   carries the user and a session epoch; logout bumps the epoch, which ends every session.
 - State-changing requests under /api must send `X-Requested-With: organizer` (a custom header a cross-site
@@ -38,6 +41,8 @@ CSRF_HEADER = "x-requested-with"
 CSRF_VALUE = "organizer"
 EPOCH_KEY = "auth_session_epoch"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# argon2 verifications that may run at the same time (each uses the hash's memory cost, 64 MiB by default).
+MAX_CONCURRENT_VERIFICATIONS = 2
 
 
 class AuthConfigError(RuntimeError):
@@ -45,7 +50,11 @@ class AuthConfigError(RuntimeError):
 
 
 class LoginRateLimiter:
-    """Sliding-window failure counter: per client IP and across all clients."""
+    """Sliding-window attempt counter: per client IP and across all clients.
+
+    `begin(ip)` checks the limits and, when allowed, reserves the attempt in both windows in one locked step.
+    A failed attempt keeps its reservation (it is the failure record); `success(ip, token)` releases it and
+    clears the IP's failures."""
 
     def __init__(self, per_ip: int = 5, global_max: int = 30, window_seconds: float = 300.0):
         self.per_ip = per_ip
@@ -59,35 +68,58 @@ class LoginRateLimiter:
         while d and now - d[0] > self.window:
             d.popleft()
 
+    def _wait_locked(self, ip: str, now: float) -> int | None:
+        self._trim(self._all, now)
+        d = self._ip.get(ip)
+        if d is not None:
+            self._trim(d, now)
+            if not d:
+                self._ip.pop(ip, None)
+                d = None
+        waits = []
+        if d is not None and len(d) >= self.per_ip:
+            waits.append(self.window - (now - d[0]))
+        if len(self._all) >= self.global_max:
+            waits.append(self.window - (now - self._all[0]))
+        return max(1, int(max(waits)) + 1) if waits else None
+
+    def _record_locked(self, ip: str, now: float) -> None:
+        self._ip.setdefault(ip, deque()).append(now)
+        self._all.append(now)
+        if len(self._ip) > 10000:  # bound memory under a distributed attack
+            for k in list(self._ip)[:5000]:
+                self._ip.pop(k, None)
+
     def retry_after(self, ip: str) -> int | None:
-        """Seconds until another attempt is allowed, or None when allowed now."""
+        """Seconds until another attempt is allowed, or None when allowed now (does not reserve one)."""
+        with self._lock:
+            return self._wait_locked(ip, time.monotonic())
+
+    def begin(self, ip: str) -> tuple[int | None, float | None]:
+        """Check and reserve one attempt atomically: (retry_after, None) when refused, (None, token) when
+        allowed. The reservation counts toward both limits until `success(ip, token)` releases it."""
         now = time.monotonic()
         with self._lock:
-            self._trim(self._all, now)
-            d = self._ip.get(ip)
-            if d is not None:
-                self._trim(d, now)
-                if not d:
-                    self._ip.pop(ip, None)
-            waits = []
-            if d is not None and len(d) >= self.per_ip:
-                waits.append(self.window - (now - d[0]))
-            if len(self._all) >= self.global_max:
-                waits.append(self.window - (now - self._all[0]))
-            return max(1, int(max(waits)) + 1) if waits else None
+            wait = self._wait_locked(ip, now)
+            if wait is not None:
+                return wait, None
+            self._record_locked(ip, now)
+            return None, now
 
     def failure(self, ip: str) -> None:
-        now = time.monotonic()
+        """Record a failed attempt that was not reserved with `begin`."""
         with self._lock:
-            self._ip.setdefault(ip, deque()).append(now)
-            self._all.append(now)
-            if len(self._ip) > 10000:  # bound memory under a distributed attack
-                for k in list(self._ip)[:5000]:
-                    self._ip.pop(k, None)
+            self._record_locked(ip, time.monotonic())
 
-    def success(self, ip: str) -> None:
+    def success(self, ip: str, token: float | None = None) -> None:
+        """A successful login: clear the IP's failures and release its reservation from the global window."""
         with self._lock:
             self._ip.pop(ip, None)
+            if token is not None:
+                try:
+                    self._all.remove(token)
+                except ValueError:
+                    pass  # already trimmed out of the window
 
 
 class AuthManager:
@@ -99,6 +131,7 @@ class AuthManager:
         self.max_age = int(cfg.session_max_age_hours * 3600)
         self.limiter = LoginRateLimiter()
         self._hasher = PasswordHasher()
+        self._verify_slots = threading.BoundedSemaphore(MAX_CONCURRENT_VERIFICATIONS)
         self._hash: str | None = None
         self._dummy_hash: str | None = None
         self._serializer: URLSafeTimedSerializer | None = None
@@ -139,10 +172,11 @@ class AuthManager:
             return False
         user_ok = hmac.compare_digest(username.encode("utf-8"), self.admin_user.encode("utf-8"))
         target = self._hash if user_ok else self._dummy_hash
-        try:
-            pw_ok = self._hasher.verify(target, password)
-        except (VerifyMismatchError, VerificationError, InvalidHashError):
-            pw_ok = False
+        with self._verify_slots:  # bounds argon2 memory under a burst of logins
+            try:
+                pw_ok = self._hasher.verify(target, password)
+            except (VerifyMismatchError, VerificationError, InvalidHashError):
+                pw_ok = False
         return bool(user_ok and pw_ok)
 
     # -- sessions -----------------------------------------------------------

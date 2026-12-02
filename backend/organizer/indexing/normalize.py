@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..llm.prompts import clip
+from ..llm.redaction import redact_secrets
 from ..storage.db import Database
 
 Language = Literal["he", "en", "mixed", "unknown"]
@@ -72,11 +73,17 @@ def detect_language(text: str) -> Language:
 
 
 def clean_text(text: str | None, *, keep_newlines: bool = True) -> str:
-    """Unicode-normalise and strip invisible characters, citation glyphs, inline images and blobs."""
+    """Unicode-normalise and strip invisible characters, citation glyphs, inline images and blobs.
+
+    Credentials (private keys, tokens, `*_PASSWORD=` values, URL user:password …) are masked here, on the full
+    text, before anything downstream clips, chunks or summarises it (`llm.redaction.redact_secrets`). Every
+    message the indexing and intelligence stages read comes through this function.
+    """
     if not text:
         return ""
     t = unicodedata.normalize("NFC", text)
     t = _INVISIBLE.sub("", t)
+    t = redact_secrets(t)
     t = _PRIVATE_USE.sub(" ", t)
     t = _CITATION.sub(" ", t)
     t = _MD_IMAGE.sub(" ", t)
@@ -105,7 +112,12 @@ def compact_code_blocks(text: str, *, max_lines: int = 12) -> str:
 
 
 def safe_clip(text: str, max_chars: int) -> str:
-    """`llm.prompts.clip` (head + tail with a marker) that also behaves for tiny budgets."""
+    """`llm.prompts.clip` (head + tail with a marker) that also behaves for tiny budgets.
+
+    Credentials are masked before cutting (see `llm.prompts.clip`)."""
+    if len(text) <= max_chars:
+        return text
+    text = redact_secrets(text)
     if len(text) <= max_chars:
         return text
     if max_chars < 80:
@@ -116,6 +128,9 @@ def safe_clip(text: str, max_chars: int) -> str:
 def clip_words(text: str, max_chars: int) -> str:
     """Clip at a word boundary and add an ellipsis (for one-line display fields)."""
     t = re.sub(r"\s+", " ", text or "").strip()
+    if len(t) <= max_chars:
+        return t
+    t = redact_secrets(t)  # before the cut (see `llm.prompts.clip`)
     if len(t) <= max_chars:
         return t
     cut = t[: max_chars - 1]

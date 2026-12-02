@@ -31,16 +31,17 @@ def login(body: LoginIn, request: Request, response: Response, db: Database = De
     if auth.disabled:
         return {"user": auth.admin_user}
     ip = client_ip(request)
-    wait = auth.limiter.retry_after(ip)
+    # Check and reserve in one step: concurrent requests cannot all pass before a failure is counted.
+    wait, attempt = auth.limiter.begin(ip)
     if wait is not None:
         db.audit("system", "auth.login_rate_limited", "user", None, {"ip": ip})
         raise HTTPException(429, "too many failed logins; try again later", headers={"Retry-After": str(wait)})
     if not auth.verify_credentials(body.username, body.password):
-        auth.limiter.failure(ip)
+        # The reservation stays: it is this failure's record.
         db.audit("anonymous", "auth.login_failed", "user", None,
                  {"ip": ip, "user_matched": body.username == auth.admin_user})
         raise HTTPException(401, "invalid username or password")
-    auth.limiter.success(ip)
+    auth.limiter.success(ip, attempt)
     response.set_cookie(value=auth.issue(auth.admin_user), **auth.cookie_kwargs())
     db.audit(actor_for(auth.admin_user), "auth.login", "user", auth.admin_user, {"ip": ip})
     return {"user": auth.admin_user}

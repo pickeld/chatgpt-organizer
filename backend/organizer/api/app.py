@@ -74,25 +74,62 @@ class SecurityHeadersMiddleware:
 
 
 class BodyLimitMiddleware:
-    """Reject requests whose declared Content-Length exceeds the limit (uploads also stream-check)."""
+    """Cap request bodies under /api: by the declared Content-Length, and by counting the bytes as they arrive.
+
+    Counting covers bodies without a Content-Length (`Transfer-Encoding: chunked`), which would otherwise be
+    read and buffered in full (before the auth dependency runs) whatever their size. Once the running total
+    passes the limit the client gets 413, the app sees a disconnect, and anything the app sends afterwards is
+    dropped."""
 
     def __init__(self, app: ASGIApp, upload_limit: int):
         self.app = app
         self.upload_limit = upload_limit
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and str(scope["path"]).startswith("/api/"):
-            limit = self.upload_limit + 64 * 1024 if scope["path"] in UPLOAD_PATHS else JSON_BODY_LIMIT
-            for k, v in scope["headers"]:
-                if k == b"content-length":
-                    try:
-                        too_big = int(v) > limit
-                    except ValueError:
-                        too_big = True
-                    if too_big:
-                        await _json(send, 413, {"detail": f"request body too large (limit {limit} bytes)"})
-                        return
-        await self.app(scope, receive, send)
+        if scope["type"] != "http" or not str(scope["path"]).startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        limit = self.upload_limit + 64 * 1024 if scope["path"] in UPLOAD_PATHS else JSON_BODY_LIMIT
+        detail = {"detail": f"request body too large (limit {limit} bytes)"}
+        for k, v in scope["headers"]:
+            if k == b"content-length":
+                try:
+                    too_big = int(v) > limit
+                except ValueError:
+                    too_big = True
+                if too_big:
+                    await _json(send, 413, detail)
+                    return
+
+        state = {"received": 0, "started": False, "rejected": False}
+
+        async def counted_receive() -> Message:
+            if state["rejected"]:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                state["received"] += len(message.get("body", b""))
+                if state["received"] > limit:
+                    state["rejected"] = True
+                    if not state["started"]:
+                        state["started"] = True
+                        await _json(send, 413, detail)
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded_send(message: Message) -> None:
+            if state["rejected"]:
+                return  # the 413 already answered this request
+            if message["type"] == "http.response.start":
+                state["started"] = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted_receive, guarded_send)
+        except Exception:
+            if not state["rejected"]:
+                raise
+            # The app failed on the disconnect we simulated; the client already has its 413.
 
 
 class AccessLogMiddleware:
