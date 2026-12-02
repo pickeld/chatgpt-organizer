@@ -48,7 +48,7 @@ masters are in OpenBao:
 A Portainer stack update replaces the **whole** Env list: always read the stack, change one value and send the
 full list back (or use the UI's "Pull and redeploy").
 
-## One-time setup (done 2026-12-02)
+## One-time setup (done 2026-12-02: Portainer stack id 590 on endpoint 5)
 
 1. `ssh srv3 mkdir -p /home/pickeld/docker/chatgpt-organizer/data` (owned by uid 1000).
 2. Merge to main; the first green run pushes the image and creates branch `deploy`.

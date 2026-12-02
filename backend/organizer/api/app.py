@@ -43,7 +43,6 @@ SECURITY_HEADERS = [
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"no-referrer"),
     (b"x-content-type-options", b"nosniff"),
-    (b"cross-origin-opener-policy", b"same-origin"),
     (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
 ]
 
@@ -65,6 +64,9 @@ class SecurityHeadersMiddleware:
                 headers = list(message.get("headers", []))
                 present = {k.lower() for k, _ in headers}
                 headers += [(k, v) for k, v in SECURITY_HEADERS if k not in present]
+                # COOP is only honoured on trustworthy origins; over the LAN's plain HTTP browsers log an error.
+                if scope.get("scheme") == "https" and b"cross-origin-opener-policy" not in present:
+                    headers.append((b"cross-origin-opener-policy", b"same-origin"))
                 if is_api and b"cache-control" not in present:
                     headers.append((b"cache-control", b"no-store"))
                 message["headers"] = headers
@@ -182,6 +184,8 @@ class MCPGate:
             await _json(send, 401, {"detail": "missing or invalid bearer token"},
                         headers=[(b"www-authenticate", b'Bearer realm="organizer-mcp"')])
             return
+        if scope.get("path") == "/mcp/":  # clients often configure the URL with a trailing slash
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
         await self.app(scope, receive, send)
 
 
@@ -265,7 +269,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 routes_plans, routes_calibration):
         app.include_router(mod.router, prefix="/api")
 
-    app.router.routes.append(Route("/mcp", endpoint=MCPGate(mcp_token, mcp_http)))
+    gate = MCPGate(mcp_token, mcp_http)
+    app.router.routes.append(Route("/mcp", endpoint=gate))
+    app.router.routes.append(Route("/mcp/", endpoint=gate))
     _install_spa(app)
 
     # Middleware: the last added runs first.
