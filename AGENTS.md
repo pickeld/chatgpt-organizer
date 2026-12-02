@@ -20,7 +20,8 @@ cd frontend && npm ci && npm run dev            # proxies /api to :8000
 LAN only: `http://192.168.127.253:3100` (no public hostname, by the owner's decision). Portainer Git stack
 `chatgpt-organizer` (id 590, endpoint 5) tracks branch `deploy`, which CI fast-forwards after a green `main`
 build pushes `ghcr.io/pickeld/chatgpt-organizer:deploy`. Data: `/home/pickeld/docker/chatgpt-organizer/data`.
-Secrets: `op://homelab/chatgpt-organizer/*`. Details: [docs/DEPLOY.md](docs/DEPLOY.md). Never run
+Secrets: `op://homelab/chatgpt-organizer/*`. After a merge, once CI's `promote` job is green, run
+`scripts/redeploy.sh` (Portainer's polling does not fire on this host). Details: [docs/DEPLOY.md](docs/DEPLOY.md). Never run
 `docker compose up` on srv3 for this stack; never send a partial Env list to Portainer.
 
 ## Rules
