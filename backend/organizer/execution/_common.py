@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..storage.db import Database, loads
@@ -24,6 +26,14 @@ PLAN_APPLYING = "applying"
 PLAN_APPLIED = "applied"
 PLAN_PARTIAL = "partially_applied"
 PLAN_SUPERSEDED = "superseded"
+
+# Operation statuses whose outcome is not settled yet (journaled intent, write in progress or uncertain).
+OP_IN_FLIGHT = ("intent", "applying", "verifying", "unknown")
+
+# An automated apply holds its plan in 'applying' under a lease that it renews after every item. A claim older than
+# this belongs to a process that died (crash, OOM, container stop) and may be taken over: the next apply reconciles
+# every in-flight operation by its idempotency key before any retry, so taking over never duplicates a write.
+APPLY_LEASE_SECONDS = 15 * 60
 
 _JSON_ITEM_COLS = ("evidence",)
 _JSON_OP_COLS = ("previous_state", "new_state")
@@ -93,3 +103,47 @@ def refresh_plan_status(db: Database, plan_id: str) -> str | None:
         with db.tx() as c:
             c.execute("UPDATE plans SET status = ? WHERE id = ?", (new, plan_id))
     return new
+
+
+def lease_cutoff(seconds: int = APPLY_LEASE_SECONDS) -> str:
+    """``utcnow()``-formatted timestamp ``seconds`` ago; a plan claim older than this has expired."""
+    t = datetime.now(UTC) - timedelta(seconds=seconds)
+    return t.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def claim_expired(plan: Any, cutoff: str | None = None) -> bool:
+    """True for an 'applying' plan whose lease expired (or that has no claim time, e.g. from before 0003)."""
+    if plan["status"] != PLAN_APPLYING:
+        return False
+    claimed = plan["claimed_at"] if "claimed_at" in plan.keys() else None
+    return claimed is None or claimed < (cutoff or lease_cutoff())
+
+
+def sharing_of(project: Any) -> bool | None:
+    """Local sharing status of a project row: True shared, False private, None unknown."""
+    if project is None:
+        return None
+    s = (project["sharing_status"] or "unknown").lower()
+    return {"shared": True, "private": False}.get(s)
+
+
+GateStatusFn = Callable[[Database, Any], dict[str, Any]]
+
+
+def _default_gate_status(db: Database, settings: Any) -> dict[str, Any]:
+    try:
+        from ..evaluation.gate import release_gate_status  # type: ignore[import-not-found]
+    except ImportError:
+        return {"open": False, "reasons": ["release gate unavailable (evaluation.gate not installed)"]}
+    return release_gate_status(db, settings)
+
+
+def release_gate(db: Database, settings: Any, gate_status_fn: GateStatusFn | None) -> tuple[bool, list[str]]:
+    """(open, reasons) of the release gate. Fail closed: any error or unexpected shape means closed."""
+    try:
+        st = (gate_status_fn or _default_gate_status)(db, settings)
+    except Exception as e:  # noqa: BLE001 - any failure closes the gate
+        return False, [f"release gate check failed: {type(e).__name__}"]
+    is_open = isinstance(st, dict) and st.get("open") is True
+    reasons = [str(r) for r in (st.get("reasons") or [])] if isinstance(st, dict) else []
+    return is_open, reasons

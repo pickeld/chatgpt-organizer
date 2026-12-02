@@ -40,7 +40,7 @@ async def applied(seeded_db, live):
     for p in (FIN, P3D):
         set_sharing(seeded_db, p, "private")
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
-    pid = generate_plan(seeded_db, live, actor="system")
+    pid = generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)
     prov = provider_from_db(seeded_db)
     rep = await apply_plan(seeded_db, live, pid, prov, actor="x", gate_status_fn=gate_open)
     assert rep["succeeded"] == 1
@@ -64,7 +64,7 @@ async def test_automated_rollback_restores_previous_state(seeded_db, live, appli
     # a rolled back operation cannot be rolled back again, and re-planning does not re-apply it
     with pytest.raises(ExecutionRefused):
         await rollback_operation(seeded_db, live, op_id, prov, actor="user:dana")
-    assert items(seeded_db, generate_plan(seeded_db, live, actor="system")) == []
+    assert items(seeded_db, generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)) == []
 
 
 async def test_rollback_conflict_when_user_changed_state(seeded_db, live, applied):
@@ -109,7 +109,7 @@ async def test_rollback_write_failure(seeded_db, live, applied):
 async def test_rename_rollback(seeded_db, live):
     set_sharing(seeded_db, FIN, "private")
     insert_name_proposal(seeded_db, FIN, "Personal Finance")
-    pid = generate_plan(seeded_db, live, actor="system")
+    pid = generate_plan(seeded_db, live, actor="system", gate_status_fn=gate_open)
     prov = provider_from_db(seeded_db)
     await apply_plan(seeded_db, live, pid, prov, actor="x", gate_status_fn=gate_open)
     op_id = seeded_db.scalar("SELECT id FROM operations")
@@ -148,7 +148,7 @@ async def test_rollback_only_succeeded_operations(seeded_db, live, applied):
 async def test_manual_rollback_instruction_and_verification(seeded_db, settings):
     set_sharing(seeded_db, FIN, "private")
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     [it] = items(seeded_db, pid)
     mark_item(seeded_db, pid, it["id"], "marked_applied", actor="user:dana")
     verify_against_snapshot(seeded_db, make_snapshot(seeded_db, {"c-un-1": FIN}, created_at="2026-02-01T00:00:00Z"))
@@ -170,7 +170,7 @@ async def test_manual_rollback_instruction_and_verification(seeded_db, settings)
     assert manual.writes == []
 
     # a new organize plan does not supersede the rollback plan, nor re-propose the original move
-    p2 = generate_plan(seeded_db, settings, actor="system")
+    p2 = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, p2) == []
     assert seeded_db.scalar("SELECT status FROM plans WHERE id = ?", (ins["plan_id"],)) == "ready"
 
@@ -191,7 +191,7 @@ async def test_manual_rollback_instruction_and_verification(seeded_db, settings)
 async def test_manual_rollback_conflict_uses_local_state(seeded_db, settings):
     set_sharing(seeded_db, FIN, "private")
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     [it] = items(seeded_db, pid)
     mark_item(seeded_db, pid, it["id"], "marked_applied", actor="user:dana")
     verify_against_snapshot(seeded_db, make_snapshot(seeded_db, {"c-un-1": FIN}))

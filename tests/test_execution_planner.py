@@ -8,6 +8,7 @@ from _exec_helpers import (
     P3D,
     PRX,
     audit_actions,
+    gate_open,
     insert_name_proposal,
     insert_result,
     insert_review,
@@ -28,7 +29,7 @@ def _plan(db, pid):
 def test_auto_move_becomes_move_item(seeded_db, settings):
     set_sharing(seeded_db, FIN, "private")
     rid = insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE", confidence=0.96)
-    pid = generate_plan(seeded_db, settings, actor="user:tester")
+    pid = generate_plan(seeded_db, settings, actor="user:tester", gate_status_fn=gate_open)
     plan, summary = _plan(seeded_db, pid)
     assert plan["status"] == "ready" and plan["mode"] == "dry_run" and plan["kind"] == "organize"
     [it] = items(seeded_db, pid)
@@ -52,7 +53,7 @@ def test_auto_move_rechecked_against_current_state(seeded_db, settings):
     # below threshold although labelled AUTO_MOVE (policy re-check)
     set_sharing(seeded_db, PRX, "private")
     insert_result(seeded_db, "c-un-3", PRX, "AUTO_MOVE", confidence=0.80)
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, pid) == []
     skipped = _plan(seeded_db, pid)[1]["skipped"]
     assert skipped == {"no_longer_eligible": 1, "shared_or_unknown_sharing_target": 1, "stale_content": 1}
@@ -63,7 +64,7 @@ def test_auto_move_skips_unknown_membership(seeded_db, settings):
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
     with seeded_db.tx() as c:
         c.execute("UPDATE conversations SET membership_known = 0 WHERE id = 'c-un-1'")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, pid) == [] and _plan(seeded_db, pid)[1]["skipped"] == {"membership_unknown": 1}
 
 
@@ -72,13 +73,13 @@ def test_review_needs_human_decision(seeded_db, settings):
     r1 = insert_result(seeded_db, "c-un-1", FIN, "REVIEW", confidence=0.8)
     r5 = insert_result(seeded_db, "c-un-5", FIN, "REVIEW", confidence=0.75)
     insert_result(seeded_db, "c-un-3", None, "NO_MATCH", confidence=None)
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, pid) == []
 
     insert_review(seeded_db, "c-un-1", r1, "accept")
     insert_review(seeded_db, "c-un-5", r5, "choose", chosen=HOME)  # human picked a different project
     insert_review(seeded_db, "c-un-3", None, "skip")
-    pid2 = generate_plan(seeded_db, settings, actor="system")
+    pid2 = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     got = {i["entity_id"]: i for i in items(seeded_db, pid2)}
     assert set(got) == {"c-un-1", "c-un-5"}
     assert got["c-un-1"]["to_value"] == FIN and got["c-un-1"]["reason"] == "human-reviewed"
@@ -94,14 +95,14 @@ def test_review_decision_invalidated_by_changed_content(seeded_db, settings):
     r_old = insert_result(seeded_db, "c-un-1", FIN, "REVIEW", content_hash="sha256:before-edit")
     insert_review(seeded_db, "c-un-1", r_old, "accept")
     insert_result(seeded_db, "c-un-1", FIN, "REVIEW")  # re-classified after the conversation changed
-    assert items(seeded_db, generate_plan(seeded_db, settings, actor="system")) == []
+    assert items(seeded_db, generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)) == []
 
 
 def test_review_decision_survives_reclassification_of_same_content(seeded_db, settings):
     r_old = insert_result(seeded_db, "c-un-1", FIN, "REVIEW", created_at="2026-01-01T00:00:00Z")
     insert_review(seeded_db, "c-un-1", r_old, "accept", created_at="2026-01-02T00:00:00Z")
     insert_result(seeded_db, "c-un-1", PRX, "REVIEW")  # same content, new run
-    [it] = items(seeded_db, generate_plan(seeded_db, settings, actor="system"))
+    [it] = items(seeded_db, generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open))
     assert it["to_value"] == FIN  # what the human accepted, not the new run's target
 
 
@@ -109,7 +110,7 @@ def test_human_no_match_vetoes_auto_move(seeded_db, settings):
     set_sharing(seeded_db, FIN, "private")
     rid = insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
     insert_review(seeded_db, "c-un-1", rid, "no_match")
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, pid) == []
     assert _plan(seeded_db, pid)[1]["skipped"] == {"human_no_match": 1}
 
@@ -120,7 +121,7 @@ def test_skip_conversation_already_in_target(seeded_db, settings):
     insert_review(seeded_db, "c-un-1", rid, "accept")
     with seeded_db.tx() as c:  # the user already moved it
         c.execute("UPDATE conversations SET current_project_id = ? WHERE id = 'c-un-1'", (FIN,))
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert items(seeded_db, pid) == []
     assert _plan(seeded_db, pid)[1]["skipped"] == {"already_in_target": 1}
 
@@ -131,10 +132,10 @@ def test_never_moves_into_shared_project(seeded_db, settings):
     r5 = insert_result(seeded_db, "c-un-5", FIN, "REVIEW")
     insert_review(seeded_db, "c-un-5", r5, "accept")
     assert r1
-    assert items(seeded_db, generate_plan(seeded_db, settings, actor="system")) == []
+    assert items(seeded_db, generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)) == []
     # explicit config + human review is the only way into a shared project; auto-move never
     settings.organizer.conversations.modify_shared_projects = True
-    got = items(seeded_db, generate_plan(seeded_db, settings, actor="system"))
+    got = items(seeded_db, generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open))
     assert [(i["entity_id"], i["reason"]) for i in got] == [("c-un-5", "human-reviewed")]
 
 
@@ -144,7 +145,7 @@ def test_renames(seeded_db, settings):
     insert_name_proposal(seeded_db, PRX, "Finance")                 # collides with FIN's name
     insert_name_proposal(seeded_db, HOME, "בית ומשכנתא")
     set_sharing(seeded_db, HOME, "shared")                          # never renamed
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     got = items(seeded_db, pid)
     assert [(i["kind"], i["entity_id"], i["from_value"], i["to_value"]) for i in got] == [
         ("rename", FIN, "Finance", "Personal Finance & Investments")]
@@ -159,7 +160,7 @@ def test_batch_limit_and_overflow(seeded_db, settings):
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE", confidence=0.93)
     insert_result(seeded_db, "c-un-2", P3D, "AUTO_MOVE", confidence=0.99)
     insert_result(seeded_db, "c-un-3", PRX, "AUTO_MOVE", confidence=0.95)
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     got = items(seeded_db, pid)
     assert [i["entity_id"] for i in got] == ["c-un-2", "c-un-3"]  # highest confidence first
     assert [i["seq"] for i in got] == [1, 2]
@@ -172,11 +173,11 @@ def test_supersede_and_dedupe_across_plans(seeded_db, settings):
         set_sharing(seeded_db, p, "private")
     insert_result(seeded_db, "c-un-1", FIN, "AUTO_MOVE")
     insert_result(seeded_db, "c-un-2", P3D, "AUTO_MOVE")
-    p1 = generate_plan(seeded_db, settings, actor="system")
+    p1 = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     i1 = {i["entity_id"]: i for i in items(seeded_db, p1)}
     mark_item(seeded_db, p1, i1["c-un-1"]["id"], "marked_applied", actor="user:tester")
 
-    p2 = generate_plan(seeded_db, settings, actor="system")
+    p2 = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert _plan(seeded_db, p1)[0]["status"] == "superseded"
     after = {i["entity_id"]: i["status"] for i in items(seeded_db, p1)}
     assert after == {"c-un-1": "marked_applied", "c-un-2": "superseded"}
@@ -193,12 +194,12 @@ def test_rollback_plans_are_not_superseded(seeded_db, settings):
     with seeded_db.tx() as c:
         c.execute("INSERT INTO plans (id, created_at, mode, status, kind) VALUES ('plan_rb', '2026-01-01', "
                   "'dry_run', 'ready', 'rollback')")
-    generate_plan(seeded_db, settings, actor="system")
+    generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     assert seeded_db.scalar("SELECT status FROM plans WHERE id = 'plan_rb'") == "ready"
 
 
 def test_empty_plan_and_live_mode(seeded_db, settings):
     settings.organizer.execution.dry_run = False
-    pid = generate_plan(seeded_db, settings, actor="system")
+    pid = generate_plan(seeded_db, settings, actor="system", gate_status_fn=gate_open)
     plan, summary = _plan(seeded_db, pid)
     assert plan["mode"] == "live" and summary["items"] == 0 and summary["overflow"] == 0

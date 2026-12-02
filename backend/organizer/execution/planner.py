@@ -3,21 +3,27 @@
 ``generate_plan`` turns the latest classification results and approved name proposals into an ordered list of
 plan items. It never changes account state and never calls a model. What goes in:
 
-* ``move`` items for results whose decision is ``AUTO_MOVE`` and that still pass every gate of
-  ``policy_engine.eligible`` against the current local state (unchanged content, known current membership,
-  target exists / active / private, not already applied). Reason ``"auto-move"``.
+* ``move`` items for results whose decision is ``AUTO_MOVE`` and that still pass every gate when re-derived now by
+  ``policy_engine.evaluate`` (see ``_policy_check``): release gate open, live membership (a chat filed elsewhere by
+  hand is not moved out again), current thresholds and margin, the calibrator still active, unchanged content,
+  known membership, present in the source, target exists / active / private. Reason ``"auto-move"``.
 * ``move`` items for any latest result that a human accepted or re-targeted in the review queue
   (``review_decisions.action`` ``accept`` / ``choose``, valid while the conversation content is unchanged).
   Reason ``"human-reviewed"``; a human ``no_match`` vetoes an ``AUTO_MOVE``. Moves into a shared project
   are only planned for human-reviewed items and only when ``conversations.modify_shared_projects`` is on.
 * ``rename`` items for approved name proposals (``name_proposals.status = 'approved'``), never for shared
   projects and never when the new name collides with another project's name.
+* Carried over: items of older plans whose automated operation has an uncertain outcome (operation still
+  ``intent`` / ``applying`` / ``verifying`` / ``unknown``, e.g. a timeout or a crash mid-apply). They keep their
+  idempotency key and come first, with status ``unknown``, so the next apply reconciles them against fresh state
+  before any retry instead of stranding them in a superseded plan.
 
-Skipped: conversations already in the target project, items whose idempotency key was already verified,
-marked applied or successfully executed in an earlier plan, and everything beyond
-``execution.max_operations_per_batch`` (counted in ``summary.overflow``; they come back in the next plan).
-Older ``organize`` plans that are still ``ready`` / ``partially_applied`` are superseded, and their pending
-items too. Rollback plans (``plans.kind = 'rollback'``) are left alone.
+Skipped: conversations missing from the source (``missing_in_source``), conversations already in the target
+project, items whose idempotency key was already verified, marked applied or successfully executed in an earlier
+plan, and everything beyond ``execution.max_operations_per_batch`` (counted in ``summary.overflow``; they come back
+in the next plan). Older ``organize`` plans that are still ``ready`` / ``partially_applied`` (or ``applying`` with an
+expired lease) are superseded, and their pending items too. Rollback plans (``plans.kind = 'rollback'``) are left
+alone.
 """
 
 from __future__ import annotations
@@ -26,18 +32,31 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config import Settings
-from ..models import ClassificationResult, Decision, PolicyState, VerificationStatus
+from ..models import Decision
 from ..storage.db import Database, dumps, loads, new_id, utcnow
-from . import policy_engine
 from ._common import (
     MARKED_APPLIED,
+    OP_IN_FLIGHT,
     PENDING,
+    PLAN_APPLYING,
     PLAN_PARTIAL,
     PLAN_READY,
     PLAN_SUPERSEDED,
     SUPERSEDED,
+    UNKNOWN,
     VERIFIED,
+    GateStatusFn,
     idempotency_key,
+    lease_cutoff,
+    release_gate,
+    sharing_of,
+)
+from ._policy_check import (
+    HUMAN_ACTIONS,
+    active_calibrator_id,
+    auto_move_skip_reason,
+    human_target,
+    latest_human_decisions,
 )
 from .deep_links import conversation_link, project_link_from_db
 
@@ -45,7 +64,8 @@ REASON_AUTO = "auto-move"
 REASON_HUMAN = "human-reviewed"
 REASON_RENAME = "approved rename"
 
-_HUMAN_ACTIONS = ("accept", "choose")
+_CARRIED_REASON = ("carried over: an earlier automated attempt has an uncertain outcome; apply reconciles it "
+                   "against fresh state before any retry")
 
 
 @dataclass
@@ -61,30 +81,44 @@ class _Candidate:
     result_id: str | None = None
     priority: int = 0
     deep_link: str | None = None
+    carried_from: str | None = None  # plan item id this item continues (in-flight operation, uncertain outcome)
     key: str = field(init=False, default="")
 
     def __post_init__(self) -> None:
         self.key = idempotency_key(self.kind, self.entity_id, self.from_value, self.to_value, self.version)
 
 
-def generate_plan(db: Database, settings: Settings, *, actor: str) -> str:
-    """Build a dry-run plan from the latest results and approved names; return its id."""
+def generate_plan(db: Database, settings: Settings, *, actor: str,
+                  gate_status_fn: GateStatusFn | None = None) -> str:
+    """Build a dry-run plan from the latest results and approved names; return its id.
+
+    ``gate_status_fn`` overrides ``evaluation.gate.release_gate_status`` (tests). While the release gate is closed
+    no ``auto-move`` item is planned (skip reason ``gate_closed``); human-reviewed moves and renames still are.
+    """
     cfg = settings.organizer
     skipped: dict[str, int] = {}
 
     def skip(why: str) -> None:
         skipped[why] = skipped.get(why, 0) + 1
 
+    gate_open, _gate_reasons = release_gate(db, settings, gate_status_fn)
+    cutoff = lease_cutoff()
+    old = [r["id"] for r in db.query(
+        "SELECT id FROM plans WHERE kind = 'organize' AND (status IN (?, ?) "
+        "OR (status = ? AND (claimed_at IS NULL OR claimed_at < ?)))",
+        (PLAN_READY, PLAN_PARTIAL, PLAN_APPLYING, cutoff))]
     projects = {r["id"]: r for r in db.query("SELECT * FROM projects")}
     done_keys = _already_done_keys(db)
-    candidates: list[_Candidate] = []
-    candidates += _move_candidates(db, settings, projects, skip)
+    carried = _in_flight_items(db, old, done_keys)
+    candidates: list[_Candidate] = list(carried.values())
+    candidates += _move_candidates(db, settings, projects, skip, gate_open=gate_open)
     candidates += _rename_candidates(db, projects, skip)
 
-    # Dedupe: same key twice in this plan, or already done in an earlier plan.
+    # Dedupe: same key twice in this plan, or already done in an earlier plan. Carried-over items sort first.
     unique: list[_Candidate] = []
     seen: set[str] = set()
-    for c in sorted(candidates, key=lambda c: (c.priority, -(c.confidence or 0.0), c.kind, c.entity_id)):
+    for c in sorted(candidates, key=lambda c: (not c.carried_from, c.priority, -(c.confidence or 0.0), c.kind,
+                                               c.entity_id)):
         if c.key in seen:
             skip("duplicate_in_plan")
             continue
@@ -110,6 +144,8 @@ def generate_plan(db: Database, settings: Settings, *, actor: str) -> str:
         "overflow_note": (f"{len(overflow)} more eligible item(s) exceed max_operations_per_batch={limit}; "
                           "they will be planned after this batch is done") if overflow else None,
         "max_operations_per_batch": limit,
+        "carried_over": sum(1 for c in selected if c.carried_from),
+        "release_gate_open": gate_open,
         "superseded_plans": [],
     }
     config = {
@@ -119,12 +155,19 @@ def generate_plan(db: Database, settings: Settings, *, actor: str) -> str:
     }
 
     with db.tx() as c:
-        old = [r["id"] for r in c.execute(
-            "SELECT id FROM plans WHERE kind = 'organize' AND status IN (?, ?)", (PLAN_READY, PLAN_PARTIAL))]
         for pid in old:
             c.execute("UPDATE plans SET status = ? WHERE id = ?", (PLAN_SUPERSEDED, pid))
             c.execute("UPDATE plan_items SET status = ?, status_reason = ? WHERE plan_id = ? AND status = ?",
                       (SUPERSEDED, f"superseded by {plan_id}", pid, PENDING))
+        for cand in selected:
+            if cand.carried_from:
+                c.execute("UPDATE plan_items SET status = ?, status_reason = ? WHERE id = ?",
+                          (SUPERSEDED, f"carried over to {plan_id} (uncertain outcome; reconciled on apply)",
+                           cand.carried_from))
+        for cand in overflow:
+            if cand.carried_from:  # stays 'unknown' in its old plan, so the next plan carries it again
+                c.execute("UPDATE plan_items SET status = ?, status_reason = ? WHERE id = ?",
+                          (UNKNOWN, "uncertain outcome; carried into a later plan (batch limit)", cand.carried_from))
         summary["superseded_plans"] = old
         c.execute(
             "INSERT INTO plans (id, created_at, mode, status, snapshot_id, summary, config, kind) "
@@ -135,10 +178,12 @@ def generate_plan(db: Database, settings: Settings, *, actor: str) -> str:
         for seq, cand in enumerate(selected, start=1):
             c.execute(
                 "INSERT INTO plan_items (id, plan_id, seq, kind, entity_id, from_value, to_value, confidence, "
-                "result_id, reason, evidence, idempotency_key, deep_link, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "result_id, reason, evidence, idempotency_key, deep_link, status, status_reason) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_id("item"), plan_id, seq, cand.kind, cand.entity_id, cand.from_value, cand.to_value,
                  cand.confidence, cand.result_id, cand.reason, dumps(cand.evidence), cand.key, cand.deep_link,
-                 PENDING),
+                 UNKNOWN if cand.carried_from else PENDING,
+                 _CARRIED_REASON if cand.carried_from else None),
             )
     for pid in old:
         db.audit(actor, "plan.superseded", "plan", pid, {"superseded_by": plan_id})
@@ -149,6 +194,35 @@ def generate_plan(db: Database, settings: Settings, *, actor: str) -> str:
 # --------------------------------------------------------------------------- candidates
 
 
+def _in_flight_items(db: Database, superseding: list[str], done_keys: set[str]) -> dict[str, _Candidate]:
+    """Items whose automated operation is still in flight, from plans superseded now or earlier (key -> item).
+
+    Without this, an item with an uncertain outcome (or a pending item of a plan that crashed mid-apply) would be
+    stranded: its plan can no longer be applied, and the pipeline counts the in-flight move as applied, so no new
+    plan would contain it and its operation would never be reconciled.
+    """
+    marks = ",".join("?" * len(OP_IN_FLIGHT))
+    plan_filter = "p.status = ?" + (f" OR p.id IN ({','.join('?' * len(superseding))})" if superseding else "")
+    rows = db.query(
+        "SELECT pi.* FROM plan_items pi JOIN plans p ON p.id = pi.plan_id "  # noqa: S608 - placeholders only
+        "JOIN operations o ON o.idempotency_key = pi.idempotency_key "
+        f"WHERE p.kind = 'organize' AND ({plan_filter}) AND pi.status IN (?, ?) "
+        f"AND o.status IN ({marks}) ORDER BY p.created_at, pi.seq",
+        (PLAN_SUPERSEDED, *superseding, PENDING, UNKNOWN, *OP_IN_FLIGHT),
+    )
+    out: dict[str, _Candidate] = {}
+    for r in rows:
+        if r["idempotency_key"] in done_keys or r["idempotency_key"] in out:
+            continue
+        cand = _Candidate(kind=r["kind"], entity_id=r["entity_id"], from_value=r["from_value"],
+                          to_value=r["to_value"], confidence=r["confidence"], reason=r["reason"],
+                          evidence=loads(r["evidence"], []) or [], version=None, result_id=r["result_id"],
+                          deep_link=r["deep_link"], carried_from=r["id"])
+        cand.key = r["idempotency_key"]  # keep the original key: it is how the operation is found again
+        out[cand.key] = cand
+    return out
+
+
 def _already_done_keys(db: Database) -> set[str]:
     keys = {r[0] for r in db.query(
         "SELECT idempotency_key FROM plan_items WHERE status IN (?, ?)", (VERIFIED, MARKED_APPLIED))}
@@ -156,72 +230,29 @@ def _already_done_keys(db: Database) -> set[str]:
     return keys
 
 
-def _sharing(project: Any) -> bool | None:
-    s = (project["sharing_status"] or "unknown").lower()
-    return {"shared": True, "private": False}.get(s)
-
-
-def _result_model(row: Any) -> ClassificationResult:
-    try:
-        vs = VerificationStatus(row["verification_status"])
-    except ValueError:
-        vs = VerificationStatus.SKIPPED
-    return ClassificationResult(
-        conversation_id=row["conversation_id"],
-        current_project_id=row["current_project_id"],
-        target_project_id=row["target_project_id"],
-        raw_score=row["raw_score"],
-        calibrated_confidence=row["confidence"],
-        runner_up_project_id=row["runner_up_project_id"],
-        runner_up_confidence=row["runner_up_confidence"],
-        verification_status=vs,
-        content_hash=row["content_hash"],
-    )
-
-
-def _latest_human_decisions(db: Database) -> dict[str, Any]:
-    """latest result id -> the latest effective review decision for that conversation.
-
-    A decision stays valid across re-classification as long as the conversation content is unchanged (the
-    reviewed result's content hash equals the latest one). ``skip`` decisions carry no information and are ignored.
-    """
-    out: dict[str, Any] = {}
-    rows = db.query(
-        "SELECT rd.id, rd.action, rd.chosen_project_id, rd.reviewer, cr.id AS rid, "
-        "COALESCE(rr.target_project_id, CASE WHEN rd.result_id IS NULL THEN cr.target_project_id END) "
-        "AS reviewed_target "
-        "FROM review_decisions rd "
-        "JOIN classification_results cr ON cr.conversation_id = rd.conversation_id AND cr.is_latest = 1 "
-        "LEFT JOIN classification_results rr ON rr.id = rd.result_id "
-        "WHERE rd.action != 'skip' AND ("
-        "  (rd.result_id IS NOT NULL AND rr.content_hash = cr.content_hash) "
-        "  OR (rd.result_id IS NULL AND rd.created_at >= cr.created_at)) "
-        "ORDER BY rd.created_at, rd.rowid"
-    )
-    for r in rows:
-        out[r["rid"]] = r  # later rows win
-    return out
-
-
-def _move_candidates(db: Database, settings: Settings, projects: dict[str, Any], skip: Any) -> list[_Candidate]:
+def _move_candidates(db: Database, settings: Settings, projects: dict[str, Any], skip: Any, *,
+                     gate_open: bool) -> list[_Candidate]:
     cfg = settings.organizer
-    human = _latest_human_decisions(db)
+    human = latest_human_decisions(db)
+    active_cal = active_calibrator_id(db)
     convs = {r["id"]: r for r in db.query(
-        "SELECT id, current_project_id, content_hash, membership_known FROM conversations")}
+        "SELECT id, current_project_id, content_hash, membership_known, missing_in_source FROM conversations")}
     out: list[_Candidate] = []
     for row in db.query("SELECT * FROM classification_results WHERE is_latest = 1"):
         conv = convs.get(row["conversation_id"])
         if conv is None:
             skip("conversation_missing")
             continue
+        if conv["missing_in_source"]:
+            skip("missing_in_source")  # deleted in ChatGPT (absent from a complete export): stale snapshot
+            continue
         decision_row = human.get(row["id"])
         if decision_row is not None and decision_row["action"] == "no_match":
             if row["decision"] == Decision.AUTO_MOVE.value:
                 skip("human_no_match")
             continue
-        if decision_row is not None and decision_row["action"] in _HUMAN_ACTIONS:
-            target = (decision_row["reviewed_target"] if decision_row["action"] == "accept"
-                      else decision_row["chosen_project_id"])
+        if decision_row is not None and decision_row["action"] in HUMAN_ACTIONS:
+            target = human_target(decision_row)
             reason, priority = REASON_HUMAN, 0
         elif row["decision"] == Decision.AUTO_MOVE.value:
             target = row["target_project_id"]
@@ -240,30 +271,14 @@ def _move_candidates(db: Database, settings: Settings, projects: dict[str, Any],
         if target == current:
             skip("already_in_target")
             continue
-        shared = _sharing(project)
+        shared = sharing_of(project)
         if reason == REASON_AUTO:
-            state = PolicyState(
-                target_exists=True,
-                target_active=bool(project["is_active"]),
-                target_shared=shared,
-                permissions_verified=True,  # manual path: the user acts with their own permissions
-                privacy_verified=shared is False,
-                source_unchanged=conv["content_hash"] == row["content_hash"],
-                already_applied=False,  # handled by idempotency keys
-            )
-            result = _result_model(row)
-            result.current_project_id = current
-            if not state.source_unchanged:
-                skip("stale_content")
-                continue
-            if not conv["membership_known"]:
-                skip("membership_unknown")  # could be churn out of a project we cannot see
-                continue
-            if shared is not False:
-                skip("shared_or_unknown_sharing_target")
-                continue
-            if not policy_engine.eligible(result, state, cfg.classification):
-                skip("no_longer_eligible")
+            # Re-derive the decision with the live membership, current thresholds, gate and calibrator: the
+            # stored AUTO_MOVE may predate a manual move, a raised threshold or a closed gate.
+            why = auto_move_skip_reason(row, conv, project, current=current, policy=cfg.classification,
+                                        gate_open=gate_open, active_calibrator=active_cal)
+            if why is not None:
+                skip(why)
                 continue
         elif shared is True and not cfg.conversations.modify_shared_projects:
             skip("shared_target")
@@ -293,7 +308,7 @@ def _rename_candidates(db: Database, projects: dict[str, Any], skip: Any) -> lis
         if project is None or not new_name:
             skip("rename_invalid")
             continue
-        if _sharing(project) is True:
+        if sharing_of(project) is True:
             skip("rename_shared_project")
             continue
         if new_name == project["current_name"]:

@@ -8,7 +8,17 @@ Otherwise it is a **conflict**, reported for manual resolution, and nothing is w
   manual instruction: a one-item ``rollback`` plan with a deep link. The operation's ``rollback_status`` becomes
   ``manual_pending``; the next import verifies the item and marks the operation ``rolled_back``.
 * Automated operations are rolled back through the provider with the same journal -> write -> verify discipline
-  as :func:`executor.apply_plan` (operation type ``rollback``, ``rollback_of`` = the original operation).
+  as :func:`executor.apply_plan` (operation type ``rollback``, ``rollback_of`` = the original operation), and the
+  same destination checks right before the write (``executor.destination_blocker``): the project written to or
+  moved into must exist, be active and be private, and a restored name must not collide with another project.
+  A rollback that fails them is refused (``ExecutionRefused``) and must be done by hand.
+* The release gate does **not** apply to rollback, deliberately. The gate validates the classifier's calibration,
+  i.e. whether the system may *choose* moves on its own. A rollback chooses nothing: it restores the exact state an
+  operation replaced, at an explicit per-operation request, and undo must keep working when the gate closes
+  (typically right after the classifier turned out to be wrong). It still needs ``rollback_enabled``, ``dry_run``
+  off, an authorized enabled adapter, an unchanged current state and the destination checks above.
+* A manual rollback whose one-item plan was skipped (or failed / superseded) can be requested again; only an
+  open manual rollback item (pending or marked applied) blocks a new request.
 """
 
 from __future__ import annotations
@@ -18,11 +28,12 @@ from typing import Any
 from ..config import Settings
 from ..storage.db import Database, dumps, new_id, utcnow
 from . import _provider_protocol as pp
-from ._common import PENDING, PLAN_READY, get_operation, idempotency_key, project_names
+from ._common import MARKED_APPLIED, PENDING, PLAN_READY, get_operation, idempotency_key, project_names
 from .deep_links import conversation_link, project_link_from_db
 from .executor import (
     ExecutionRefused,
     apply_local_state,
+    destination_blocker,
     journal_intent,
     mark_op_succeeded,
     perform_write,
@@ -51,16 +62,19 @@ async def rollback_operation(db: Database, settings: Settings, operation_id: str
         reasons.append(f"operation status is '{op['status']}': only succeeded operations can be rolled back")
     if op["operation_type"] not in _REVERSIBLE:
         reasons.append(f"operation type '{op['operation_type']}' cannot be rolled back")
-    if op["rollback_status"] in ("rolled_back", "manual_pending"):
-        reasons.append(f"rollback already {op['rollback_status']}")
+    kind = _REVERSIBLE.get(op["operation_type"], "move")
+    sk = "name" if kind == "rename" else "project_id"
+    previous = (op["previous_state"] or {}).get(sk)
+    applied = (op["new_state"] or {}).get(sk)
+    key = idempotency_key("rollback", op["entity_id"], applied, previous, operation_id)
+    if op["rollback_status"] == "rolled_back":
+        reasons.append("rollback already rolled_back")
+    elif op["rollback_status"] == "manual_pending" and _open_manual_rollback(db, key):
+        reasons.append("rollback already manual_pending")
     if reasons:
         db.audit(actor, "rollback.refused", "operation", operation_id, {"reasons": reasons})
         raise ExecutionRefused(reasons)
 
-    kind = _REVERSIBLE[op["operation_type"]]
-    sk = "name" if kind == "rename" else "project_id"
-    previous = (op["previous_state"] or {}).get(sk)
-    applied = (op["new_state"] or {}).get(sk)
     manual = op["adapter"] == "manual" or pp.is_manual_provider(provider)
 
     if manual:
@@ -76,7 +90,6 @@ async def rollback_operation(db: Database, settings: Settings, operation_id: str
             db.audit(actor, "rollback.read_failed", "operation", operation_id, {"error": type(e).__name__})
             return _result(db, operation_id, "failed", error=f"current state read failed: {type(e).__name__}")
 
-    key = idempotency_key("rollback", op["entity_id"], applied, previous, operation_id)
     prior = db.one("SELECT * FROM operations WHERE idempotency_key = ?", (key,))
 
     # Already back in the previous state (user reverted it, or an uncertain rollback actually happened).
@@ -103,6 +116,15 @@ async def rollback_operation(db: Database, settings: Settings, operation_id: str
                  {"plan_id": instruction["plan_id"], "item_id": instruction["item_id"]})
         return _result(db, operation_id, "manual_pending", instruction=instruction)
 
+    # Same destination checks as the apply path, on fresh provider state, before anything is journaled.
+    blocker = await destination_blocker(db, provider, kind=kind,
+                                        project_id=previous if kind == "move" else op["entity_id"],
+                                        new_name=previous if kind == "rename" else None)
+    if blocker is not None:
+        refusal = [f"automated rollback blocked: {blocker[1]}; restore it by hand if it is still wanted"]
+        db.audit(actor, "rollback.refused", "operation", operation_id, {"reasons": refusal})
+        raise ExecutionRefused(refusal)
+
     # Automated rollback: journal -> write previous state -> verify.
     rb_id = journal_intent(db, provider, item_id=None, key=key, op_type="rollback", kind=kind,
                            entity_id=op["entity_id"], previous=current, new=previous, rollback_of=operation_id,
@@ -120,6 +142,12 @@ async def rollback_operation(db: Database, settings: Settings, operation_id: str
     db.audit(actor, f"rollback.{status}", "operation", operation_id, {"error": out.error,
                                                                        "rollback_operation_id": rb_id})
     return _result(db, operation_id, status, rollback_op_id=rb_id, error=out.error)
+
+
+def _open_manual_rollback(db: Database, key: str) -> bool:
+    """A manual rollback item for this operation is still open (pending or marked applied, not yet verified)."""
+    return db.scalar("SELECT 1 FROM plan_items WHERE idempotency_key = ? AND status IN (?, ?) LIMIT 1",
+                     (key, PENDING, MARKED_APPLIED)) is not None
 
 
 def _caps(kind: str, previous: str | None) -> list[str]:

@@ -9,14 +9,17 @@ Two write paths:
   authorized (non-manual) adapter with the needed capabilities, and the release gate is open. Each item is
   re-read from the provider, its intent journaled durably *before* the write, written, re-read and marked
   successful only after the postcondition holds. An uncertain outcome stops the batch; the next run reconciles
-  by reading state before any retry, so a re-run never duplicates an operation.
+  by reading state before any retry, so a re-run never duplicates an operation. Right before each write the
+  item's policy is re-checked against the latest result, the latest human decision and the current settings
+  (auto-move and human-reviewed items), so a plan made earlier never outlives a veto or a tightened policy.
+  A running apply holds the plan under a lease (``plans.claimed_at``, renewed per item); a plan left in
+  ``applying`` by a dead process can be applied again once the lease expires.
 
 Every state change writes ``audit_log`` with the given actor.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +29,7 @@ from . import _provider_protocol as pp
 from ._common import (
     FAILED,
     MARKED_APPLIED,
+    OP_IN_FLIGHT,
     PENDING,
     PLAN_APPLIED,
     PLAN_APPLYING,
@@ -35,16 +39,29 @@ from ._common import (
     STALE,
     UNKNOWN,
     VERIFIED,
+    GateStatusFn,
+    claim_expired,
     get_item,
     get_operation,
     item_dict,
+    lease_cutoff,
     refresh_plan_status,
+    release_gate,
+)
+from ._policy_check import (
+    HUMAN_ACTIONS,
+    active_calibrator_id,
+    auto_move_skip_reason,
+    human_target,
+    latest_human_decisions,
 )
 
-GateStatusFn = Callable[[Database, Settings], dict[str, Any]]
-
 MARKABLE_STATUSES = (MARKED_APPLIED, SKIPPED, PENDING)
-_IN_FLIGHT = ("intent", "applying", "verifying", "unknown")
+_IN_FLIGHT = OP_IN_FLIGHT
+
+# plan_items.reason values the planner writes (see planner.REASON_*); kept here to avoid an import cycle.
+_REASON_AUTO = "auto-move"
+_REASON_HUMAN = "human-reviewed"
 
 
 class ExecutionRefused(Exception):  # noqa: N818 - name is part of the documented contract
@@ -94,15 +111,20 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
     a different known membership fails a ``marked_applied`` item (a pending one stays pending); unknown
     membership leaves the item as it is. rename: ``verified`` once the project's current (known) name equals
     ``to_value``; otherwise unchanged (the export has no project names).
+
+    First, automated operations with an uncertain outcome are reconciled when the snapshot shows their expected
+    state (``report["reconciled"]``), in any plan, superseded ones included.
     """
     if db.one("SELECT id FROM snapshots WHERE id = ?", (snapshot_id,)) is None:
         raise LookupError(f"snapshot {snapshot_id} not found")
     report: dict[str, Any] = {"snapshot_id": snapshot_id, "checked": 0, "verified": 0, "failed": 0,
-                              "unchanged": 0, "unknown": 0, "verified_items": [], "failed_items": []}
+                              "unchanged": 0, "unknown": 0, "reconciled": 0, "verified_items": [], "failed_items": [],
+                              "reconciled_operations": []}
+    touched_plans: set[str] = set()
+    _reconcile_in_flight(db, snapshot_id, report, touched_plans, actor)
     rows = db.query(
         "SELECT pi.* FROM plan_items pi JOIN plans p ON p.id = pi.plan_id "
         "WHERE pi.status IN (?, ?) ORDER BY p.created_at, pi.seq", (MARKED_APPLIED, PENDING))
-    touched_plans: set[str] = set()
     for row in rows:
         item = item_dict(row)
         assert item is not None
@@ -140,8 +162,57 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
     for pid in touched_plans:
         refresh_plan_status(db, pid)
     db.audit(actor, "plan.verified_against_snapshot", "snapshot", snapshot_id,
-             {k: v for k, v in report.items() if not k.endswith("_items")})
+             {k: v for k, v in report.items() if not k.endswith(("_items", "_operations"))})
     return report
+
+
+def _reconcile_in_flight(db: Database, snapshot_id: str, report: dict[str, Any], touched_plans: set[str],
+                         actor: str) -> None:
+    """Settle automated operations with an uncertain outcome whose postcondition the snapshot shows.
+
+    Seeing the expected state proves the write took effect (or the user did the same by hand): the operation
+    becomes ``succeeded`` and every open item with its idempotency key ``verified``, whatever its plan's status, so
+    an item never stays ``unknown`` in a superseded plan. Seeing the previous state proves nothing (the export may
+    predate the write), so such operations are left for :func:`apply_plan` to reconcile from fresh provider state.
+    """
+    for op in db.query(
+        f"SELECT * FROM operations WHERE status IN ({','.join('?' * len(_IN_FLIGHT))}) "  # noqa: S608
+        "ORDER BY created_at, rowid", _IN_FLIGHT,
+    ):
+        new_state = loads(op["new_state"], {}) or {}
+        if not isinstance(new_state, dict):
+            continue
+        if "project_id" in new_state:
+            snap = db.one("SELECT project_id, membership_known FROM snapshot_conversations "
+                          "WHERE snapshot_id = ? AND conversation_id = ?", (snapshot_id, op["entity_id"]))
+            holds = snap is not None and bool(snap["membership_known"]) and snap["project_id"] == new_state["project_id"]
+        elif "name" in new_state:
+            proj = db.one("SELECT current_name, name_known FROM projects WHERE id = ?", (op["entity_id"],))
+            holds = proj is not None and bool(proj["name_known"]) and proj["current_name"] == new_state["name"]
+        else:
+            continue
+        if not holds:
+            continue
+        mark_op_succeeded(db, op["id"], reconciled=True)
+        now = utcnow()
+        with db.tx() as c:
+            if op["rollback_of"]:
+                c.execute("UPDATE operations SET status = 'rolled_back', rollback_status = 'rolled_back' "
+                          "WHERE id = ?", (op["rollback_of"],))
+            open_items = c.execute(
+                "SELECT id, plan_id, status FROM plan_items WHERE idempotency_key = ? AND status IN (?, ?, ?)",
+                (op["idempotency_key"], PENDING, UNKNOWN, MARKED_APPLIED)).fetchall()
+            for it in open_items:
+                c.execute("UPDATE plan_items SET status = ?, verified_at = ?, operation_id = ?, status_reason = ? "
+                          "WHERE id = ?", (VERIFIED, now, op["id"],
+                                           f"reconciled: snapshot {snapshot_id} shows the expected state", it["id"]))
+        db.audit(actor, "operation.reconciled", "operation", op["id"],
+                 {"outcome": "succeeded", "via": "snapshot", "snapshot_id": snapshot_id})
+        for it in open_items:
+            touched_plans.add(it["plan_id"])
+            report["verified_items"].append(it["id"])
+        report["reconciled"] += 1
+        report["reconciled_operations"].append(op["id"])
 
 
 def _state_key(kind: str) -> str:
@@ -216,23 +287,9 @@ def _set_item_status(db: Database, item: dict[str, Any], status: str, reason: st
 # --------------------------------------------------------------------------- automated path
 
 
-def _default_gate_status(db: Database, settings: Settings) -> dict[str, Any]:
-    try:
-        from ..evaluation.gate import release_gate_status  # type: ignore[import-not-found]
-    except ImportError:
-        return {"open": False, "reasons": ["release gate unavailable (evaluation.gate not installed)"]}
-    return release_gate_status(db, settings)
-
-
 def _gate(db: Database, settings: Settings, gate_status_fn: GateStatusFn | None) -> tuple[bool, list[str]]:
     """Fail closed: any error or unexpected shape means the gate is closed."""
-    try:
-        st = (gate_status_fn or _default_gate_status)(db, settings)
-    except Exception as e:  # noqa: BLE001 - any failure closes the gate
-        return False, [f"release gate check failed: {type(e).__name__}"]
-    is_open = isinstance(st, dict) and st.get("open") is True
-    reasons = [str(r) for r in (st.get("reasons") or [])] if isinstance(st, dict) else []
-    return is_open, reasons
+    return release_gate(db, settings, gate_status_fn)
 
 
 def required_capabilities(items: list[dict[str, Any]]) -> list[str]:
@@ -295,7 +352,9 @@ async def apply_plan(
     gate_open, gate_reasons = _gate(db, settings, gate_status_fn)
     if not gate_open:
         reasons.append("release gate closed" + (f": {'; '.join(gate_reasons)}" if gate_reasons else ""))
-    if plan["status"] not in (PLAN_READY, PLAN_PARTIAL):
+    cutoff = lease_cutoff()
+    resumable = claim_expired(plan, cutoff)  # left 'applying' by a process that died: take it over
+    if plan["status"] not in (PLAN_READY, PLAN_PARTIAL) and not resumable:
         reasons.append(f"plan status is '{plan['status']}', expected 'ready'")
     if reasons:
         db.audit(actor, "plan.apply_refused", "plan", plan_id, {"reasons": reasons})
@@ -305,12 +364,16 @@ async def apply_plan(
     limit = max(0, ex.max_operations_per_batch)
     name = pp.provider_name(provider)
     with db.tx() as c:  # claim the plan atomically: two concurrent applies cannot both run it
-        claimed = c.execute("UPDATE plans SET status = ? WHERE id = ? AND status IN (?, ?)",
-                            (PLAN_APPLYING, plan_id, PLAN_READY, PLAN_PARTIAL)).rowcount
+        claimed = c.execute(
+            "UPDATE plans SET status = ?, claimed_at = ? WHERE id = ? AND (status IN (?, ?) "
+            "OR (status = ? AND (claimed_at IS NULL OR claimed_at < ?)))",
+            (PLAN_APPLYING, utcnow(), plan_id, PLAN_READY, PLAN_PARTIAL, PLAN_APPLYING, cutoff)).rowcount
     if claimed != 1:
         reasons = ["plan is already being applied"]
         db.audit(actor, "plan.apply_refused", "plan", plan_id, {"reasons": reasons})
         raise ExecutionRefused(reasons)
+    if resumable:
+        db.audit(actor, "plan.claim_taken_over", "plan", plan_id, {"previous_claim": plan["claimed_at"]})
     db.audit(actor, "plan.apply_started", "plan", plan_id, {"adapter": name, "items": len(todo), "limit": limit})
 
     report: dict[str, Any] = {"plan_id": plan_id, "adapter": name, "processed": 0, "succeeded": 0,
@@ -323,6 +386,9 @@ async def apply_plan(
                 break
             report["processed"] += 1
             res = await _apply_item(db, settings, provider, item, actor=actor)
+            with db.tx() as c:  # renew the lease
+                c.execute("UPDATE plans SET claimed_at = ? WHERE id = ? AND status = ?",
+                          (utcnow(), plan_id, PLAN_APPLYING))
             report[res.counter] += 1
             report["items"].append({"item_id": item["id"], "status": res.item_status,
                                     "operation_id": res.operation_id, "reason": res.reason})
@@ -382,8 +448,8 @@ async def read_value(provider: Any, kind: str, entity_id: str) -> tuple[bool, st
 def _classify_read_error(e: Exception, settings: Settings) -> tuple[str, str, bool]:
     """(item status, counter, stop) for an exception raised by a provider read."""
     stop_unexpected = settings.organizer.execution.stop_on_unexpected_error
-    if isinstance(e, pp.StaleState):
-        return STALE, "stale", False
+    if isinstance(e, pp.StaleState | pp.NotFound):
+        return STALE, "stale", False  # deleted or no longer visible: this item is done, the batch continues
     if isinstance(e, pp.PermissionDenied | pp.CapabilityNotSupported):
         return FAILED, "failed", True
     if isinstance(e, pp.RateLimited):
@@ -439,6 +505,7 @@ async def _apply_item(db: Database, settings: Settings, provider: Any, item: dic
 
     # 4. Already in the target state (e.g. the user did it by hand): nothing to write.
     if current == to:
+        apply_local_state(db, item, kind, entity, to)  # mirror membership/name; marks a rollback's original op
         _finish_item(db, item, VERIFIED, "already in the expected state; no write", actor, verified=True)
         return _ItemResult(VERIFIED, "already_satisfied", "already in expected state")
     if current != frm:
@@ -446,8 +513,8 @@ async def _apply_item(db: Database, settings: Settings, provider: Any, item: dic
         _finish_item(db, item, STALE, reason, actor)
         return _ItemResult(STALE, "stale", reason)
 
-    # 5. Pre-write policy checks on fresh destination state.
-    blocker = await _prewrite_blocker(db, provider, item)
+    # 5. Pre-write policy checks: the decision behind the item, then fresh destination state.
+    blocker = _policy_blocker(db, settings, item, current) or await _prewrite_blocker(db, provider, item)
     if blocker is not None:
         status, why = blocker
         _finish_item(db, item, status, why, actor)
@@ -474,6 +541,53 @@ async def _apply_item(db: Database, settings: Settings, provider: Any, item: dic
     return _ItemResult(status, counter, out.error, op_id, stop=out.stop)
 
 
+def _policy_blocker(db: Database, settings: Settings, item: dict[str, Any],
+                    current: str | None) -> tuple[str, str] | None:
+    """Spec §19 "validate ... thresholds" before each write: is the decision behind this item still in force?
+
+    ``auto-move``: the conversation's latest result must still target the same project, no later human decision
+    may veto it (``no_match``) or point elsewhere, and the AUTO_MOVE must still pass ``policy_engine.evaluate``
+    with the live membership, current thresholds, the active calibrator and the local target state. A human
+    ``accept`` / ``choose`` of the same target authorizes the move instead.
+    ``human-reviewed``: the latest effective human decision must still point at the same target.
+    Returns ``(STALE, why)`` when not; the item is then finished and the batch continues.
+    """
+    reason = item["reason"]
+    if item["kind"] != "move" or reason not in (_REASON_AUTO, _REASON_HUMAN):
+        return None  # renames (approved proposals) and rollback items carry their own authorization
+    conv = db.one("SELECT id, current_project_id, content_hash, membership_known, missing_in_source "
+                  "FROM conversations WHERE id = ?", (item["entity_id"],))
+    if conv is None:
+        return STALE, "conversation is no longer in the local inventory"
+    if conv["missing_in_source"]:
+        return STALE, "conversation is missing from the latest complete export"
+    latest = db.one("SELECT * FROM classification_results WHERE conversation_id = ? AND is_latest = 1 "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 1", (item["entity_id"],))
+    if latest is None:
+        return STALE, "no classification result for the conversation"
+    decision = latest_human_decisions(db, item["entity_id"]).get(latest["id"])
+    chosen = human_target(decision)
+    if reason == _REASON_HUMAN:
+        if decision is None or decision["action"] not in HUMAN_ACTIONS or chosen != item["to_value"]:
+            return STALE, "the human review decision behind this item changed since the plan was made"
+        return None
+    if decision is not None and decision["action"] == "no_match":
+        return STALE, "vetoed by a later human review decision (no_match)"
+    if decision is not None and decision["action"] in HUMAN_ACTIONS:
+        if chosen != item["to_value"]:
+            return STALE, "a later human review decision chose another target"
+        return None  # a human approved this very move
+    if latest["target_project_id"] != item["to_value"]:
+        return STALE, "re-classified since the plan was made: the target changed"
+    project = db.one("SELECT * FROM projects WHERE id = ?", (item["to_value"],))
+    why = auto_move_skip_reason(latest, conv, project, current=current, policy=settings.organizer.classification,
+                                gate_open=True,  # apply_plan already refused a closed gate
+                                active_calibrator=active_calibrator_id(db))
+    if why is not None:
+        return STALE, f"auto-move no longer passes the policy: {why}"
+    return None
+
+
 async def _prewrite_blocker(db: Database, provider: Any, item: dict[str, Any]) -> tuple[str, str] | None:
     """Spec §7/§19: destination exists and is private, content unchanged since classification."""
     kind = item["kind"]
@@ -483,12 +597,25 @@ async def _prewrite_blocker(db: Database, provider: Any, item: dict[str, Any]) -
         if row is not None and row["rh"] != row["ch"]:
             return STALE, "conversation content changed since classification"
     project_id = item["to_value"] if kind == "move" else item["entity_id"]
+    return await destination_blocker(db, provider, kind=kind, project_id=project_id,
+                                     new_name=item["to_value"] if kind == "rename" else None)
+
+
+async def destination_blocker(db: Database, provider: Any, *, kind: str, project_id: str | None,
+                              new_name: str | None = None) -> tuple[str, str] | None:
+    """Checks on the project an automated write changes or moves into (apply and rollback share them).
+
+    The project must exist at the provider, be active locally and be private; a rename must not collide with
+    another project's name. Sharing: a provider value is used only when it says ``shared`` or ``private``
+    (adapters that cannot see sharing report ``unknown``); otherwise the locally recorded status is used. Either
+    source saying ``shared`` wins, and when neither says ``private`` the write is blocked (fail closed).
+    """
     if not project_id:
         return None  # removal from a project: no destination
     try:
         proj = await pp.call(provider.get_project, project_id)
-    except pp.StaleState:
-        return STALE, "destination project changed"
+    except (pp.StaleState, pp.NotFound):
+        return STALE, "destination project changed or was not found"
     except Exception as e:  # noqa: BLE001
         return FAILED, f"destination read failed: {type(e).__name__}"
     if proj is None:
@@ -496,14 +623,16 @@ async def _prewrite_blocker(db: Database, provider: Any, item: dict[str, Any]) -
     local = db.one("SELECT sharing_status, is_active FROM projects WHERE id = ?", (project_id,))
     if local is not None and not local["is_active"]:
         return FAILED, "project is inactive"
-    sharing = pp.project_sharing(proj) or (local["sharing_status"] if local is not None else None) or "unknown"
-    if sharing == "shared":
+    reported = pp.project_sharing(proj)
+    recorded = ((local["sharing_status"] if local is not None else None) or "unknown").lower()
+    statuses = {reported, recorded}
+    if "shared" in statuses:
         return FAILED, "project is shared: never changed automatically"
-    if sharing != "private":
+    if "private" not in statuses:
         return FAILED, "project sharing status unknown: automated writes blocked"
-    if kind == "rename":
+    if kind == "rename" and new_name is not None:
         clash = db.one("SELECT id FROM projects WHERE id != ? AND lower(current_name) = lower(?)",
-                       (project_id, item["to_value"]))
+                       (project_id, new_name))
         if clash is not None:
             return FAILED, "new name collides with another project"
     return None
@@ -665,6 +794,7 @@ __all__ = [
     "WriteOutcome",
     "apply_local_state",
     "apply_plan",
+    "destination_blocker",
     "get_operation",
     "journal_intent",
     "mark_item",
