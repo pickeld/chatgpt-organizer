@@ -18,6 +18,14 @@ Portainer (srv3 = endpoint 5) Git stack `chatgpt-organizer` polls `deploy` every
              -> container `chatgpt-organizer`, http://192.168.127.253:3100
 ```
 
+**Known issue (2026-12-02): Portainer's git polling does not fire on this host.** The stack is saved with
+`AutoUpdate: 5m` but its `JobID` stays empty and the deployed commit never moves (stack 586, pawpad-dev, shows the
+same). Until that is fixed, redeploy after each merge once `promote` has finished:
+
+```bash
+scripts/redeploy.sh      # needs `op`; reads the stack, keeps its full Env, git-redeploys branch deploy + pulls the image
+```
+
 Why CI builds the image: the Portainer agent on srv3 cannot run BuildKit builds (`http2: frame too large`).
 Nobody runs `docker compose up` on srv3 by hand: one deployer per stack (Portainer), so the stored stack file
 (the repo's `deploy` branch) is always what runs.
