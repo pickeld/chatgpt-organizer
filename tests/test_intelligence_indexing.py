@@ -164,21 +164,20 @@ def test_build_chunks_splits_oversized_message(db):
     assert all(r["message_ids"] == '["c-huge-m0"]' and r["weight"] == 2.0 for r in rows)
 
 
-def test_build_chunks_idempotent_and_invalidates_embeddings(db, emb):
+def test_build_chunks_idempotent_and_writes_no_vectors(db, emb):
     insert_simple_conversation(db, "c-chunk", "Chunky", None, _long_turns(6))
     build_chunks(db, "c-chunk")
     before = {r["id"]: r["content_hash"] for r in db.query("SELECT id, content_hash FROM chunks")}
     embed_conversations(db, emb)
-    gen = cache.generation(db, "chunk")
+    gen = cache.generation(db, "conversation")
     assert build_chunks(db, "c-chunk") == len(before)
     assert {r["id"]: r["content_hash"] for r in db.query("SELECT id, content_hash FROM chunks")} == before
-    assert cache.generation(db, "chunk") == gen  # nothing rewritten
-    # change content: fewer chunks, stale chunk vectors removed
+    # change content: fewer chunks; the conversation vector is not touched by the chunker
     insert_simple_conversation(db, "c-chunk", "Chunky", None, _long_turns(2))
     n = build_chunks(db, "c-chunk")
     assert n < len(before)
-    vec_ids = {r[0] for r in db.query("SELECT owner_id FROM embeddings WHERE owner_type = 'chunk'")}
-    assert not vec_ids - {r[0] for r in db.query("SELECT id FROM chunks")}
+    assert cache.generation(db, "conversation") == gen
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'chunk'") == 0
 
 
 def test_pack_messages_weights():
@@ -240,8 +239,8 @@ def test_embed_conversations_and_same_topic_search(seeded_db, emb):
     assert n == 14
     assert progress[0] == 0.0 and progress[-1] == 1.0 and progress == sorted(progress)
     assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'conversation'") == 14
-    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'chunk'") == db.scalar(
-        "SELECT COUNT(*) FROM chunks") >= 14
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'chunk'") == 0
+    assert db.scalar("SELECT COUNT(*) FROM chunks") == 0
     vs = VectorStore(db)
     q = emb.embed(["Bambu printer filament jam in the extruder nozzle"], kind="query")[0]
     top = [cid for cid, _ in vs.search("conversation", q, model=emb.model_id, k=2)]
@@ -296,3 +295,57 @@ def test_ensure_conversation_vectors_embeds_only_missing(seeded_db, emb):
     assert set(vecs) == {"c-fin-1", "c-fin-2"}
     assert seeded_db.scalar("SELECT COUNT(*) FROM embeddings") == 2
     assert seeded_db.scalar("SELECT COUNT(*) FROM chunks") == 0
+
+
+class _SpyEmbedder(HashingEmbedder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: list[str] = []
+
+    def embed(self, texts, kind="passage"):
+        self.inputs += list(texts)
+        return super().embed(texts, kind)
+
+
+def test_embedding_inputs_are_documents_only(seeded_db):
+    """New, changed and scoped runs embed one document per conversation and never a chunk."""
+    db = seeded_db
+    insert_simple_conversation(db, "c-long", "Long", None, _long_turns(8))  # several chunks' worth of text
+    spy = _SpyEmbedder()
+    assert embed_conversations(db, spy) == 15
+    assert len(spy.inputs) == 15
+    spy.inputs.clear()
+    insert_simple_conversation(db, "c-long", "Long", None, _long_turns(10))
+    assert embed_conversations(db, spy) == 1 and len(spy.inputs) == 1
+    spy.inputs.clear()
+    assert embed_conversations(db, spy, only_changed=False, conversation_ids=["c-long", "c-fin-1"]) == 2
+    assert len(spy.inputs) == 2
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'chunk'") == 0
+    assert db.scalar("SELECT COUNT(*) FROM chunks") == 0
+
+
+def test_migration_0005_drops_only_chunk_data(tmp_path, emb):
+    """A pre-0005 database with chunk rows and mixed vector types: only chunk data disappears."""
+    from organizer.storage.db import Database
+
+    d = Database(tmp_path / "old.sqlite")
+    d.migrate()
+    with d.tx() as c:
+        c.execute("DELETE FROM schema_migrations WHERE version = '0005_drop_unused_chunk_data'")
+    insert_simple_conversation(d, "c-a", "A", None, _long_turns(6))
+    insert_simple_conversation(d, "c-b", "B", None, [("user", "short")])
+    build_chunks(d, "c-a")
+    vs = VectorStore(d)
+    vs.upsert("conversation", "c-a", np.array([1.0, 0.0]), model="m1", content_hash="h")
+    vs.upsert("conversation", "c-b", np.array([0.0, 1.0]), model="m2", content_hash="h")
+    vs.upsert("project", "p", np.array([1.0, 1.0]), model="m1", content_hash="h")
+    for model in ("m1", "m2"):
+        vs.upsert("chunk", "c-a:0", np.array([1.0, 0.0]), model=model, content_hash="h")
+        vs.upsert("chunk", "c-a:1", np.array([0.0, 1.0]), model=model, content_hash="h")
+    assert d.scalar("SELECT COUNT(*) FROM chunks") >= 2
+    assert d.migrate() == ["0005_drop_unused_chunk_data"]
+    assert d.scalar("SELECT COUNT(*) FROM chunks") == 0
+    left = sorted(tuple(r) for r in d.query("SELECT owner_type, owner_id, model FROM embeddings"))
+    assert left == [("conversation", "c-a", "m1"), ("conversation", "c-b", "m2"), ("project", "p", "m1")]
+    assert d.scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = 'c-a'") == 6
+    d.close()
