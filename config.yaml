@@ -34,6 +34,12 @@ organizer:
   sync:
     incremental: true
     interval_minutes: 60
+    # After a 429, a used-up budget or a backlog, one extra live run once the cooldown ends (only if that comes
+    # before the next hourly tick). Kill switch: ORGANIZER_SYNC_CATCH_UP=false.
+    catch_up_enabled: true
+    catch_up_min_gap_minutes: 5      # automatic live attempts never start closer together than this
+    catch_up_max_runs_per_day: 48    # started sync jobs (hourly, manual, catch-up) in 24 h; above it, hourly only
+    catch_up_min_progress: 5         # details fetched for a run to count as healthy progress (backoff resets)
   privacy:
     store_credentials: false
     redact_sensitive_data: true

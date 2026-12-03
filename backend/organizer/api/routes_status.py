@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 
 from .. import services
 from ..config import Settings
+from ..scheduler.catch_up import with_schedule
 from ..services import SettingsUpdate
 from ..storage.db import Database
 from .auth import require_user
@@ -20,8 +21,12 @@ router = APIRouter(dependencies=[Depends(require_user)])
 @router.get("/status", response_model=StatusOut)
 def status(request: Request, db: Database = Depends(get_db),
            settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    """Local reads only: never arms a job, never contacts ChatGPT."""
     sched = getattr(request.app.state, "scheduler", None)
-    return services.get_status(db, settings, sched.info() if sched is not None else None)
+    out = services.get_status(db, settings, sched.info() if sched is not None else None)
+    out["scheduler"] = {"next_run_reason": None, **out["scheduler"]}
+    out["live_sync"] = with_schedule(out["live_sync"], db, settings, sched)
+    return out
 
 
 @router.get("/stats", response_model=StatsOut)

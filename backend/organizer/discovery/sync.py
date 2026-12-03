@@ -108,6 +108,19 @@ def pending_conversations(db: Database) -> int:
         (active_live_run_id(db),)) or 0)
 
 
+def _within_min_gap(db: Database, settings: Settings, now: float) -> bool:
+    """An automatic live attempt this soon after the last one that sent a request is skipped (with catch-up runs
+    on, a tick right after a catch-up run must not crawl again). Off with the catch-up kill switch."""
+    from ..scheduler import catch_up
+    from . import chatgpt_sync
+
+    cfg = settings.organizer.sync
+    if not cfg.catch_up_enabled:
+        return False
+    finished = catch_up.last_sent_finished(chatgpt_sync.load_state(db), catch_up.load_row(db))
+    return finished is not None and 0 <= now - finished < cfg.catch_up_min_gap_minutes * 60
+
+
 def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", progress: Progress = None,
              min_file_age: float = MIN_FILE_AGE_SECONDS, unattended: bool | None = None,
              live_kwargs: dict[str, Any] | None = None, on_stage: Callable[[str], None] | None = None,
@@ -117,7 +130,9 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
     snapshot, and run the incremental pipeline once.
 
     `unattended` (default: `actor == "scheduler"`) makes the live step respect a pause after an auth / access /
-    schema failure; an operator's run clears it. `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests).
+    schema failure; an operator's run clears it. An unattended live step is also skipped (`min_gap`) within
+    `sync.catch_up_min_gap_minutes` of the last live attempt that sent a request while catch-up runs are on.
+    `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests).
     `job_id` / `job_kind` identify the job for the live step's `running` progress (None for the CLI); `on_stage`
     gets the live and pipeline stages, `events` the live step's significant count-only lines (CLI).
 
@@ -164,10 +179,15 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
     if live_on and busy is None:  # the import lock is released here: the live step takes it for its details
         from . import chatgpt_sync
 
-        live = chatgpt_sync.run_live_sync(
-            db, settings, actor=actor, unattended=actor == "scheduler" if unattended is None else unattended,
-            progress=lambda f, m: report(inbox_hi + (live_hi - inbox_hi) * f, m), on_stage=on_stage,
-            job_id=job_id, job_kind=job_kind, events=events, **(live_kwargs or {}))
+        automatic = actor == "scheduler" if unattended is None else unattended
+        wall = (live_kwargs or {}).get("wall") or time.time
+        if automatic and _within_min_gap(db, settings, wall()):
+            live = {"summary": None, "skipped": "min_gap", "import": None, "verification": None, "landed": False}
+        else:
+            live = chatgpt_sync.run_live_sync(
+                db, settings, actor=actor, unattended=automatic,
+                progress=lambda f, m: report(inbox_hi + (live_hi - inbox_hi) * f, m), on_stage=on_stage,
+                job_id=job_id, job_kind=job_kind, events=events, **(live_kwargs or {}))
         if live["landed"]:
             prev_snapshot = live["import"]["snapshot_id"]
 

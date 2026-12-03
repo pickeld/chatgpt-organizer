@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from .. import services
 from ..config import Settings
+from ..scheduler.catch_up import with_schedule
 from ..storage.db import Database
 from .auth import require_user
 from .deps import get_actor, get_db, get_runner, get_settings
@@ -34,8 +35,11 @@ def _check_cooldown(db: Database) -> None:
 
 
 @router.get("/status", response_model=LiveSyncStatus)
-def status(db: Database = Depends(get_db), settings: Settings = Depends(get_settings)) -> dict[str, Any]:
-    return services.live_sync_status(db, settings)
+def status(request: Request, db: Database = Depends(get_db),
+           settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    """Local reads only: never arms a job, never contacts ChatGPT."""
+    return with_schedule(services.live_sync_status(db, settings), db, settings,
+                         getattr(request.app.state, "scheduler", None))
 
 
 @router.post("/sync", response_model=JobIdOut, status_code=202)
@@ -53,9 +57,13 @@ async def sync(request: Request, _body: ChatGPTSyncIn = Body(default_factory=Cha
     await run_in_threadpool(_check_cooldown, db)
     app_state = request.app.state
 
-    def job(ctx: JobContext) -> dict[str, Any]:
+    def ingest(ctx: JobContext) -> dict[str, Any]:
         return mod.run_live_ingest(db, app_state.settings, actor=actor, progress=ctx.progress, on_stage=ctx.set_stage,
                                    job_id=ctx.job_id, job_kind="chatgpt_sync")
+
+    def job(ctx: JobContext) -> dict[str, Any] | None:
+        sched = getattr(app_state, "scheduler", None)  # re-arms or drops the catch-up after this run
+        return ingest(ctx) if sched is None else sched.track(lambda: ingest(ctx))
 
     return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_sync", job, dedupe=True)}
 
@@ -74,7 +82,12 @@ async def probe(request: Request, body: ChatGPTProbeIn, actor: str = Depends(get
 
     def job(ctx: JobContext) -> dict[str, Any]:
         ctx.progress(0.1, f"checking the ChatGPT connection ({body.auth_mode})")
-        return {"probe": mod.run_probe(db, app_state.settings, body.auth_mode, actor=actor)}
+        try:
+            return {"probe": mod.run_probe(db, app_state.settings, body.auth_mode, actor=actor)}
+        finally:
+            sched = getattr(app_state, "scheduler", None)  # a 429 here stores a cooldown: move or drop the catch-up
+            if sched is not None:
+                sched.reconcile_safely()
 
     return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_probe", job, dedupe=True,
                                               dedupe_key=body.auth_mode)}
