@@ -315,17 +315,22 @@ def _project_names(db: Database) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- latest results
 
+# A result row `r` from a live sync preview run (classification.results.PROVISIONAL_RUNS_SQL).
+_PROVISIONAL = ("(r.run_id IS NOT NULL AND r.run_id IN (SELECT id FROM classification_runs "
+                "WHERE json_extract(stats, '$.provisional') = 1))")
+
 # One row per conversation: its latest classification result. SQLite returns the bare columns of the row
 # holding MAX(created_at) within each group.
 _LATEST = (
-    "latest AS (SELECT r.*, MAX(r.created_at) AS _mx FROM classification_results r "
-    "WHERE r.is_latest = 1 GROUP BY r.conversation_id)"
+    "latest AS (SELECT r.*, MAX(r.created_at) AS _mx, " + _PROVISIONAL + " AS _provisional "
+    "FROM classification_results r WHERE r.is_latest = 1 GROUP BY r.conversation_id)"
 )
 
 _CONV_SELECT = (
     "SELECT c.id, c.title, c.current_project_id, cp.current_name AS current_project_name, c.language, "
     "c.created_at, c.updated_at, c.message_count, c.summary, l.decision, l.target_project_id, "
-    "tp.current_name AS target_project_name, l.confidence, l.raw_score, l.verification_status "
+    "tp.current_name AS target_project_name, l.confidence, l.raw_score, l.verification_status, "
+    "l._provisional AS provisional "
     "FROM conversations c "
     "LEFT JOIN projects cp ON cp.id = c.current_project_id "
     "LEFT JOIN latest l ON l.conversation_id = c.id "
@@ -349,6 +354,7 @@ def _conv_row(r: sqlite3.Row) -> dict[str, Any]:
         "confidence": r["confidence"],
         "raw_score": r["raw_score"],
         "verification_status": r["verification_status"],
+        "provisional": bool(r["provisional"]),
         "deep_link": conversation_link(r["id"]),
     }
 
@@ -386,6 +392,7 @@ def _result_dict(r: sqlite3.Row, names: dict[str, str]) -> dict[str, Any]:
         "calibrator_id": r["calibrator_id"],
         "content_hash": r["content_hash"],
         "created_at": r["created_at"],
+        "provisional": bool(r["_provisional"]),
     }
 
 
@@ -561,6 +568,7 @@ def get_status(db: Database, settings: Settings, scheduler: dict[str, Any] | Non
             "enabled": False,
             "interval_minutes": settings.organizer.sync.interval_minutes,
             "next_run": None,
+            "next_run_reason": None,
             "last_run": last_job_run(db, "sync"),
         }
     return {
@@ -865,8 +873,8 @@ def conversation_detail(db: Database, conv_id: str) -> dict[str, Any]:
         "content_hash": extra["content_hash"],
     }
     names = _project_names(db)
-    results = db.query("SELECT * FROM classification_results WHERE conversation_id = ? "
-                       "ORDER BY created_at DESC, is_latest DESC LIMIT 50", (conv_id,))
+    results = db.query(f"SELECT r.*, {_PROVISIONAL} AS _provisional FROM classification_results r "  # noqa: S608
+                       "WHERE r.conversation_id = ? ORDER BY r.created_at DESC, r.is_latest DESC LIMIT 50", (conv_id,))
     history = [_result_dict(x, names) for x in results]
     latest = next((h for h, x in zip(history, results, strict=True) if x["is_latest"]), None)
     return {"conversation": detail, "messages": _messages(db, conv_id), "result": latest, "history": history}
@@ -1051,9 +1059,14 @@ def list_overlaps(db: Database, *, project_id: str | None = None) -> list[dict[s
 
 
 def _review_where() -> str:
+    """Open REVIEW results: no accept / choose / no_match on this result, on a result with the same content (a
+    replaced preview, a re-run), or (decisions without a result) since this result was created."""
     return (
         "l.decision = 'REVIEW' AND c.missing_in_source = 0 AND NOT EXISTS (SELECT 1 FROM review_decisions d "
-        "WHERE d.conversation_id = c.id AND d.action != 'skip' AND (d.result_id = l.id OR d.created_at >= l.created_at))"
+        "WHERE d.conversation_id = c.id AND d.action != 'skip' AND (d.result_id = l.id "
+        "OR (d.result_id IS NULL AND d.created_at >= l.created_at) "
+        "OR EXISTS (SELECT 1 FROM classification_results r2 WHERE r2.id = d.result_id "
+        "AND r2.content_hash = l.content_hash)))"
     )
 
 
@@ -1088,7 +1101,8 @@ def review_queue(db: Database, *, limit: int = 50, offset: int = 0, preview: boo
 
 
 def submit_review(db: Database, conversation_id: str, action: str, *, project_id: str | None = None,
-                  note: str | None = None, reviewer: str) -> dict[str, Any]:
+                  note: str | None = None, reviewer: str, result_id: str | None = None) -> dict[str, Any]:
+    """Record a review decision. With `result_id`, `Conflict` (409) when that result is no longer current."""
     if action not in REVIEW_ACTIONS:
         raise Invalid(f"action must be one of {sorted(REVIEW_ACTIONS)}")
     if db.one("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
@@ -1098,8 +1112,11 @@ def submit_review(db: Database, conversation_id: str, action: str, *, project_id
             raise Invalid("action 'choose' needs project_id")
         _require_project(db, project_id)
     labels = lazy("evaluation.labels")
-    res = as_dict(labels.submit_review(db, conversation_id, action, project_id=project_id, reviewer=reviewer,
-                                       note=note))
+    try:
+        res = as_dict(labels.submit_review(db, conversation_id, action, project_id=project_id, reviewer=reviewer,
+                                           note=note, result_id=result_id))
+    except labels.StaleResult as e:
+        raise Conflict(str(e), result_id=result_id) from None
     nxt = next((i["conversation_id"] for i in review_queue(db, limit=2)["items"]
                 if i["conversation_id"] != conversation_id), None)
     return {"ok": True, "label_id": res.get("label_id"), "next_conversation_id": nxt}

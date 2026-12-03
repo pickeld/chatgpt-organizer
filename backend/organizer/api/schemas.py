@@ -74,10 +74,14 @@ class LastRun(Out):
     status: str
 
 
+RunReason = Literal["interval", "catch_up"]
+
+
 class SchedulerStatus(Out):
     enabled: bool
     interval_minutes: int
     next_run: str | None
+    next_run_reason: RunReason | None = None  # which armed job `next_run` is
     last_run: LastRun | None
 
 
@@ -132,6 +136,7 @@ class LiveSyncProgress(Out):
     batches_committed: int
     requests: int
     import_id: str | None
+    conversations_classified: int = 0  # accepted conversations with a stored preview result in this run
 
 
 class ProbeRow(Out):
@@ -149,6 +154,11 @@ class ProbeReport(Out):
     rows: list[ProbeRow]
 
 
+class LiveSyncNextRun(Out):
+    at: str
+    reason: RunReason
+
+
 class LiveSyncStatus(Out):
     enabled: bool
     configured: bool
@@ -158,6 +168,9 @@ class LiveSyncStatus(Out):
     retry_at: str | None
     last_probe: dict[AuthMode, ProbeReport | None]
     running: LiveSyncProgress | None = None
+    classification_revision: str | None = None  # opaque; changes whenever classification publishes results
+    next_run: LiveSyncNextRun | None = None  # the next eligible automatic live attempt
+    backlog: int | None = None  # selected details the latest published checkpoint had not attempted (None: unknown)
 
 
 class ChatGPTSyncIn(In):
@@ -313,6 +326,7 @@ class ConvRow(Out):
     confidence: float | None
     raw_score: float | None
     verification_status: str | None
+    provisional: bool = False  # the latest result is a live sync preview (replaced by the full pass)
     deep_link: str | None  # None when the conversation id is not URL safe (never an unvalidated link)
 
 
@@ -373,6 +387,7 @@ class ResultOut(Out):
     model_version: str
     calibrator_id: str | None
     content_hash: str
+    provisional: bool = False  # from a live sync preview run (kept on superseded history rows)
 
 
 class ConversationDetailOut(Out):
@@ -444,6 +459,7 @@ class ReviewIn(In):
     action: Literal["accept", "choose", "no_match", "skip"]
     project_id: str | None = Field(None, max_length=200)
     note: str | None = Field(None, max_length=2000)
+    result_id: str | None = Field(None, max_length=200)  # the result shown; 409 when it is no longer current
 
 
 class ReviewOut(Out):
