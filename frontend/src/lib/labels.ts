@@ -97,7 +97,10 @@ export const JOB_STAGE_LABELS: Record<string, string> = {
   fit: "Fitting the calibrator",
   evaluate: "Evaluating",
   gate: "Checking the release gate",
+  inbox: "Checking the inbox",
+  list: "Listing conversations",
   fetch: "Reading from ChatGPT",
+  verify: "Verifying marked plan items",
   probe: "Checking the connection",
 };
 

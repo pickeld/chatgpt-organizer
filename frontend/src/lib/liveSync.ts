@@ -1,7 +1,7 @@
 /** Display metadata for the read-only ChatGPT live sync (labels, hints, badge state, configuration). */
-import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncStatus, ProbeOperation } from "@/api/types";
+import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncProgress, LiveSyncStage, LiveSyncStatus, ProbeOperation } from "@/api/types";
 import type { BadgeProps } from "@/components/ui/badge";
-import { fmtDateTime, fmtRelative, humanize } from "@/lib/format";
+import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
 
 type Variant = NonNullable<BadgeProps["variant"]>;
 
@@ -21,8 +21,9 @@ export const LIVE_SYNC_CONFIG: Array<{ name: string; what: string; secret?: bool
   { name: "ORGANIZER_CHATGPT_SESSION_COOKIE_FILE", what: "File with a ChatGPT session cookie, exchanged for a token per run. Or ORGANIZER_CHATGPT_SESSION_COOKIE.", secret: true },
   { name: "ORGANIZER_LIVE_SYNC_AUTH_MODE", what: "bearer_only (default) or session_context." },
   { name: "ORGANIZER_LIVE_SYNC_PAGE_SIZE", what: "Listing page size, 1–100 (default 100)." },
-  { name: "ORGANIZER_LIVE_SYNC_MIN_INTERVAL_SECONDS", what: "Pause between requests (default 2); one request at a time." },
+  { name: "ORGANIZER_LIVE_SYNC_MIN_INTERVAL_SECONDS", what: "Pause between requests (default 2; conversation details wait at least 3 s); one request at a time." },
   { name: "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN", what: "Hard request cap per run (default 300)." },
+  { name: "ORGANIZER_LIVE_SYNC_BATCH_SIZE", what: "Conversations per committed batch (default 50); each batch shows up in Organizer as soon as it lands." },
   { name: "ORGANIZER_LIVE_SYNC_INCLUDE_ARCHIVED", what: "Also read the archived list (default true). Off rules out a complete inventory." },
 ];
 
@@ -99,7 +100,11 @@ export const ISSUE_META: Record<LiveSyncIssueCode, { label: string; hint: string
     variant: "warning",
   },
   busy: { label: "Busy", hint: "Another sync or import was running. Try again in a moment.", variant: "secondary" },
-  import_failed: { label: "Import failed", hint: "The fetched chats could not be imported; nothing changed.", variant: "destructive" },
+  import_failed: {
+    label: "Import failed",
+    hint: "A batch of fetched chats could not be imported. Batches imported before it were kept; check the server log, then sync again.",
+    variant: "destructive",
+  },
   pipeline_failed: {
     label: "Processing failed",
     hint: "The import landed, but the analysis pipeline failed. Run the pipeline again from the Overview page.",
@@ -165,4 +170,78 @@ export function liveSyncBadge(s: LiveSyncStatus, now: number = Date.now()): { la
     default:
       return { label: "Failed", variant: "destructive" };
   }
+}
+
+// ------------------------------------------------------------------ the run in progress
+
+export const BATCH_NOTE = "Conversations appear in Organizer as each batch is imported; analysis runs once, after the last batch.";
+
+/** Status poll interval: fast while a run is active, slower while one could start (scheduler, CLI), slow otherwise. */
+export function liveSyncPollMs(s: Pick<LiveSyncStatus, "enabled" | "configured" | "running"> | undefined): number {
+  if (s?.running) return 2000;
+  if (s?.enabled && s.configured) return 10_000;
+  return 60_000;
+}
+
+export const LIVE_STAGE_LABELS: Record<LiveSyncStage, string> = {
+  list: "Listing conversations",
+  fetch: "Reading from ChatGPT",
+  import: "Finishing the import",
+  verify: "Verifying marked plan items",
+};
+
+export function liveStageLabel(stage: string | null | undefined): string {
+  if (!stage) return "Starting";
+  return LIVE_STAGE_LABELS[stage as LiveSyncStage] ?? humanize(stage);
+}
+
+/** Who started the run, as the progress line names it. */
+export function liveRunLabel(r: Pick<LiveSyncProgress, "job_kind">): string {
+  if (r.job_kind === "sync") return "Scheduled sync";
+  if (r.job_kind === null) return "Command-line sync";
+  return "Live sync";
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+
+/** Share of the detail queue fetched, or `null` while the total is unknown (listing). A known empty queue is done. */
+export function liveProgressFraction(r: Pick<LiveSyncProgress, "details_total" | "details_fetched">): number | null {
+  const total = r.details_total;
+  if (total === null || total === undefined || !Number.isFinite(total)) return null;
+  if (total <= 0) return 1;
+  return Math.min(1, Math.max(0, r.details_fetched / total));
+}
+
+/** How many details are fetched, e.g. "63 of 250 details fetched"; "No details to fetch" for a known empty queue. */
+export function detailsText(r: Pick<LiveSyncProgress, "details_total" | "details_fetched">): string {
+  const total = r.details_total;
+  if (total === 0) return "No details to fetch";
+  if (total === null || total === undefined) return `${fmtCount(r.details_fetched)} ${plural(r.details_fetched, "detail", "details")} fetched`;
+  return `${fmtCount(r.details_fetched)} of ${fmtCount(total)} ${plural(total, "detail", "details")} fetched`;
+}
+
+/** The counts after the stage label, e.g. "63 of 250 details fetched · 50 imported". */
+export function liveCountsText(r: LiveSyncProgress): string {
+  if (r.stage === "list" && r.details_total === null) {
+    return r.conversations_seen > 0 ? `${fmtCount(r.conversations_seen)} ${plural(r.conversations_seen, "conversation", "conversations")} listed` : "";
+  }
+  return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported`;
+}
+
+/** One-line summary, e.g. "Reading from ChatGPT · 63 of 250 details fetched · 50 imported". */
+export function liveProgressText(r: LiveSyncProgress): string {
+  return [liveStageLabel(r.stage), liveCountsText(r)].filter(Boolean).join(" · ");
+}
+
+/** What a screen reader hears: changes on a new stage or a committed batch only, never per fetched detail. */
+export function liveAnnouncement(r: LiveSyncProgress): string {
+  const stage = `${liveRunLabel(r)}: ${liveStageLabel(r.stage).toLowerCase()}`;
+  if (!r.batches_committed) return `${stage}.`;
+  return `${stage}. ${fmtCount(r.conversations_imported)} ${plural(r.conversations_imported, "conversation", "conversations")} imported so far.`;
+}
+
+/** "12 conversations imported before the run stopped were kept", for a run that landed an import and then stopped. */
+export function keptText(n: number | null | undefined): string | null {
+  if (n === null || n === undefined) return null;
+  return `${fmtCount(n)} ${plural(n, "conversation", "conversations")} imported before the run stopped ${plural(n, "was", "were")} kept.`;
 }

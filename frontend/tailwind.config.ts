@@ -48,9 +48,14 @@ const config: Config = {
           "0%": { backgroundColor: "hsl(var(--warning) / 0.35)" },
           "100%": { backgroundColor: "transparent" },
         },
+        "progress-indeterminate": {
+          "0%": { transform: "translateX(-100%)" },
+          "100%": { transform: "translateX(300%)" },
+        },
       },
       animation: {
         flash: "flash 2s ease-out",
+        "progress-indeterminate": "progress-indeterminate 1.4s ease-in-out infinite",
       },
     },
   },
