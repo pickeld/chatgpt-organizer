@@ -1,5 +1,5 @@
 /** Display metadata for the read-only ChatGPT live sync (labels, hints, badge state, configuration). */
-import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncProgress, LiveSyncStage, LiveSyncStatus, ProbeOperation } from "@/api/types";
+import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncProgress, LiveSyncStage, LiveSyncStatus, ProbeOperation, RunSummary } from "@/api/types";
 import type { BadgeProps } from "@/components/ui/badge";
 import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
 
@@ -140,7 +140,7 @@ export const coolingDown = (s: Pick<LiveSyncStatus, "retry_at">, now: number = D
   Boolean(s.retry_at && Date.parse(s.retry_at) > now);
 
 export const PAUSED_HINT =
-  "Hourly runs are paused after an authentication, access or format error. Fix the cause, then press Sync now to resume them.";
+  "Scheduled runs are paused after an authentication, access or format error. Fix the cause, then press Sync now to resume them.";
 
 export const DISABLED_HINT = `Live sync is off. It reads ChatGPT's internal web endpoints (not a supported OpenAI API), so confirm that use is permitted for your account and run Check connection first. To enable it, provision a credential file and set ${ENABLE_VAR}=true on the server (see DEPLOY.md).`;
 
@@ -156,6 +156,7 @@ export function syncBlockedReason(s: LiveSyncStatus, now: number = Date.now()): 
 export function liveSyncBadge(s: LiveSyncStatus, now: number = Date.now()): { label: string; variant: Variant } {
   if (!s.enabled) return { label: "Off", variant: "muted" };
   if (!s.configured) return { label: "Not configured", variant: "warning" };
+  if (s.running) return { label: "Running", variant: "info" };
   if (coolingDown(s, now)) return { label: "Cooling down", variant: "warning" };
   if (s.paused) return { label: "Paused", variant: "warning" };
   const run = s.last_run;
@@ -240,8 +241,16 @@ export function liveAnnouncement(r: LiveSyncProgress): string {
   return `${stage}. ${fmtCount(r.conversations_imported)} ${plural(r.conversations_imported, "conversation", "conversations")} imported so far.`;
 }
 
+/** "Scheduled sync finished. 8 conversations imported.", once a watched run's marker clears; the count only if `last` is that run. */
+export function liveEndAnnouncement(r: Pick<LiveSyncProgress, "job_kind" | "started_at">, last: Pick<RunSummary, "started_at" | "conversations_imported"> | null): string {
+  const done = `${liveRunLabel(r)} finished.`;
+  const n = last && last.started_at === r.started_at ? last.conversations_imported : null;
+  if (typeof n !== "number") return done;
+  return `${done} ${fmtCount(n)} ${plural(n, "conversation", "conversations")} imported.`;
+}
+
 /** "12 conversations imported before the run stopped were kept", for a run that landed an import and then stopped. */
 export function keptText(n: number | null | undefined): string | null {
-  if (n === null || n === undefined) return null;
+  if (n === null || n === undefined || n <= 0) return null;
   return `${fmtCount(n)} ${plural(n, "conversation", "conversations")} imported before the run stopped ${plural(n, "was", "were")} kept.`;
 }

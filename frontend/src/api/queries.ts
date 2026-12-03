@@ -56,15 +56,18 @@ export function useJobs(limit = 10) {
 }
 
 /** Poll a job until it finishes. */
-export function useJob(id: string | null | undefined, enabled = true) {
+export function useJob(id: string | null | undefined, enabled = true, intervalMs = 1000) {
   const api = useApi();
   return useQuery({
     queryKey: qk.job(id ?? ""),
     queryFn: () => api.getJob(id as string),
     enabled: Boolean(id) && enabled,
-    refetchInterval: (q) => (q.state.data && !isJobActive(q.state.data) ? false : 1000),
+    refetchInterval: (q) => (q.state.data && !isJobActive(q.state.data) ? false : intervalMs),
   });
 }
+
+/** How often the shell polls the job behind a run it did not start, through that job's pipeline. */
+const FOLLOW_JOB_MS = 5000;
 
 /** True below the app shell, whose watcher already polls the live sync status for every page. */
 const LiveSyncPolledAbove = createContext(false);
@@ -81,9 +84,11 @@ export function useLiveSyncStatus() {
   });
 }
 
-const invalidate = (qc: QueryClient, keys: ReadonlyArray<readonly unknown[]>) => {
-  for (const queryKey of keys) void qc.invalidateQueries({ queryKey });
+const invalidate = (qc: QueryClient, keys: ReadonlyArray<readonly unknown[]>, opts?: { cancelRefetch: boolean }) => {
+  for (const queryKey of keys) void qc.invalidateQueries({ queryKey }, opts);
 };
+/** A fetch already in flight (a page loading mid-run) counts as the refresh instead of being cancelled and repeated. */
+const KEEP_IN_FLIGHT = { cancelRefetch: false };
 
 /** Inventory a committed batch can change. Prefix keys cover every page/filter of a list and project details. */
 const INVENTORY_KEYS = [qk.stats, qk.projects, qk.imports, qk.status, ["conversations"]] as const;
@@ -94,12 +99,12 @@ const ANALYSIS_KEYS = [qk.review, qk.names, qk.overlaps] as const;
 
 /** After a live batch commits: inventory only, no analysis. */
 export function refreshAfterLiveBatch(qc: QueryClient) {
-  invalidate(qc, INVENTORY_KEYS);
+  invalidate(qc, INVENTORY_KEYS, KEEP_IN_FLIGHT);
 }
 
 /** After the live step ends (final snapshot and verification), whoever ran it, CLI included. */
 export function refreshAfterLiveRun(qc: QueryClient) {
-  invalidate(qc, [...INVENTORY_KEYS, ...VERIFICATION_KEYS, qk.jobs]);
+  invalidate(qc, [...INVENTORY_KEYS, ...VERIFICATION_KEYS, qk.jobs], KEEP_IN_FLIGHT);
 }
 
 const refreshedJobs = new WeakMap<QueryClient, Set<string>>();
@@ -154,16 +159,19 @@ export function useLiveSyncWatch() {
     if (runEnded || prev.runKey !== runKey) refreshAfterLiveRun(qc);
   }, [runId, runKey, qc]);
 
-  // Follow the job behind a run through its pipeline. Its own poll starts once the live step is over.
+  // Follow the job behind a run through its pipeline. Its own poll starts once the live step is over, and stops
+  // (the id is dropped) once its end has been refreshed, so a later CLI run's end does not re-read it.
   const [jobId, setJobId] = useState<string | null>(null);
   const runJobId = running?.job_id ?? null;
   useEffect(() => {
     if (runJobId) setJobId(runJobId);
   }, [runJobId]);
-  const job = useJob(jobId, !running).data;
+  const job = useJob(jobId, !running, FOLLOW_JOB_MS).data;
   const doneJob = job && !isJobActive(job) ? job : null;
   useEffect(() => {
-    if (doneJob) refreshAfterLiveSyncJob(qc, doneJob);
+    if (!doneJob) return;
+    refreshAfterLiveSyncJob(qc, doneJob);
+    setJobId((id) => (id === doneJob.id ? null : id));
   }, [doneJob, qc]);
 
   return status;
@@ -180,10 +188,10 @@ export function liveSyncRunOf(job: Pick<Job, "result"> | undefined): RunSummary 
 /**
  * Poll a live sync or probe job. When it ends (success or failure) the live sync state and /status refresh; a sync job
  * also refreshes inventory, analysis and plan verification (batches refresh the inventory as they land, see
- * {@link useLiveSyncWatch}).
+ * {@link useLiveSyncWatch}). `enabled: false` pauses the poll (the status already covers the job's live step).
  */
-export function useLiveSyncJob(id: string | null | undefined) {
-  const job = useJob(id);
+export function useLiveSyncJob(id: string | null | undefined, enabled = true) {
+  const job = useJob(id, enabled);
   const qc = useQueryClient();
   const j = job.data;
   const doneJob = j && !isJobActive(j) ? j : null;

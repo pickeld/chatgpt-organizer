@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseRetryAfter } from "../api/errors";
-import type { LiveSyncProgress, LiveSyncStatus } from "../api/types";
+import type { LiveSyncProgress, LiveSyncStatus, RunSummary } from "../api/types";
 import {
   COOKIE_FILE_VAR,
   TOKEN_FILE_VAR,
@@ -10,9 +10,11 @@ import {
   issueHint,
   keptText,
   liveAnnouncement,
+  liveEndAnnouncement,
   liveProgressFraction,
   liveProgressText,
   liveRunLabel,
+  liveSyncBadge,
   liveSyncPollMs,
   syncBlockedReason,
 } from "./liveSync";
@@ -80,6 +82,10 @@ describe("live run progress", () => {
     requests: 1084,
     import_id: "imp_1",
   };
+  const summary: RunSummary = {
+    started_at: "2026-12-03T09:00:00Z", finished_at: "2026-12-03T09:10:00Z", status: "succeeded", inventory_complete: true, requests: 9,
+    conversations_seen: 20, details_fetched: 2, projects_seen: 3, import_id: "imp_0", snapshot_id: "snap_0", issue: null, conversations_imported: 2,
+  };
 
   it("reads stage, fetched of total and imported, with grouped numbers", () => {
     expect(liveProgressText(run)).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported");
@@ -107,6 +113,22 @@ describe("live run progress", () => {
     expect(keptText(12)).toBe("12 conversations imported before the run stopped were kept.");
     expect(keptText(null)).toBeNull();
     expect(keptText(undefined)).toBeNull();
+    expect(keptText(0)).toBeNull(); // a partial stop whose fetched details were all stale kept nothing
+  });
+
+  it("announces a watched run's end, with its count only when the summary is that run's", () => {
+    const sched = { ...run, job_kind: "sync" as const };
+    expect(liveEndAnnouncement(sched, { started_at: run.started_at, conversations_imported: 8 })).toBe("Scheduled sync finished. 8 conversations imported.");
+    expect(liveEndAnnouncement(sched, { started_at: "2026-12-03T09:00:00Z", conversations_imported: 8 })).toBe("Scheduled sync finished.");
+    expect(liveEndAnnouncement({ ...run, job_kind: null }, { started_at: run.started_at, conversations_imported: 1 })).toBe("Command-line sync finished. 1 conversation imported.");
+    expect(liveEndAnnouncement(sched, null)).toBe("Scheduled sync finished.");
+  });
+
+  it("badges a run in progress as Running, not the previous outcome", () => {
+    const failed: LiveSyncStatus = { ...base, configured: true, last_run: { ...summary, status: "failed" } };
+    expect(liveSyncBadge(failed).label).toBe("Failed");
+    expect(liveSyncBadge({ ...failed, running: run })).toEqual({ label: "Running", variant: "info" });
+    expect(liveSyncBadge({ ...failed, enabled: false, running: run }).label).toBe("Off");
   });
 
   it("names who started the run", () => {
@@ -138,8 +160,7 @@ describe("live run progress", () => {
 });
 
 describe("pause and credential echo", () => {
-  it("shows Paused when scheduled runs are paused", async () => {
-    const { liveSyncBadge } = await import("./liveSync");
+  it("shows Paused when scheduled runs are paused", () => {
     expect(liveSyncBadge({ ...base, configured: true, paused: true }).label).toBe("Paused");
   });
   it("has a hint for credential_echo", () => {

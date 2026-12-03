@@ -2,6 +2,7 @@ import { Bot, CalendarClock, CloudDownload, Database, Gauge, PenTool, Upload } f
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 
+import { useLiveSyncStatus } from "@/api/queries";
 import type { LiveSyncStatus, Status } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -27,7 +28,10 @@ function Row({ icon, title, children, badge }: { icon: ReactNode; title: string;
 
 const yes = (b: boolean, on = "on", off = "off") => (b ? on : off);
 
-function LiveSyncRow({ live }: { live: LiveSyncStatus | undefined }) {
+/** The shell's 2 s live sync query when it has data (no extra request), else the 60 s /api/status copy. */
+function LiveSyncRow({ fallback }: { fallback: LiveSyncStatus | undefined }) {
+  const polled = useLiveSyncStatus().data;
+  const live = polled ?? fallback;
   if (!live) return null;
   const badge = liveSyncBadge(live);
   const run = live.last_run;
@@ -60,7 +64,7 @@ function LiveSyncRow({ live }: { live: LiveSyncStatus | undefined }) {
   );
 }
 
-/** System status: LLM, embeddings, calibration gate, write adapter, scheduler, live sync, last import (from /api/status). */
+/** System status: LLM, embeddings, calibration gate, write adapter, scheduler, live sync, last import (from /api/status; the live sync row prefers the live sync status the shell polls). */
 export function StatusPanel({ status }: { status: Status }) {
   const { llm, embeddings, calibration_gate: gate, write_adapter: wa, scheduler, last_import } = status;
   return (
@@ -130,7 +134,7 @@ export function StatusPanel({ status }: { status: Status }) {
           {scheduler.last_run?.status ? ` · ${scheduler.last_run.status}` : ""}
         </p>
       </Row>
-      <LiveSyncRow live={status.live_sync} />
+      <LiveSyncRow fallback={status.live_sync} />
       <Row icon={<Upload />} title="Last import">
         {last_import ? (
           <p title={fmtDateTime(last_import.imported_at)}>
