@@ -159,3 +159,45 @@ Backend track, as implemented on `feat/live-sync-backend`. Everything not listed
 13. **Not changed:** `WebSessionProvider`, `get_write_provider` and `capabilities_report`, and the export-only wording
     in the executor and policy engine messages. The reader is a separate module with its own settings.
 14. **Frontend Vitest** is not part of this track and was not run here.
+
+### After review
+
+Fixes for the independent review of `a6d0c52`; each has a regression test that fails on that commit.
+
+- **No cookie jar (H1).** The reader's client stores no `Set-Cookie`, so `bearer_only` sends only the bearer and
+  `session_context` only the configured cookie, never a rotated session cookie or `__cf_bm`. Otherwise the two
+  modes' probe comparison means nothing and a rotated cookie escapes the echo check.
+- **A listing's null project is no evidence by itself (H2, narrows item 7).** Only a positive `g-p-` id in a
+  list item counts. A null says "in no project" only when this run scanned the chat's last remotely known
+  project to a proven end without it, or project coverage is verified; a detail fetched in the same run still
+  counts either way. Listings may send every key as null, and a partial run must never shrink membership or
+  settle a plan item. Visible effect: a chat whose detail has no membership keys stays "unknown" instead of
+  "in no project".
+- **Session exchange failures are terminal (M1).** A 404, a non-JSON answer or any other failure raises a
+  `LiveSyncError` on `session_exchange`, the auth provider remembers it for the run (never asked twice), and the
+  probe stops after it (later rows `stopped`, no data request). A sync reports it as `session_exchange`, not as
+  the first data operation.
+- **One bad object no longer blocks every run (M2, the integrator's decision).** A 403 (not Cloudflare), an
+  unexpected shape or a credential echo on one detail or one project listing skips that object, like a detail
+  404: the run imports the rest and is `partial` (`coverage_unverified`, or the new code `credential_echo`,
+  which comes first). Failed ids are kept in `sync_state.deferred` and retried last, oldest failure first (this
+  also covers L5: 404 details no longer head every run). Listing-level 401/403/Cloudflare/429/shape errors on
+  the main list still stop the run. Added on top: five consecutive per-object failures on chats not deferred
+  before still stop the run (and pause it), so a systematic failure does not burn the budget every hour.
+- **Credential echo is checked per item and after JSON decoding.** An echoing listing item is reduced to its id
+  and skipped (it still counts for paging); a JSON-escaped echo is caught too. An echo outside the items fails
+  the run with `credential_echo` and pauses scheduled runs.
+- **Request limits (L1, L2).** Each request has a total time limit (`request_timeout_seconds`, headers and whole
+  body, checked per chunk and with `asyncio.timeout`); `max_staged_bytes` defaults to 64 MiB (item 11 said
+  256 MiB) because fetched details are held parsed (about 3x) in a 3 GiB container.
+- **Smaller fixes.** Retry-After accepts ASCII digits only (L3); an empty first page with a positive total is
+  not a clean end (L4); probe jobs are deduplicated per auth mode (L6, `JobRunner.submit(dedupe_key=)`); every
+  `sync_state` change of the live sync is one read-modify-write transaction (L7); on export imports a rename is
+  not verified by a provider name observed before the item's mark (L8: `projects.metadata.
+  provider_name_observed_at`, the run's start). Listing times keep sub-second precision; a lazy session
+  exchange can no longer push a run one request over the cap; provider runs report unobserved chats as
+  `conversations_unobserved` and `conversations_missing` only counts marked ones.
+- **Error hygiene.** An unexpected exception from the transport is a `transport_error`; an unexpected error in a
+  live sync or probe surfaces as `LiveSyncCrashed` with a fixed message (exception type only), so a job's
+  `error` never carries upstream text.
+- **`organizer sync` exits 3** when its live step failed (item 12 covered only `chatgpt-probe`).

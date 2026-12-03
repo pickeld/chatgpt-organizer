@@ -188,6 +188,16 @@ async def test_429_retry_after_seconds_and_http_date():
 def test_parse_retry_after_edges():
     assert parse_retry_after(None, 10.0) is None
     assert parse_retry_after("garbage", 10.0) is None
+    assert parse_retry_after("²", 10.0) is None and parse_retry_after("١٢٠", 10.0) is None  # non-ASCII digits
+
+
+async def test_429_with_non_ascii_retry_after_uses_the_default_cooldown():
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "²".encode("latin-1")}, b"{}")})
+    r = reader(fake)
+    with pytest.raises(LiveSyncError) as e:
+        await r.scan_offset()
+    await r.aclose()
+    assert e.value.code == "rate_limited" and e.value.retry_at == WALL + 900
     assert parse_retry_after("999999999", 0.0) == 7 * 24 * 3600  # capped
     assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", WALL) == WALL  # a past date: now
 
@@ -254,13 +264,118 @@ async def test_detail_validation_and_404():
     await r2.aclose()
 
 
-async def test_payload_echoing_the_credential_is_rejected():
-    fake = FakeChatGPT(echo_token=True)
+async def test_detail_echoing_the_credential_is_credential_echo():
+    fake = FakeChatGPT()
+    cid = next(iter(fake.convs))
+    fake.convs[cid]["title"] = f"pasted {TOKEN} here"
+    r = reader(fake)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversation(cid)
+    await r.aclose()
+    assert e.value.code == "credential_echo" and e.value.operation == "get_conversation"
+    assert no_canary(str(e.value))
+
+
+async def test_escaped_credential_echo_is_detected():
+    fake = FakeChatGPT()
+    cid = next(iter(fake.convs))
+    escaped = "".join(f"\\u{ord(ch):04x}" for ch in TOKEN)  # the raw bytes never contain the token itself
+    body = json.dumps(fake.convs[cid]).replace('"title": ', f'"title": "{escaped}", "x": ', 1).encode()
+    fake.detail_override[cid] = (200, {"content-type": "application/json"}, body)
+    r = reader(fake)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversation(cid)
+    await r.aclose()
+    assert e.value.code == "credential_echo"
+
+
+async def test_listing_echo_skips_only_the_echoing_items():
+    fake = FakeChatGPT(server_page_cap=5)
+    rows = fake._sorted(archived=False)
+    echoing = {rows[4]["conversation_id"], rows[5]["conversation_id"]}  # across a page boundary
+    for cid in echoing:
+        fake.convs[cid]["title"] = TOKEN
+    r = reader(fake)
+    scan = await r.scan_offset()
+    await r.aclose()
+    assert scan.clean and scan.last_offset == len(rows)  # echoing items still count for paging
+    assert scan.echo == echoing and not echoing & set(scan.items)
+    assert len(scan.items) == len(rows) - 2
+
+
+async def test_listing_echo_outside_the_items_fails_the_page():
+    fake = FakeChatGPT(statuses={"list_conversations": (200, {"content-type": "application/json"},
+                                                        json.dumps({"items": [], "note": TOKEN}).encode())})
     r = reader(fake)
     with pytest.raises(LiveSyncError) as e:
         await r.scan_offset()
     await r.aclose()
-    assert e.value.code == "upstream_changed"
+    assert e.value.code == "credential_echo" and e.value.operation == "list_conversations"
+
+
+async def test_unexpected_transport_exception_is_sanitized():
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"weird failure for {request.url} with {TOKEN}")
+
+    clock = FakeClock()
+    r = ChatGPTReader(load_credentials(env_with()), "bearer_only", LiveSyncCfg(), transport=httpx.MockTransport(boom),
+                      clock=clock, sleep=clock.sleep)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    assert e.value.code == "transport_error" and no_canary(str(e.value)) and e.value.__cause__ is None
+
+
+async def test_slow_response_hits_the_total_request_time_limit():
+    clock = FakeClock()
+
+    async def drip():
+        for _ in range(10):
+            clock.now += 10.0  # 10 s per chunk: each read is fast enough, the whole response is not
+            yield b" "
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=drip())
+
+    r = ChatGPTReader(load_credentials(env_with()), "bearer_only", LiveSyncCfg(request_timeout_seconds=30),
+                      transport=httpx.MockTransport(slow), clock=clock, sleep=clock.sleep)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    assert e.value.code == "transport_error" and e.value.operation == "list_conversations"
+
+
+async def test_stalled_response_hits_the_wall_clock_request_limit():
+    import asyncio
+
+    async def stall():
+        yield b"{"
+        await asyncio.sleep(5)
+        yield b"}"
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=stall())
+
+    clock = FakeClock()
+    r = ChatGPTReader(load_credentials(env_with()), "bearer_only", LiveSyncCfg(request_timeout_seconds=0.2),
+                      transport=httpx.MockTransport(slow), clock=clock, sleep=clock.sleep)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    assert e.value.code == "transport_error"
+
+
+def test_staged_detail_limit_default_fits_the_container():
+    assert LiveSyncCfg().max_staged_bytes == 64 * 1024**2
+
+
+def test_iso_listing_times_keep_subsecond_precision():
+    from organizer.integrations.chatgpt_reader import decode_offset_page
+
+    items, _ = decode_offset_page({"items": [{"id": "a", "update_time": "2026-01-01T00:00:00.750Z"},
+                                             {"id": "b", "update_time": 1767225600.25}]}, "list_conversations")
+    base = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    assert items[0].update_epoch == base + 0.75 and items[1].update_epoch == 1767225600.25
 
 
 def test_cloudflare_detection_needs_a_marker():
@@ -298,6 +413,20 @@ async def test_empty_page_terminates_without_total():
     scan = await r.scan_offset()
     await r.aclose()
     assert scan.clean and scan.total is None and scan.pages == 5  # 36 rows: 10+10+10+6, then an empty page
+
+
+async def test_empty_first_page_with_a_positive_total_is_not_clean():
+    fake = FakeChatGPT(statuses={"list_conversations": (200, {"content-type": "application/json"},
+                                                        b'{"items": [], "total": 40}')})
+    r = reader(fake)
+    scan = await r.scan_offset()
+    await r.aclose()
+    assert not scan.clean and scan.reason == "total_drift" and scan.total == 40
+    fake.statuses["list_conversations"] = (200, {"content-type": "application/json"}, b'{"items": [], "total": 0}')
+    r = reader(fake)
+    scan = await r.scan_offset()
+    await r.aclose()
+    assert scan.clean  # a genuinely empty account
 
 
 async def test_repeated_and_drifting_pages_downgrade_coverage():
@@ -382,6 +511,58 @@ async def test_signed_out_session_is_token_expired():
     assert fake.ops() == ["session_exchange"]
 
 
+@pytest.mark.parametrize("mode", ["bearer_only", "session_context"])
+async def test_set_cookie_is_never_stored_or_replayed(mode):
+    fake = FakeChatGPT(set_cookies=True)
+    r = reader(fake, env=env_with(token=None, cookie=COOKIE_VALUE), mode=mode)
+    for _ in range(3):
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    data = [q for q in fake.requests if q.url.path != "/api/auth/session"]
+    assert fake.count("session_exchange") == 1 and len(data) == 3
+    if mode == "bearer_only":
+        assert all("cookie" not in q.headers for q in data)  # only the exchanged bearer
+    else:
+        assert all(q.headers["cookie"] == f"{COOKIE_NAME}={COOKIE_VALUE}" for q in data)  # never the rotated one
+    assert "rotated" not in json.dumps([dict(q.headers) for q in fake.requests])
+
+
+async def test_static_token_requests_never_carry_response_cookies():
+    fake = FakeChatGPT(set_cookies=True)
+    r = reader(fake)
+    for _ in range(3):
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    assert all("cookie" not in q.headers for q in fake.requests)
+
+
+@pytest.mark.parametrize(("response", "status"), [
+    ((200, {"content-type": "text/html"}, b"<html>hi</html>"), 200),
+    ((404, {"content-type": "application/json"}, b"{}"), 404),
+])
+async def test_failed_session_exchange_is_terminal_and_never_repeated(response, status):
+    fake = FakeChatGPT(statuses={"session_exchange": response})
+    r = reader(fake, env=env_with(token=None, cookie=COOKIE_VALUE))
+    for _ in range(3):
+        with pytest.raises(LiveSyncError) as e:
+            await r.conversations_page(0, 1)
+        assert e.value.operation == "session_exchange" and e.value.code == "upstream_changed"
+        assert e.value.http_status == status
+    with pytest.raises(LiveSyncError):
+        await r.exchange_session()
+    await r.aclose()
+    assert fake.ops() == ["session_exchange"] and r.requests == 1
+
+
+async def test_lazy_exchange_never_exceeds_the_request_cap():
+    fake = FakeChatGPT()
+    r = reader(fake, env=env_with(token=None, cookie=COOKIE_VALUE), max_requests_per_run=1)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 1)
+    await r.aclose()
+    assert e.value.code == "budget_exhausted" and r.requests == 1 and fake.ops() == ["session_exchange"]
+
+
 # --------------------------------------------------------------------------- probe
 
 
@@ -428,6 +609,35 @@ def test_probe_cookie_mode_reports_the_exchange(db, settings):
     assert report["requests"] == 6
     stored = json.dumps([dict(r) for r in db.query("SELECT * FROM sync_state")])
     assert EMAIL not in stored and EXCHANGED not in stored and no_canary(stored)
+
+
+@pytest.mark.parametrize("mode", ["bearer_only", "session_context"])
+@pytest.mark.parametrize(("response", "status", "schema_ok", "code"), [
+    ((200, {"content-type": "text/html"}, b"<html>hi</html>"), 200, False, "upstream_changed"),
+    ((404, {"content-type": "application/json"}, b"{}"), 404, None, "upstream_changed"),
+    ((200, {"content-type": "application/json"}, b"{}"), 200, None, "token_expired"),
+])
+def test_probe_stops_after_a_failed_session_exchange(db, settings, mode, response, status, schema_ok, code):
+    fake = FakeChatGPT(statuses={"session_exchange": response})
+    report = _probe(db, settings, fake, mode=mode, env=env_with(token=None, cookie=COOKIE_VALUE))
+    rows = {r["operation"]: r for r in report["rows"]}
+    assert rows["session_exchange"] == {"operation": "session_exchange", "ok": False, "http_status": status,
+                                        "auth_mode_used": "cookie_exchange", "schema_ok": schema_ok, "reason": code}
+    for op in ("list_conversations", "list_projects", "list_project_conversations", "get_conversation",
+               "list_archived_conversations"):
+        assert rows[op] == {"operation": op, "ok": None, "http_status": None, "auth_mode_used": None,
+                            "schema_ok": None, "reason": "stopped"}, op
+    assert fake.ops() == ["session_exchange"] and report["requests"] == 1
+
+
+def test_probe_samples_skip_echoing_items(db, settings):
+    fake = FakeChatGPT()
+    first = fake._sorted(archived=False)[0]["conversation_id"]
+    fake.convs[first]["title"] = TOKEN
+    report = _probe(db, settings, fake)
+    rows = {r["operation"]: r for r in report["rows"]}
+    assert rows["list_conversations"]["ok"] is True and rows["get_conversation"]["ok"] is True
+    assert not any(q.url.path.endswith(first) for q in fake.requests)
 
 
 def test_probe_without_samples(db, settings):

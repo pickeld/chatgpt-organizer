@@ -135,7 +135,9 @@ leave it disabled and keep importing exports.
   and the scheduled sync imports it.
 - Live sync (when enabled): the hourly sync runs it after the inbox; `organizer status` shows the last run,
   a cooldown and whether scheduled runs are paused (after `token_expired`, `blocked_cloudflare`,
-  `permission_denied` or `upstream_changed`). Fix the cause (for example rotate the secret), then run **Sync now**
-  or `organizer sync` once to resume.
+  `permission_denied`, `upstream_changed` or a listing-level `credential_echo`). Fix the cause (for example rotate
+  the secret), then run **Sync now** or `organizer sync` once to resume. `organizer sync` exits 3 when its live
+  step failed. A partial run with `credential_echo` means a chat or project contains the configured credential:
+  it was skipped and not stored; remove it from that chat (and rotate the credential).
 - Rollback of a bad image: re-tag `:deploy` to an older `:sha-<SHA>` (`docker buildx imagetools create`) and
   "Pull and redeploy" in Portainer.

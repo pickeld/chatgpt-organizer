@@ -239,12 +239,16 @@ class SessionExchangeError(Exception):
 
 @dataclass
 class SessionExchangeAuth:
-    """Exchange the session cookie once per run for a bearer; optionally keep sending the cookie too."""
+    """Exchange the session cookie once per run for a bearer; optionally keep sending the cookie too.
+
+    A failed exchange is remembered: later requests in the same run raise the same error without asking again.
+    """
 
     cookie: SessionCookie
     fetch_session: SessionFetcher = field(repr=False)
     send_cookie: bool = False
     _token: _Secret | None = field(default=None, repr=False)
+    _failure: Exception | None = field(default=None, repr=False)
 
     @property
     def used(self) -> AuthUsed:  # type: ignore[override]
@@ -257,6 +261,15 @@ class SessionExchangeAuth:
     async def exchange(self) -> None:
         if self._token is not None:
             return
+        if self._failure is not None:
+            raise self._failure
+        try:
+            await self._exchange()
+        except Exception as e:
+            self._failure = e
+            raise
+
+    async def _exchange(self) -> None:
         data = await self.fetch_session(self.cookie.header())
         if not isinstance(data, dict):
             raise SessionExchangeError("schema")

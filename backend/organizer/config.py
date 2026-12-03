@@ -122,9 +122,9 @@ class LiveSyncCfg(BaseModel):
     max_requests_per_run: int = Field(300, ge=1, le=10_000)
     include_archived: bool = True
     fetch_deadline_seconds: float = Field(900.0, gt=0)
-    request_timeout_seconds: float = Field(30.0, gt=0, le=300)
+    request_timeout_seconds: float = Field(30.0, gt=0, le=300)  # per request, headers and whole body
     max_response_bytes: int = Field(32 * 1024**2, ge=1024)
-    max_staged_bytes: int = Field(256 * 1024**2, ge=1024)
+    max_staged_bytes: int = Field(64 * 1024**2, ge=1024)  # fetched details are held parsed (~3x) until import
 
 
 class AuthCfg(BaseModel):

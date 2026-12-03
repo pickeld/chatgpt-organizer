@@ -81,6 +81,7 @@ class JobRunner:
         self._lock = threading.Lock()
         self._current: str | None = None
         self._own: set[str] = set()  # jobs this runner created: never "stale"
+        self._keys: dict[str, str] = {}  # queued/running job id -> dedupe key
         self._recovered = False
         self._created = time.time()
 
@@ -145,17 +146,21 @@ class JobRunner:
         return bool(self._thread and self._thread.is_alive())
 
     # -- api ----------------------------------------------------------------
-    def submit(self, kind: str, fn: JobFn, *, dedupe: bool = False, message: str = "queued") -> str:
-        """Queue a job; returns its id. With `dedupe`, an already queued/running job of `kind` is reused."""
+    def submit(self, kind: str, fn: JobFn, *, dedupe: bool = False, dedupe_key: str | None = None,
+               message: str = "queued") -> str:
+        """Queue a job; returns its id. With `dedupe`, an already queued/running job of `kind` with the same
+        `dedupe_key` (e.g. the probe's auth mode) is reused."""
         with self._lock:
             if dedupe:
-                existing = self.db.scalar(
-                    "SELECT id FROM jobs WHERE kind = ? AND status IN ('queued', 'running') "
-                    "ORDER BY created_at LIMIT 1", (kind,))
-                if existing:
-                    return str(existing)
+                for row in self.db.query(
+                        "SELECT id FROM jobs WHERE kind = ? AND status IN ('queued', 'running') "
+                        "ORDER BY created_at", (kind,)):
+                    if self._keys.get(row["id"]) == dedupe_key:
+                        return str(row["id"])
             job_id = new_id("job")
             self._own.add(job_id)
+            if dedupe_key is not None:
+                self._keys[job_id] = dedupe_key
             with self.db.tx() as c:
                 c.execute("INSERT INTO jobs (id, kind, status, progress, message, created_at) "
                           "VALUES (?,?,?,?,?,?)", (job_id, kind, "queued", 0.0, message, utcnow()))
@@ -221,3 +226,5 @@ class JobRunner:
                 raise
         finally:
             self._current = None
+            with self._lock:
+                self._keys.pop(item.job_id, None)

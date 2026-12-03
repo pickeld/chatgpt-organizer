@@ -71,6 +71,10 @@ class FakeChatGPT:
     instructions: dict[str, str] = field(default_factory=dict)
     hide_from_main: set[str] = field(default_factory=set)
     list_membership: bool = True          # main list items carry conversation_template_id
+    list_membership_null: bool = False    # list items carry conversation_template_id = null for every chat
+    set_cookies: bool = False             # every response sets cookies (the session one a rotated session token)
+    detail_override: dict[str, tuple[int, dict[str, str], bytes]] = field(default_factory=dict)  # by conversation
+    project_override: dict[str, tuple[int, dict[str, str], bytes]] = field(default_factory=dict)  # by project id
     server_page_cap: int | None = None    # the server returns at most this many per page (short pages)
     total_drift: bool = False             # every page reports a different total
     repeat_main: bool = False             # every offset returns the first page
@@ -107,7 +111,9 @@ class FakeChatGPT:
     def _item(self, c: dict[str, Any]) -> dict[str, Any]:
         item = {"id": c["conversation_id"], "title": c.get("title"), "update_time": c.get("update_time"),
                 "is_archived": bool(c.get("is_archived"))}
-        if self.list_membership:
+        if self.list_membership_null:
+            item["conversation_template_id"] = None
+        elif self.list_membership:
             item["conversation_template_id"] = self.project_of(c["conversation_id"])
         if self.echo_token:
             item["title"] = TOKEN
@@ -124,6 +130,13 @@ class FakeChatGPT:
         op = _op(request.url.path, request.url.params)
         if self.on_request is not None:
             self.on_request(op, request)
+        resp = self._respond(request, op)
+        if self.set_cookies:
+            resp.headers["set-cookie"] = (f"{COOKIE_NAME}=rotated-session-CANARY-77777777; Path=/; Secure; HttpOnly"
+                                          if op == "session_exchange" else "__cf_bm=cfbm-value; Path=/; Secure")
+        return resp
+
+    def _respond(self, request: httpx.Request, op: str) -> httpx.Response:
         if request.method != "GET":
             self.non_get += 1
             return httpx.Response(405)
@@ -155,6 +168,9 @@ class FakeChatGPT:
             return httpx.Response(200, json={"items": items, "cursor": None})
         if op == "list_project_conversations":
             pid = request.url.path.split("/")[3]
+            if pid in self.project_override:
+                status, headers, body = self.project_override[pid]
+                return httpx.Response(status, headers=headers, content=body)
             if pid not in self.names and not any(self.project_of(c) == pid for c in self.convs):
                 return httpx.Response(404, json={"detail": "not found"})
             rows = sorted((c for c in self.convs.values() if self.project_of(c["conversation_id"]) == pid),
@@ -166,6 +182,9 @@ class FakeChatGPT:
                                              "cursor": str(nxt) if nxt < len(rows) else None})
         if op == "get_conversation":
             cid = request.url.path.rsplit("/", 1)[1]
+            if cid in self.detail_override:
+                status, headers, body = self.detail_override[cid]
+                return httpx.Response(status, headers=headers, content=body)
             if cid not in self.convs or cid in self.detail_missing:
                 return httpx.Response(404, json={"detail": "Can't load conversation"})
             body = copy.deepcopy(self.convs[cid])

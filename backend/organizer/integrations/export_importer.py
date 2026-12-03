@@ -120,6 +120,7 @@ class ImportStats(TypedDict, total=False):
     conversations_stale: int
     missing_protected: int
     conversations_carried: int
+    conversations_unobserved: int
     listed_not_imported: int
     projects_updated: int
     content: dict[str, Any]
@@ -1322,6 +1323,7 @@ class _ImportRun:
         self.export_newest: float | None = None
         # Provider runs: rows of the snapshot before this run, i.e. the last membership the source stated.
         self.prev_rows: dict[str, SnapshotRow] = {}
+        self.observed_at = now  # provider runs: when the source was read (stored with provider names)
 
     def write_batch(self, batch: list[ParsedConversation]) -> None:
         if not batch:
@@ -1490,7 +1492,8 @@ def _finalize_import(
         "conversations_changed": by_status["changed"],
         "conversations_unchanged": by_status["unchanged"],
         "conversations_stale": stale,
-        "conversations_missing": len(absent),
+        # Partial provider runs carry absent rows forward: only what was really marked counts as missing there.
+        "conversations_missing": len(to_mark) if carry_unseen else len(absent),
         "missing_protected": len(protected),
         "projects_new": run.counts["projects_new"],
         "projects_total": len(run.projects_seen),
@@ -1504,6 +1507,7 @@ def _finalize_import(
     }
     if carry_unseen:
         stats["conversations_carried"] = run.counts["conversations_carried"]
+        stats["conversations_unobserved"] = len(absent)
     warnings = list(dict.fromkeys(warnings))
     c.execute(
         "UPDATE imports SET status = 'succeeded', snapshot_id = ?, stats = ?, missing_fields = ?, error = NULL "
@@ -1597,6 +1601,7 @@ class ProviderBatch:
     projects: list[ProviderProject] = field(default_factory=list)
     complete: bool = False
     warnings: list[str] = field(default_factory=list)
+    observed_at: str | None = None  # when the run started reading (the age of its provider names)
 
 
 def import_conversations(db: Database, batch: ProviderBatch, *, actor: str,
@@ -1631,6 +1636,7 @@ def import_conversations(db: Database, batch: ProviderBatch, *, actor: str,
 def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha: str, *,
                          actor: str) -> ImportResult:
     run = _ImportRun(db, utcnow(), source="provider")
+    run.observed_at = batch.observed_at or run.now
     latest = db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
     run.prev_rows = snapshot_rows(db, latest) if latest else {}
     stats = ParseStats()
@@ -1710,6 +1716,7 @@ def _apply_provider_project(c: Any, run: _ImportRun, project: ProviderProject, *
         upsert_project(db, project.id, name, instructions=instructions, source="provider")
         meta = {"name_source": "provider" if name else None, "provider_name": name,
                 "name_updated_at": now if name else None,
+                "provider_name_observed_at": run.observed_at if name else None,
                 "instructions_source": "provider" if instructions is not None else None}
         c.execute("UPDATE projects SET metadata = ? WHERE id = ?",
                   (dumps({k: v for k, v in meta.items() if v is not None}), project.id))
@@ -1724,6 +1731,7 @@ def _apply_provider_project(c: Any, run: _ImportRun, project: ProviderProject, *
     c.execute("UPDATE projects SET last_seen_at = ?, last_synced_at = ? WHERE id = ?", (now, now, project.id))
     if name:
         meta["provider_name"] = name
+        meta["provider_name_observed_at"] = run.observed_at
         if _name_user_owned(row, meta):
             taken = {alias_key(row["current_name"])} | {
                 alias_key(a["alias"]) for a in c.execute("SELECT alias FROM project_aliases WHERE project_id = ?",

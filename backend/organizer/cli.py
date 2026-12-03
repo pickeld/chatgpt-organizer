@@ -331,14 +331,21 @@ def rollback(ctx: typer.Context, operation_id: str = typer.Option(..., "--operat
 @app.command()
 @handle_errors
 def sync(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> None:
-    """Import new exports from the inbox, verify marked plan items, run the incremental pipeline."""
+    """Import new exports from the inbox, run the live sync when enabled, verify marked plan items, run the
+    incremental pipeline.
+
+    Exit codes: 0 done, 3 the live sync step failed (its issue is printed; the rest of the sync still ran).
+    """
     from .discovery.sync import run_sync
 
     st = _state(ctx)
     res = run_sync(st.db, st.settings, actor=ACTOR, progress=None if as_json else _progress_printer(),
                    min_file_age=0)
+    live_failed = (res.get("live_sync") or {}).get("status") == "failed"
     if as_json:
         _print_json(res)
+        if live_failed:
+            raise typer.Exit(3)
         return
     drift = (res.get("drift") or {}).get("counts") or {}
     console.print(_kv_table("Sync", [("status", res["status"]), ("files", res["files_seen"]),
@@ -353,6 +360,8 @@ def sync(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> N
     live = res.get("live_sync")
     if live:
         console.print(_kv_table("Live sync", _live_rows(live)))
+    if live_failed:
+        raise typer.Exit(3)
 
 
 def _live_rows(run: dict[str, Any]) -> list[tuple[str, Any]]:

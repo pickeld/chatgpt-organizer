@@ -7,11 +7,13 @@ import json
 import logging
 import threading
 
+import httpx
 import pytest
 from chatgpt_fakes import (
     CANARIES,
     COOKIE_VALUE,
     EMAIL,
+    TOKEN,
     WALL,
     FakeChatGPT,
     FakeClock,
@@ -95,6 +97,10 @@ def test_first_sync_imports_the_inventory(db, live):
     for cid, pid in expected_membership().items():
         row = db.one("SELECT current_project_id, membership_known, membership_source FROM conversations "
                      "WHERE id = ?", (cid,))
+        if "conversation_template_id" not in fake.convs[cid]:
+            # the detail states nothing and the listing's null is no evidence: unknown stays unknown
+            assert row["current_project_id"] is None and row["membership_known"] == 0, cid
+            continue
         assert row["current_project_id"] == pid and row["membership_known"] == 1, cid
         assert row["membership_source"] == "provider"
     names = {r["id"]: r for r in db.query("SELECT * FROM projects")}
@@ -209,6 +215,157 @@ def test_concurrent_export_rejects_the_stale_baseline(db, live, tmp_path):
     assert done and s["status"] == "busy" and s["issue"]["code"] == "busy" and s["import_id"] is None
     assert db.scalar("SELECT COUNT(*) FROM imports WHERE source_sha256 LIKE 'live:%'") == 0
     assert db.scalar("SELECT source FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1") == "export"
+
+
+JSON_CT = {"content-type": "application/json"}
+
+
+def _fetched_details(fake: FakeChatGPT) -> list[str]:
+    return [r.url.path.rsplit("/", 1)[1] for r in fake.requests if "/backend-api/conversation/" in r.url.path]
+
+
+def test_null_list_membership_never_shrinks_on_a_partial_run(db, live):
+    fake = FakeChatGPT()
+    run(db, live, fake)
+    cid = project_members(fake, FIN)[0]
+    to_none, to_fin = _plan_item(db, cid, None), _plan_item(db, cid, FIN)
+    fake.list_membership_null = True  # the listing sends the key for every chat, as null
+    fake.statuses["list_project_conversations"] = (404, JSON_CT, b"{}")  # no project listing this run
+    fake.requests.clear()
+    res = run(db, live, fake)
+    assert res["summary"]["status"] == "partial" and cid not in _fetched_details(fake)
+    row = db.one("SELECT current_project_id, membership_source FROM conversations WHERE id = ?", (cid,))
+    assert row["current_project_id"] == FIN and row["membership_source"] == "provider"
+    snap = snapshot_rows(db, res["summary"]["snapshot_id"])[cid]
+    assert snap.project_id == FIN and snap.observed is False
+    assert _status(db, to_none) == "marked_applied" and _status(db, to_fin) == "marked_applied"
+
+
+def test_null_list_membership_backed_by_a_clean_project_scan_is_a_move(db, live):
+    fake = FakeChatGPT(list_membership_null=True)
+    run(db, live, fake)
+    cid = project_members(fake, FIN)[0]
+    assert db.scalar("SELECT current_project_id FROM conversations WHERE id = ?", (cid,)) == FIN
+    item = _plan_item(db, cid, None)
+    fake.move(cid, None)  # out of the project, update_time unchanged
+    fake.requests.clear()
+    res = run(db, live, fake)
+    assert cid not in _fetched_details(fake)
+    assert db.scalar("SELECT current_project_id FROM conversations WHERE id = ?", (cid,)) is None
+    snap = snapshot_rows(db, res["summary"]["snapshot_id"])[cid]
+    assert snap.project_id is None and snap.membership_known and snap.observed is True
+    assert _status(db, item) == "verified"
+
+
+def test_null_list_membership_alone_is_no_statement(db, live):
+    fake = FakeChatGPT(list_membership_null=True)
+    run(db, live, fake)
+    for pid in (FIN, PRT, ORION):
+        for cid in project_members(fake, pid):
+            assert db.scalar("SELECT current_project_id FROM conversations WHERE id = ?", (cid,)) == pid
+    plain = next(c for c, v in fake.convs.items() if v.get("update_time") is not None
+                 and "conversation_template_id" in v and v["conversation_template_id"] is None)
+    fake.requests.clear()
+    res = run(db, live, fake)
+    assert plain not in _fetched_details(fake)
+    row = snapshot_rows(db, res["summary"]["snapshot_id"])[plain]
+    assert row.project_id is None and row.observed is False  # repeated, not freshly observed
+
+
+@pytest.mark.parametrize("kind", ["403", "odd_shape", "echo"])
+def test_one_bad_conversation_is_skipped_and_retried_last(db, live, kind):
+    fake = FakeChatGPT()
+    bad = sorted(fake.convs)[7]
+    body = dict(fake.convs[bad])
+    if kind == "403":
+        fake.detail_override[bad] = (403, JSON_CT, b'{"detail": "forbidden"}')
+    elif kind == "odd_shape":
+        body["mapping"] = {**body["mapping"], "x": None}
+        fake.detail_override[bad] = (200, JSON_CT, json.dumps(body).encode())
+    else:
+        body["note"] = f"I pasted my token here: {TOKEN}"
+        fake.detail_override[bad] = (200, JSON_CT, json.dumps(body).encode())
+    code = "credential_echo" if kind == "echo" else "coverage_unverified"
+    for i in range(2):
+        fake.requests.clear()
+        s = run(db, live, fake)["summary"]
+        assert s["status"] == "partial" and s["issue"]["code"] == code and s["import_id"], s
+        assert not chatgpt_sync.load_state(db).get("paused")
+        fetched = _fetched_details(fake)
+        assert bad in fetched[:-1] if i == 0 else fetched[-1] == bad  # after its failure: last
+    assert len(fetched) > 1  # the second run had other details to fetch first
+    assert db.one("SELECT 1 FROM conversations WHERE id = ?", (bad,)) is None
+    assert db.scalar("SELECT COUNT(*) FROM conversations") == 37
+    assert run(db, live, fake, unattended=True)["skipped"] is None  # scheduled runs are not paused
+    if kind == "echo":
+        assert no_canary(dump_db(db))
+
+
+def test_systematic_detail_failures_still_stop_the_run(db, live):
+    fake = FakeChatGPT(statuses={"get_conversation": (403, JSON_CT, b'{"detail": "forbidden"}')})
+    s = run(db, live, fake)["summary"]
+    assert s["status"] == "failed" and s["issue"]["code"] == "permission_denied"
+    assert s["issue"]["operation"] == "get_conversation" and fake.count("get_conversation") == 5
+    assert db.scalar("SELECT COUNT(*) FROM imports") == 0 and chatgpt_sync.load_state(db)["paused"] is True
+
+
+def test_project_echoing_the_credential_is_skipped(db, live):
+    fake = FakeChatGPT()
+    fake.instructions = {HOME: f"use {TOKEN} for the API"}
+    res = run(db, live, fake)
+    s = res["summary"]
+    assert s["status"] == "partial" and s["issue"]["code"] == "credential_echo"
+    assert db.scalar("SELECT name_known FROM projects WHERE id = ?", (HOME,)) == 0  # its metadata is not stored
+    assert db.scalar("SELECT current_name FROM projects WHERE id = ?", (FIN,)) == PROJECT_NAMES["finance"]
+    for cid in project_members(fake, HOME):  # its conversations are still listed through the project listing
+        assert db.scalar("SELECT current_project_id FROM conversations WHERE id = ?", (cid,)) == HOME
+    assert no_canary(dump_db(db))
+
+
+@pytest.mark.parametrize("response", [(403, JSON_CT, b'{"detail": "forbidden"}'), (200, JSON_CT, b"[]")])
+def test_one_bad_project_listing_is_skipped_and_scanned_last(db, live, response):
+    fake = FakeChatGPT()
+    fake.project_override[ORION] = response
+    res = run(db, live, fake)
+    s = res["summary"]
+    assert s["status"] == "partial" and s["issue"]["code"] == "coverage_unverified" and s["import_id"]
+    assert any("could not be read" in w for w in res["import"]["warnings"])
+    for cid in project_members(fake, FIN):
+        assert db.scalar("SELECT current_project_id FROM conversations WHERE id = ?", (cid,)) == FIN
+    fake.requests.clear()
+    run(db, live, fake)
+    order = list(dict.fromkeys(r.url.path.split("/")[3] for r in fake.requests
+                               if r.url.path.startswith("/backend-api/gizmos/g-p-")))
+    assert order[-1] == ORION and len(order) > 1
+
+
+def test_detail_404_is_revisited_last(db, live):
+    fake = FakeChatGPT()
+    gone = sorted(fake.convs)[3]
+    fake.detail_missing = {gone}
+    run(db, live, fake)
+    fake.requests.clear()
+    run(db, live, fake)
+    fetched = _fetched_details(fake)
+    assert fetched[-1] == gone and len(fetched) > 1
+
+
+def test_session_exchange_failure_in_a_sync_names_the_exchange(db, live):
+    fake = FakeChatGPT(statuses={"session_exchange": (404, JSON_CT, b"{}")})
+    s = run(db, live, fake, env=env_with(token=None, cookie=COOKIE_VALUE))["summary"]
+    assert s["status"] == "failed" and s["requests"] == 1
+    assert s["issue"] == {"code": "upstream_changed", "operation": "session_exchange", "http_status": 404}
+    assert fake.ops() == ["session_exchange"]
+
+
+def test_unobserved_conversations_are_not_reported_missing(db, live):
+    fake = FakeChatGPT()
+    run(db, live, fake)
+    plain = next(c for c, v in fake.convs.items() if not v.get("conversation_template_id") and not v["is_archived"])
+    fake.hide_from_main = {plain}
+    stats = run(db, live, fake)["import"]["stats"]
+    assert stats["conversations_missing"] == 0 and stats["conversations_unobserved"] == 1
+    assert stats["missing_marked"] is False
 
 
 def test_listing_and_detail_disagreement_prefers_the_listing(db, live):
@@ -357,6 +514,17 @@ def test_stale_export_never_reverifies_a_carried_provider_fact(db, live, tmp_pat
     assert _status(db, item) == "marked_applied"
 
 
+def test_export_rename_ignores_a_provider_name_older_than_the_mark(db, live, tmp_path):
+    fake = FakeChatGPT()
+    fake.names[PRT] = "Bambu Lab"
+    run(db, live, fake)  # the provider name is observed now
+    late = _plan_item(db, PRT, "Bambu Lab", kind="rename", marked_at="2099-01-01T00:00:00Z")
+    early = _plan_item(db, PRT, "Bambu Lab", kind="rename", marked_at="2000-01-01T00:00:00Z")
+    res = import_export(db, make_fixture_export(tmp_path / "export.zip"), actor="test")
+    verify_against_snapshot(db, res["snapshot_id"])  # an export caller: no provider names passed
+    assert _status(db, late) == "marked_applied" and _status(db, early) == "verified"
+
+
 def test_live_run_verifies_with_fresh_membership_only(db, live):
     fake = FakeChatGPT()
     run(db, live, fake)
@@ -421,10 +589,40 @@ def test_missing_credentials_and_busy(db, live):
     assert s["status"] == "busy" and s["issue"]["code"] == "busy"
 
 
+def test_sync_state_read_modify_write_is_atomic(db, live, monkeypatch):
+    """A concurrent state write (another thread's run) during a read-modify-write must not be lost."""
+    real_loads = chatgpt_sync.loads
+    done: dict = {}
+
+    def other_writer():
+        chatgpt_sync.record_run(db, chatgpt_sync.summary(utcnow(), "failed", issue={"code": "rate_limited",
+                                                                                   "operation": None,
+                                                                                   "http_status": 429}),
+                                actor="other", retry_at=WALL + 600)
+
+    def loads_with_race(raw, default=None):
+        out = real_loads(raw, default)
+        if not done:
+            done["thread"] = t = threading.Thread(target=other_writer)
+            t.start()
+            t.join(0.5)  # finishes at once without a lock; blocks behind one with it
+        return out
+
+    chatgpt_sync.record_run(db, chatgpt_sync.summary(utcnow(), "succeeded"), actor="seed")
+    monkeypatch.setattr(chatgpt_sync, "loads", loads_with_race)
+    chatgpt_sync.record_run(db, chatgpt_sync.summary(utcnow(), "failed", issue={"code": "token_expired",
+                                                                               "operation": None,
+                                                                               "http_status": 401}),
+                            actor="test", pause_code="token_expired")
+    done["thread"].join(10)
+    state = chatgpt_sync.load_state(db)
+    assert state.get("paused") is True and state.get("retry_at") == chatgpt_sync._iso(WALL + 600)
+
+
 def test_secrets_and_email_never_persist_or_log(db, live, caplog):
     caplog.set_level(logging.DEBUG)
     cookie_env = env_with(token=None, cookie=COOKIE_VALUE)
-    assert run(db, live, FakeChatGPT(), env=cookie_env)["summary"]["status"] == "succeeded"
+    assert run(db, live, FakeChatGPT(set_cookies=True), env=cookie_env)["summary"]["status"] == "succeeded"
     run(db, live, FakeChatGPT(accept=set()))
     run(db, live, FakeChatGPT(echo_token=True))
     run(db, live, FakeChatGPT(statuses={"list_conversations": (429, {}, b"")}))
@@ -590,6 +788,60 @@ def test_api_sync_jobs_are_deduplicated(api, monkeypatch):
     api.app.state.runner.wait(a, timeout=30)
 
 
+def test_api_probe_jobs_are_deduplicated_per_auth_mode(api, monkeypatch):
+    monkeypatch.setenv("ORGANIZER_CHATGPT_ACCESS_TOKEN", TOKEN)
+    monkeypatch.setenv("ORGANIZER_CHATGPT_SESSION_COOKIE", COOKIE_VALUE)
+    release = threading.Event()
+
+    def slow(_db, _settings, mode, **_k):
+        release.wait(10)
+        return {"checked_at": utcnow(), "auth_mode": mode, "rows": [], "requests": 0}
+
+    monkeypatch.setattr(chatgpt_sync, "run_probe", slow)
+    post = functools.partial(api.post, "/api/chatgpt/probe", headers=H)
+    a = post(json={"auth_mode": "bearer_only"}).json()["job_id"]
+    b = post(json={"auth_mode": "session_context"}).json()["job_id"]
+    c = post(json={"auth_mode": "bearer_only"}).json()["job_id"]
+    release.set()
+    assert a == c and a != b
+    jobs = [api.app.state.runner.wait(j, timeout=30) for j in (a, b)]
+    assert [j["result"]["probe"]["auth_mode"] for j in jobs] == ["bearer_only", "session_context"]
+
+
+def test_job_errors_never_carry_credentials(api, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("ORGANIZER_CHATGPT_ACCESS_TOKEN", TOKEN)
+    api.app.state.settings.live_sync.enabled = True
+    runner = api.app.state.runner
+
+    def raising_transport(request):
+        raise RuntimeError(f"odd failure with {request.headers.get('authorization')} for {EMAIL}")
+
+    clock = FakeClock()
+    kw = {"transport": httpx.MockTransport(raising_transport), "clock": clock, "sleep": clock.sleep,
+          "wall": lambda: WALL}
+    real_sync, real_probe = chatgpt_sync.run_live_sync, chatgpt_sync.run_probe
+    monkeypatch.setattr(chatgpt_sync, "run_live_sync", functools.partial(real_sync, **kw))
+    j1 = runner.wait(api.post("/api/chatgpt/sync", json={}, headers=H).json()["job_id"], timeout=30)
+    assert j1["status"] == "succeeded" and j1["result"]["live_sync"]["issue"]["code"] == "transport_error"
+
+    def crash(*_a, **_k):
+        raise RuntimeError(f"crashed holding {TOKEN} of {EMAIL}")
+
+    monkeypatch.setattr(chatgpt_sync, "crawl", crash)
+    monkeypatch.setattr(chatgpt_sync, "probe", crash)
+    monkeypatch.setattr(chatgpt_sync, "run_probe", functools.partial(real_probe, **kw))
+    j2 = runner.wait(api.post("/api/chatgpt/sync", json={}, headers=H).json()["job_id"], timeout=30)
+    with api.app.state.db.tx() as c:
+        c.execute("DELETE FROM sync_state")  # no cooldown or pause from the runs above
+    j3 = runner.wait(api.post("/api/chatgpt/probe", json={"auth_mode": "bearer_only"}, headers=H).json()["job_id"],
+                     timeout=30)
+    assert j2["status"] == "failed" and j3["status"] == "failed" and j2["error"] and j3["error"]
+    fetched = [api.get(f"/api/jobs/{j['id']}").text for j in (j1, j2, j3)]
+    everything = json.dumps([j1, j2, j3]) + "".join(fetched) + dump_db(api.app.state.db) + caplog.text
+    assert no_canary(everything) and EMAIL not in everything
+
+
 def test_no_mcp_trigger_tool():
     from test_service_mcp import EXPECTED_TOOLS
 
@@ -647,3 +899,17 @@ def test_cli_status_and_sync_include_live(tmp_path, monkeypatch):
     assert r.exit_code == 0 and "live sync" in r.stdout and "last=succeeded" in r.stdout
     r = cli.invoke(cli_app, [*_cli_args(tmp_path), "sync"])
     assert r.exit_code == 0 and "Live sync" in r.stdout and no_canary(r.output)
+
+
+def test_cli_sync_exits_3_when_the_live_step_failed(tmp_path, monkeypatch):
+    from organizer import pipeline
+
+    monkeypatch.setenv("ORGANIZER_CHATGPT_ACCESS_TOKEN", TOKEN)
+    monkeypatch.setenv("ORGANIZER_LIVE_SYNC_ENABLED", "true")
+    monkeypatch.setattr(pipeline, "run_pipeline", lambda *a, **k: {"stages": {}})
+    _patch_transport(monkeypatch, FakeChatGPT(accept=set()))
+    r = cli.invoke(cli_app, [*_cli_args(tmp_path), "sync", "--json"])
+    assert r.exit_code == 3, r.output
+    assert json.loads(r.stdout)["live_sync"]["issue"]["code"] == "token_expired"
+    r = cli.invoke(cli_app, [*_cli_args(tmp_path), "sync"])
+    assert r.exit_code == 3 and "Live sync" in r.stdout and no_canary(r.output)

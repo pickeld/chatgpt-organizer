@@ -124,11 +124,22 @@ class _Evidence:
             return None
         return snap
 
-    def name_matches(self, db: Database, project_id: str, name: str) -> bool:
+    def name_matches(self, db: Database, project_id: str, name: str, since: str | None = None) -> bool:
+        """The project's name is `name` as evidence no older than `since` (a mark or an operation's write).
+
+        Without explicit provider names (export callers), a name a live sync observed before `since` is no
+        evidence for it, like a membership read before a newer mark.
+        """
         if self.provider_names is not None:
             return self.provider_names.get(project_id) == name
-        proj = db.one("SELECT current_name, name_known FROM projects WHERE id = ?", (project_id,))
-        return proj is not None and bool(proj["name_known"]) and proj["current_name"] == name
+        proj = db.one("SELECT current_name, name_known, metadata FROM projects WHERE id = ?", (project_id,))
+        if proj is None or not proj["name_known"] or proj["current_name"] != name:
+            return False
+        meta = loads(proj["metadata"], {}) or {}
+        if since is not None and isinstance(meta, dict) and meta.get("name_source") == "provider":
+            seen = meta.get("provider_name_observed_at") or meta.get("name_updated_at")
+            return isinstance(seen, str) and seen >= since
+        return True
 
     def predates(self, ts: str | None) -> bool:
         """True when the evidence was gathered before `ts` (a newer mark or write): it cannot settle it."""
@@ -195,7 +206,8 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
             else:
                 report["unchanged"] += 1
         elif item["kind"] == "rename":
-            if ev.name_matches(db, item["entity_id"], item["to_value"]):
+            since = item["marked_at"] if item["status"] == MARKED_APPLIED else None
+            if ev.name_matches(db, item["entity_id"], item["to_value"], since):
                 _verify_manual(db, item, snapshot_id, actor)
                 report["verified"] += 1
                 report["verified_items"].append(item["id"])
@@ -230,7 +242,7 @@ def _reconcile_in_flight(db: Database, ev: _Evidence, report: dict[str, Any], to
             snap = ev.membership(db, op["entity_id"])
             holds = snap is not None and snap["project_id"] == new_state["project_id"]
         elif "name" in new_state:
-            holds = ev.name_matches(db, op["entity_id"], new_state["name"])
+            holds = ev.name_matches(db, op["entity_id"], new_state["name"], op["created_at"])
         else:
             continue
         if not holds:

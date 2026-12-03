@@ -93,7 +93,8 @@ LiveSyncOperation = Literal["list_conversations", "get_conversation", "list_proj
                             "list_archived_conversations", "session_exchange"]
 LiveSyncIssueCode = Literal["token_expired", "blocked_cloudflare", "permission_denied", "rate_limited",
                             "transport_error", "upstream_error", "upstream_changed", "coverage_unverified",
-                            "budget_exhausted", "busy", "import_failed", "pipeline_failed", "not_configured"]
+                            "budget_exhausted", "busy", "import_failed", "pipeline_failed", "not_configured",
+                            "credential_echo"]
 
 
 class LiveSyncIssue(Out):

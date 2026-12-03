@@ -87,14 +87,22 @@ All functions take a `Database` first. Async functions are async because they ma
   exchanged once per run at `GET /api/auth/session`; `session_context` adds the cookie; no mode switch or
   refresh after a 401).
 - `integrations.chatgpt_reader.ChatGPTReader(creds, mode, cfg, *, transport, clock, sleep, wall)` — GET-only,
-  pinned `https://chatgpt.com`, no redirects, `trust_env=False`, validated ids, one request at a time
-  (`min_interval_seconds`), request cap / deadline / size limits, typed `LiveSyncError(code, operation,
-  http_status, retry_at)` with fixed messages. Offset scans advance by items returned and stop on an empty page or a
-  consistent total; cursor scans stop on an explicit `null` cursor; repeats, drift and the budget end a scan
-  without a proven terminal. Never returned by `get_write_provider`.
+  pinned `https://chatgpt.com`, no redirects, `trust_env=False`, no cookie jar (a `Set-Cookie` is never stored or
+  replayed), validated ids, one request at a time (`min_interval_seconds`), request cap / deadline / size limits
+  and a total time limit per request, typed `LiveSyncError(code, operation, http_status, retry_at)` with fixed
+  messages. Every session exchange failure names `session_exchange` and is remembered for the run (never asked
+  again). A response containing an active credential is never imported (`credential_echo`): echoing listing
+  items are reduced to their id and skipped. Offset scans advance by items returned and stop on an empty page or
+  a consistent total (an empty first page with a positive total is not an end); cursor scans stop on an
+  explicit `null` cursor; repeats, drift and the budget end a scan without a proven terminal. Never returned by
+  `get_write_provider`.
 - `discovery.chatgpt_sync`: `run_live_sync(db, settings, *, actor, unattended=False, …) -> {summary, skipped,
   import, verification, landed}` (fetch outside the import lock, import under it, fresh-only verification,
-  `sync_state['chatgpt_live']` run summaries, cooldown and pause), `run_live_ingest` (`Sync now`: + pipeline),
+  `sync_state['chatgpt_live']` run summaries, cooldown, pause and deferred failed ids, each change one
+  transaction). A 403, an odd shape or a credential echo on one detail or one project listing skips that object
+  (partial run) and retries it last next time; five such failures in a row on fresh objects stop the run. A
+  listing item's null project is evidence only when the chat's last known project was scanned cleanly without
+  it. `run_live_ingest` (`Sync now`: + pipeline),
   `run_probe(db, settings, mode, *, actor) -> ProbeReport` (receipt per mode in `sync_state['chatgpt_probe:<mode>']`),
   `live_sync_status(db, settings) -> LiveSyncStatus`, `outbound_lock(settings)` (one outbound run per data
   directory across processes, separate from the import lock). `discovery.sync.run_sync` calls `run_live_sync`

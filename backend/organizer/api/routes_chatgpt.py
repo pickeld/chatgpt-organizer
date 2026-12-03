@@ -75,4 +75,5 @@ async def probe(request: Request, body: ChatGPTProbeIn, actor: str = Depends(get
         ctx.progress(0.1, f"checking the ChatGPT connection ({body.auth_mode})")
         return {"probe": mod.run_probe(db, app_state.settings, body.auth_mode, actor=actor)}
 
-    return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_probe", job, dedupe=True)}
+    return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_probe", job, dedupe=True,
+                                              dedupe_key=body.auth_mode)}

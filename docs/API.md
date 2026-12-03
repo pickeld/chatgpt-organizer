@@ -102,11 +102,14 @@ there is no credential form and no MCP trigger. These routes use the normal sess
 | POST | `/chatgpt/probe` | `{auth_mode: AuthMode}` | `202 {job_id}` (kind `chatgpt_probe`). `409 {detail}` when that mode has no credential. Works while sync is disabled |
 
 Both POSTs answer `429 {detail, retry_at}` with a `Retry-After` header (seconds) while a remembered ChatGPT rate
-limit is cooling down, without contacting ChatGPT. A queued or running job of the same kind is reused (same
-`job_id`). Poll `GET /jobs/{id}`: a `chatgpt_sync` job's `result` is `{live_sync: RunSummary, import, verification,
-pipeline}`; a `chatgpt_probe` job's is `{probe: ProbeReport}`. Upstream problems are part of the result (the job
-still `succeeded`; a diagnostic probe can have failing rows), never an Organizer `401`. Refresh the status when a
-job ends, successfully or not.
+limit is cooling down, without contacting ChatGPT. A queued or running `chatgpt_sync` job is reused (same
+`job_id`); a `chatgpt_probe` job is reused only for the same `auth_mode`. Poll `GET /jobs/{id}`: a
+`chatgpt_sync` job's `result` is `{live_sync: RunSummary, import, verification, pipeline}` (in `import.stats` of
+a live run, `conversations_unobserved` counts known chats this run did not see; `conversations_missing` counts
+only chats actually marked missing, always 0 in v1); a `chatgpt_probe` job's is `{probe: ProbeReport}`. Upstream
+problems are part of the result (the job still `succeeded`; a diagnostic probe can have failing rows), never an
+Organizer `401`. A job that fails with an unexpected error has a fixed `error` text (the exception type only).
+Refresh the status when a job ends, successfully or not.
 
 ```jsonc
 // AuthMode
@@ -122,7 +125,8 @@ job ends, successfully or not.
   "retry_at": null,                 // UTC timestamp | null: cooldown end while active
   "last_probe": {"bearer_only": null, "session_context": null},  // Record<AuthMode, ProbeReport | null>
   "paused": false                   // additional: scheduled runs paused after an auth / access / schema failure
-                                    // until an explicit Sync now (or `organizer sync`)
+                                    // (or a listing-level credential_echo) until an explicit Sync now (or
+                                    // `organizer sync`)
 }
 
 // RunSummary
@@ -153,15 +157,30 @@ job ends, successfully or not.
 
 - `issue.code` (stable enum): `token_expired` (401 or a login redirect: refresh the configured secret, then
   retry), `blocked_cloudflare` (a Cloudflare challenge: cannot proceed from this host), `permission_denied`
-  (another 403), `rate_limited` (429: see `retry_at`), `transport_error`, `upstream_error` (5xx),
-  `upstream_changed` (unexpected response shape: the decoder needs review), `coverage_unverified` (the run
-  imported, but a listing did not reach a proven end, a route is unsupported, the archive filter was ignored, a
-  listed chat could not be read, or project evidence conflicted), `budget_exhausted` (the request / time / size
-  budget ran out: a subset was imported), `busy` (another live sync, probe or import), `import_failed`,
-  `pipeline_failed` (the import landed, processing failed), `not_configured`. `operation` is one of the probe
-  operation keys or `null`; `http_status` is `null` when no HTTP status applies. No upstream text ever appears.
+  (another 403), `rate_limited` (429: see `retry_at`), `transport_error` (network, TLS, or a request over its
+  total time limit), `upstream_error` (5xx), `upstream_changed` (unexpected response shape: the decoder needs
+  review; with `operation: "session_exchange"` the cookie exchange answered 404 or an unknown shape),
+  `coverage_unverified` (the run imported, but a listing did not reach a proven end, a route is unsupported, the
+  archive filter was ignored, a listed chat or one project's conversation list could not be read (404, 403 or an
+  unexpected shape: skipped and retried last next time), or project evidence conflicted), `budget_exhausted`
+  (the request / time / size budget ran out: a subset was imported), `busy` (another live sync, probe or import),
+  `import_failed`, `pipeline_failed` (the import landed, processing failed), `not_configured`,
+  `credential_echo` (**new**: a chat or project contains the configured ChatGPT credential; it was skipped and
+  not stored, the rest imported (`partial`). The owner should remove it from that chat and rotate the
+  credential. If the echo is in a listing itself rather than one item, the run is `failed` and scheduled runs
+  pause). When several apply, the order is `credential_echo`, `budget_exhausted`, `coverage_unverified`. A 403
+  or an unexpected shape on one chat or one project listing no longer fails the run; five in a row on chats not
+  already skipped before still stop it (`permission_denied` / `upstream_changed`, `operation:
+  "get_conversation"`). `operation` is one of the probe operation keys or `null`; `http_status` is `null` when
+  no HTTP status applies. No upstream text ever appears.
+- `organizer sync` exits `3` when its live sync step ended `failed` (the rest of the sync still ran and the
+  summary is printed), otherwise `0`. `organizer chatgpt-probe` exits `0` when every attempted check passed, `1`
+  when not configured / busy / cooling down / given an invalid mode, `3` when a check failed.
 - `ProbeReport.rows[].ok`: `true` / `false`, or `null` = not attempted (`reason`: `not_used`, `no_sample`,
   `disabled`, `stopped`, `budget_exhausted`). A failed row's `reason` is an issue code or `unsupported` (404).
+  Any failure of the session exchange (404, a non-JSON answer, no token, 401, 429, …) is reported on the
+  `session_exchange` row and every later row is `stopped`: the probe never repeats the exchange and never
+  reports data rows it could not send.
   `schema_ok`: `null` = no schema check ran. `auth_mode_used`: `bearer_only`, `session_context`,
   `cookie_exchange` (the session exchange itself) or `null`. Receipts and CLI output never contain sample ids,
   emails, titles, instructions, bodies or cursors. One receipt per mode is kept (the latest). A success in
