@@ -18,6 +18,7 @@ import {
 } from "./mock-data";
 import type {
   AuditEntry,
+  AuthMode,
   CalibrationResponse,
   Candidate,
   ClassificationResult,
@@ -27,6 +28,8 @@ import type {
   EvalRun,
   ImportRow,
   Job,
+  LiveSyncIssue,
+  LiveSyncStatus,
   Mode,
   Msg,
   NameRow,
@@ -35,15 +38,19 @@ import type {
   PlanDetail,
   PlanItemRow,
   PlanSummary,
+  ProbeOperation,
+  ProbeReport,
+  ProbeRow,
   ProjectDetail,
   ProjectRow,
   ReviewItem,
+  RunSummary,
   SettingsResponse,
   SharingStatus,
   Stats,
   Status,
 } from "./types";
-import { AUTO_MOVE_HARD_MINIMUM, DECISIONS, NO_MATCH } from "./types";
+import { AUTH_MODES, AUTO_MOVE_HARD_MINIMUM, DECISIONS, NO_MATCH, PROBE_OPERATIONS } from "./types";
 
 export interface MockOptions {
   /** Artificial latency per call in ms (0 in tests). */
@@ -55,6 +62,63 @@ export interface MockOptions {
   now?: number;
   /** Duration of a simulated job in ms. */
   jobDurationMs?: number;
+  /** Live sync state to start from. Default `partial`. */
+  liveSync?: LiveSyncScenario;
+}
+
+/**
+ * Synthetic live sync states. `off`: disabled and no credential; `off_configured`: disabled, but a credential is
+ * provisioned so the probe works; the rest are enabled. The scenario also decides how the next sync/probe ends.
+ */
+export const LIVE_SYNC_SCENARIOS = [
+  "off",
+  "off_configured",
+  "never_run",
+  "succeeded",
+  "partial",
+  "token_expired",
+  "blocked_cloudflare",
+  "rate_limited",
+] as const;
+export type LiveSyncScenario = (typeof LIVE_SYNC_SCENARIOS)[number];
+
+type ProbeVariant = "ok" | "token_expired" | "blocked_cloudflare";
+
+function probeReport(mode: AuthMode, checkedAt: string, variant: ProbeVariant): ProbeReport {
+  const used = mode === "bearer_only" ? "bearer_only" : "session_context";
+  const row = (operation: ProbeOperation, ok: boolean | null, http: number | null, schema: boolean | null, reason: string | null): ProbeRow => ({
+    operation,
+    ok,
+    http_status: http,
+    auth_mode_used: ok === null ? null : operation === "session_exchange" ? "cookie_exchange" : used,
+    schema_ok: schema,
+    reason,
+  });
+  const exchange = mode === "session_context" ? row("session_exchange", true, 200, true, null) : row("session_exchange", null, null, null, "not_needed");
+  if (variant !== "ok") {
+    const http = variant === "token_expired" ? 401 : 403;
+    return {
+      checked_at: checkedAt,
+      auth_mode: mode,
+      rows: [
+        exchange,
+        row("list_conversations", false, http, null, variant),
+        ...PROBE_OPERATIONS.slice(2).map((op) => row(op, null, null, null, "stopped")),
+      ],
+    };
+  }
+  return {
+    checked_at: checkedAt,
+    auth_mode: mode,
+    rows: [
+      exchange,
+      row("list_conversations", true, 200, true, null),
+      row("get_conversation", true, 200, true, null),
+      mode === "session_context" ? row("list_projects", false, 404, null, "unsupported") : row("list_projects", true, 200, true, null),
+      row("list_project_conversations", null, null, null, "no_sample"),
+      row("list_archived_conversations", true, 200, mode === "bearer_only" ? true : null, null),
+    ],
+  };
 }
 
 const FEATURE_KEYS = [
@@ -70,6 +134,8 @@ const JOB_STAGES: Record<string, string[]> = {
   import: ["upload", "parse", "import", "analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   pipeline: ["analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   evaluate: ["split", "fit", "evaluate", "gate"],
+  chatgpt_sync: ["fetch", "import", "analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
+  chatgpt_probe: ["probe"],
 };
 
 interface MockConversation {
@@ -306,6 +372,132 @@ export function createMockApi(options: MockOptions = {}): Api {
     },
   ];
   let jobSeq = 2;
+  /** Runs when a simulated job reaches its end; may turn it into a failure. */
+  const jobFinishers = new Map<string, (j: MockJob) => void>();
+
+  // Live sync: a read-only ChatGPT reader, off by default in the real backend.
+  const scenario: LiveSyncScenario = options.liveSync ?? "partial";
+  const enabledScenario = scenario !== "off" && scenario !== "off_configured";
+  const runSummary = (startedMsAgo: number, status: RunSummary["status"], issue: LiveSyncIssue | null, landed: boolean): RunSummary => ({
+    started_at: iso(startedMsAgo),
+    finished_at: iso(startedMsAgo - 48_000),
+    status,
+    inventory_complete: status === "succeeded",
+    requests: landed ? 31 : 1,
+    conversations_seen: landed ? conversations.size : 0,
+    details_fetched: landed ? 4 : 0,
+    projects_seen: landed ? projects.size : 0,
+    import_id: landed ? "imp-0003" : null,
+    snapshot_id: landed ? "snap-0003" : null,
+    issue,
+  });
+  const seededRun: Partial<Record<LiveSyncScenario, RunSummary>> = {
+    succeeded: runSummary(50 * 60_000, "succeeded", null, true),
+    partial: runSummary(50 * 60_000, "partial", { code: "coverage_unverified", operation: "list_archived_conversations", http_status: null }, true),
+    token_expired: runSummary(50 * 60_000, "failed", { code: "token_expired", operation: "list_conversations", http_status: 401 }, false),
+    blocked_cloudflare: runSummary(50 * 60_000, "failed", { code: "blocked_cloudflare", operation: "list_conversations", http_status: 403 }, false),
+    rate_limited: runSummary(3 * 60_000, "failed", { code: "rate_limited", operation: "list_conversations", http_status: 429 }, false),
+  };
+  const seeded = seededRun[scenario];
+  if (seeded?.import_id) {
+    imports.unshift({
+      id: seeded.import_id,
+      source_name: "ChatGPT live sync",
+      imported_at: seeded.finished_at ?? seeded.started_at,
+      status: "succeeded",
+      snapshot_id: seeded.snapshot_id,
+      stats: { conversations_new: 0, conversations_changed: 1, conversations_unchanged: conversations.size - 1, conversations_missing: 0, projects_new: 0, projects_total: projects.size },
+      missing_fields: {},
+      error: null,
+    });
+  }
+  const probeVariant: ProbeVariant = scenario === "token_expired" || scenario === "blocked_cloudflare" ? scenario : "ok";
+  const liveSync: LiveSyncStatus = {
+    enabled: enabledScenario,
+    configured: scenario !== "off",
+    auth_mode: "bearer_only",
+    probe_modes: scenario === "off" ? [] : scenario === "partial" ? ["bearer_only", "session_context"] : ["bearer_only"],
+    last_run: seeded ?? null,
+    retry_at: scenario === "rate_limited" ? iso(-12 * 60_000) : null,
+    last_probe: {
+      bearer_only: ["succeeded", "partial", "token_expired", "blocked_cloudflare", "rate_limited"].includes(scenario)
+        ? probeReport("bearer_only", iso(26 * 3600_000), probeVariant)
+        : null,
+      session_context: null,
+    },
+  };
+
+  const coolingDown = () => Boolean(liveSync.retry_at && Date.parse(liveSync.retry_at) > Date.now());
+  const refuseDuringCooldown = () => {
+    if (!coolingDown() || !liveSync.retry_at) return;
+    const seconds = Math.max(1, Math.ceil((Date.parse(liveSync.retry_at) - Date.now()) / 1000));
+    throw new ApiError(429, "ChatGPT asked for a cooldown; try again later", { retryAfter: String(seconds) });
+  };
+  const liveSyncView = (): LiveSyncStatus => structuredClone({ ...liveSync, retry_at: coolingDown() ? liveSync.retry_at : null });
+  const activeJob = (kind: string) =>
+    jobs.find((j) => {
+      if (j.kind !== kind) return false;
+      jobView(j); // settles a job whose time is up
+      return j.status === "queued" || j.status === "running";
+    });
+
+  function finishLiveSync(j: MockJob) {
+    const finishedAt = new Date().toISOString();
+    if (scenario === "token_expired" || scenario === "blocked_cloudflare") {
+      liveSync.last_run = {
+        started_at: j.created_at,
+        finished_at: finishedAt,
+        status: "failed",
+        inventory_complete: false,
+        requests: 1,
+        conversations_seen: 0,
+        details_fetched: 0,
+        projects_seen: 0,
+        import_id: null,
+        snapshot_id: null,
+        issue: { code: scenario, operation: "list_conversations", http_status: scenario === "token_expired" ? 401 : 403 },
+      };
+      j.status = "failed";
+      j.message = null;
+      j.result = null;
+      j.error = scenario === "token_expired" ? "ChatGPT rejected the credential (token_expired)" : "ChatGPT blocked this host (blocked_cloudflare)";
+      return;
+    }
+    const complete = scenario === "succeeded";
+    const importId = `imp-${String(imports.length + 1).padStart(4, "0")}`;
+    imports.unshift({
+      id: importId,
+      source_name: "ChatGPT live sync",
+      imported_at: finishedAt,
+      status: "succeeded",
+      snapshot_id: `snap-${importId.slice(4)}`,
+      stats: { conversations_new: 1, conversations_changed: 2, conversations_unchanged: conversations.size - 3, conversations_missing: 0, projects_new: 0, projects_total: projects.size },
+      missing_fields: {},
+      error: null,
+    });
+    liveSync.last_run = {
+      started_at: j.created_at,
+      finished_at: finishedAt,
+      status: complete ? "succeeded" : "partial",
+      inventory_complete: complete,
+      requests: 34,
+      conversations_seen: conversations.size,
+      details_fetched: 3,
+      projects_seen: projects.size,
+      import_id: importId,
+      snapshot_id: `snap-${importId.slice(4)}`,
+      issue: complete ? null : { code: "coverage_unverified", operation: "list_archived_conversations", http_status: null },
+    };
+    j.message = complete ? "Live sync and pipeline finished" : "Live sync finished with unverified coverage; pipeline finished";
+    j.result = { live_sync: structuredClone(liveSync.last_run) };
+  }
+
+  function finishProbe(j: MockJob, mode: AuthMode) {
+    const report = probeReport(mode, new Date().toISOString(), probeVariant);
+    liveSync.last_probe[mode] = report;
+    j.message = report.rows.some((r) => r.ok === false) ? "Connection check finished with failures" : "Connection check finished";
+    j.result = { probe: structuredClone(report) };
+  }
 
   const settingsState: SettingsResponse = {
     language: ["he", "en"],
@@ -729,7 +921,11 @@ export function createMockApi(options: MockOptions = {}): Api {
           row.stats = { conversations_new: 0, conversations_changed: 0, conversations_unchanged: conversations.size, conversations_missing: 0, projects_new: 0, projects_total: projects.size };
         }
       }
-      log("system", `${j.kind}.completed`, "job", j.id, {});
+      const finish = jobFinishers.get(j.id);
+      jobFinishers.delete(j.id);
+      finish?.(j);
+      const outcome = j.status as Job["status"]; // a finisher may have failed the job
+      log("system", `${j.kind}.${outcome === "failed" ? "failed" : "completed"}`, "job", j.id, {});
       const { durationMs: _d, ...done } = j;
       return { ...done };
     }
@@ -802,6 +998,7 @@ export function createMockApi(options: MockOptions = {}): Api {
         last_import: imports[0]
           ? { id: imports[0].id, imported_at: imports[0].imported_at, source_name: imports[0].source_name, status: imports[0].status }
           : null,
+        live_sync: liveSyncView(),
       })),
     stats: () => delay(() => clone(stats())),
 
@@ -881,6 +1078,32 @@ export function createMockApi(options: MockOptions = {}): Api {
         const j = jobs.find((x) => x.id === id);
         if (!j) throw new ApiError(404, "Job not found");
         return jobView(j);
+      }),
+
+    liveSyncStatus: () => delay(liveSyncView),
+    startLiveSync: () =>
+      delay(() => {
+        if (!liveSync.enabled) throw new ApiError(409, "Live sync is disabled (ORGANIZER_LIVE_SYNC_ENABLED is not true)");
+        if (!liveSync.configured) throw new ApiError(409, `No ChatGPT credential is provisioned for ${liveSync.auth_mode}`);
+        refuseDuringCooldown();
+        const running = activeJob("chatgpt_sync");
+        if (running) return { job_id: running.id };
+        const id = startJob("chatgpt_sync");
+        jobFinishers.set(id, finishLiveSync);
+        log("user:admin", "chatgpt_sync.started", "job", id, {});
+        return { job_id: id };
+      }),
+    startLiveSyncProbe: (authMode) =>
+      delay(() => {
+        if (!(AUTH_MODES as readonly string[]).includes(authMode)) throw new ApiError(422, "auth_mode must be bearer_only or session_context");
+        if (!liveSync.probe_modes.includes(authMode)) throw new ApiError(409, `No ChatGPT credential is provisioned for ${authMode}`);
+        refuseDuringCooldown();
+        const running = activeJob("chatgpt_probe");
+        if (running) return { job_id: running.id };
+        const id = startJob("chatgpt_probe");
+        jobFinishers.set(id, (j) => finishProbe(j, authMode));
+        log("user:admin", "chatgpt_probe.started", "job", id, { auth_mode: authMode });
+        return { job_id: id };
       }),
 
     listProjects: () => delay(() => [...projects.values()].map(projectRow)),

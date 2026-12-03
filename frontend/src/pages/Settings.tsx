@@ -1,10 +1,12 @@
-import { Bot, Check, Copy, Loader2, Plug, Save, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Bot, Check, CloudDownload, Copy, Loader2, Plug, Save, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import { errorMessage } from "@/api/errors";
 import { useSettings, useStatus, useUpdateSettings } from "@/api/queries";
-import type { SettingsResponse, SettingsUpdate } from "@/api/types";
+import type { LiveSyncStatus, SettingsResponse, SettingsUpdate } from "@/api/types";
+import { LiveSyncBadge } from "@/components/LiveSync";
 import { PageHeader } from "@/components/PageHeader";
 import { ErrorState } from "@/components/states";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { humanize } from "@/lib/format";
+import { authModeLabel, LIVE_SYNC_CONFIG } from "@/lib/liveSync";
 import { type ThresholdErrors, type ThresholdForm, validateThresholds } from "@/lib/settings";
 
 function formFrom(s: SettingsResponse): ThresholdForm {
@@ -201,6 +204,63 @@ function CopyField({ label, value }: { label: string; value: string }) {
   );
 }
 
+function LiveSyncSettingsCard({ live }: { live: LiveSyncStatus | undefined }) {
+  return (
+    <Card className="lg:col-span-2">
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          <CloudDownload className="size-4" aria-hidden="true" /> Live sync
+          {live && <LiveSyncBadge status={live} />}
+        </CardTitle>
+        <CardDescription>
+          Optional read-only reader that imports chats straight from ChatGPT. It is configured on the server only; nothing here can change it.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        {live ? (
+          <dl className="grid gap-2 sm:grid-cols-3">
+            <div className="rounded-lg border p-3">
+              <dt className="text-xs text-muted-foreground">Imports</dt>
+              <dd className="font-medium">{live.enabled ? "Enabled" : "Off"}</dd>
+            </div>
+            <div className="rounded-lg border p-3">
+              <dt className="text-xs text-muted-foreground">Auth mode</dt>
+              <dd className="font-medium">{authModeLabel(live.auth_mode)}</dd>
+            </div>
+            <div className="rounded-lg border p-3">
+              <dt className="text-xs text-muted-foreground">Credential for this mode</dt>
+              <dd className="font-medium">{live.configured ? "Provisioned" : "None"}</dd>
+            </div>
+          </dl>
+        ) : (
+          <Skeleton className="h-16" />
+        )}
+        <ul className="space-y-2">
+          {LIVE_SYNC_CONFIG.map((c) => (
+            <li key={c.name} className="flex flex-col gap-0.5 sm:flex-row sm:gap-3">
+              <code className="shrink-0 font-mono text-xs sm:w-[340px]">{c.name}</code>
+              <span className="text-muted-foreground">
+                {c.what}
+                {c.secret && <Badge variant="outline" className="ml-1.5">secret</Badge>}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
+          <li>Credentials are never shown: they live in secret files on the server (see DEPLOY.md) and never reach the browser, logs or job errors.</li>
+          <li>Read-only: live sync never writes to ChatGPT. Moves and renames still go through the dry-run plan.</li>
+          <li>
+            The export upload keeps working without any of this.{" "}
+            <Link to="/import" className="text-primary hover:underline">
+              Open live sync
+            </Link>
+          </li>
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function SettingsPage() {
   const settings = useSettings();
   const status = useStatus();
@@ -269,6 +329,7 @@ export default function SettingsPage() {
             </p>
           </CardContent>
         </Card>
+        <LiveSyncSettingsCard live={status.data?.live_sync} />
       </div>
 
       <div className="flex items-center gap-2 text-xs text-muted-foreground">

@@ -78,6 +78,106 @@ export interface Status {
   write_adapter: WriteAdapterStatus;
   scheduler: SchedulerStatus;
   last_import: ImportRef | null;
+  live_sync: LiveSyncStatus;
+}
+
+// ------------------------------------------------------------------ live sync (read-only ChatGPT reader)
+
+export const AUTH_MODES = ["bearer_only", "session_context"] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+/** Which credential path a probe row actually used (`cookie_exchange` = the session-to-bearer exchange). */
+export type ProbeAuthUsed = AuthMode | "cookie_exchange";
+
+/** Stable stop/warning codes of a live sync run. Never raw upstream text. */
+export const LIVE_SYNC_ISSUE_CODES = [
+  "token_expired",
+  "blocked_cloudflare",
+  "permission_denied",
+  "rate_limited",
+  "transport_error",
+  "upstream_error",
+  "upstream_changed",
+  "coverage_unverified",
+  "budget_exhausted",
+  "busy",
+  "import_failed",
+  "pipeline_failed",
+  "not_configured",
+] as const;
+export type LiveSyncIssueCode = (typeof LIVE_SYNC_ISSUE_CODES)[number];
+
+/** Probe operation keys, in the order the verification matrix shows them. */
+export const PROBE_OPERATIONS = [
+  "session_exchange",
+  "list_conversations",
+  "get_conversation",
+  "list_projects",
+  "list_project_conversations",
+  "list_archived_conversations",
+] as const;
+export type ProbeOperation = (typeof PROBE_OPERATIONS)[number];
+
+export type LiveSyncRunStatus = "succeeded" | "partial" | "failed" | "busy";
+
+export interface LiveSyncIssue {
+  code: LiveSyncIssueCode;
+  operation: ProbeOperation | string | null;
+  http_status: number | null;
+}
+
+export interface RunSummary {
+  started_at: string;
+  finished_at: string | null;
+  status: LiveSyncRunStatus;
+  inventory_complete: boolean;
+  requests: number;
+  conversations_seen: number;
+  details_fetched: number;
+  projects_seen: number;
+  import_id: string | null;
+  snapshot_id: string | null;
+  issue: LiveSyncIssue | null;
+}
+
+export interface ProbeRow {
+  operation: ProbeOperation;
+  /** `null`: not attempted (see `reason`, e.g. `no_sample`, `disabled`, `stopped`). */
+  ok: boolean | null;
+  http_status: number | null;
+  auth_mode_used: ProbeAuthUsed | null;
+  /** `null`: no schema check ran. */
+  schema_ok: boolean | null;
+  reason: string | null;
+}
+
+export interface ProbeReport {
+  checked_at: string;
+  auth_mode: AuthMode;
+  rows: ProbeRow[];
+}
+
+export interface LiveSyncStatus {
+  enabled: boolean;
+  /** The current auth mode has provisioned credentials (not that they work). */
+  configured: boolean;
+  auth_mode: AuthMode;
+  /** Auth modes that have credentials to probe. */
+  probe_modes: AuthMode[];
+  last_run: RunSummary | null;
+  /** End of a known ChatGPT cooldown (UTC); both POSTs return 429 until then. */
+  retry_at: string | null;
+  last_probe: Record<AuthMode, ProbeReport | null>;
+}
+
+/** `GET /api/jobs/{id}` result of a `chatgpt_sync` job. */
+export interface LiveSyncJobResult {
+  live_sync: RunSummary;
+}
+
+/** `GET /api/jobs/{id}` result of a `chatgpt_probe` job. */
+export interface ProbeJobResult {
+  probe: ProbeReport;
 }
 
 export interface HistogramBin {
@@ -116,6 +216,7 @@ export type JobStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface Job {
   id: string;
+  /** `import`, `pipeline`, `sync`, `evaluate`, `chatgpt_sync`, `chatgpt_probe`. */
   kind: string;
   status: JobStatus;
   stage: string | null;

@@ -78,10 +78,10 @@ export function createHttpApi(options: HttpApiOptions = {}): Api {
   const onUnauthorized = options.onUnauthorized ?? redirectToLogin;
   const createXhr = options.createXhr ?? (() => new XMLHttpRequest());
 
-  function fail(path: string, status: number, body: unknown): never {
+  function fail(path: string, status: number, body: unknown, retryAfter: string | null = null): never {
     if (status === 401 && !NO_REDIRECT_ON_401.has(path)) onUnauthorized();
     const { detail, reasons } = parseErrorBody(status, body);
-    throw new ApiError(status, detail, { reasons, body });
+    throw new ApiError(status, detail, { reasons, body, retryAfter });
   }
 
   async function send(path: string, init: RequestInit = {}, query?: Query): Promise<Response> {
@@ -98,7 +98,7 @@ export function createHttpApi(options: HttpApiOptions = {}): Api {
       if (e instanceof DOMException && e.name === "AbortError") throw e;
       throw new ApiError(0, "Network error", { body: e });
     }
-    if (!res.ok) fail(path, res.status, await readBody(res));
+    if (!res.ok) fail(path, res.status, await readBody(res), res.headers.get("retry-after"));
     return res;
   }
 
@@ -169,6 +169,10 @@ export function createHttpApi(options: HttpApiOptions = {}): Api {
     runPipeline: (req = {}) => post("/pipeline/run", req),
     listJobs: (limit) => get("/jobs", { limit }),
     getJob: (id) => get(`/jobs/${encodeURIComponent(id)}`),
+
+    liveSyncStatus: () => get("/chatgpt/status"),
+    startLiveSync: () => post("/chatgpt/sync", {}),
+    startLiveSyncProbe: (authMode) => post("/chatgpt/probe", { auth_mode: authMode }),
 
     listProjects: () => get("/projects"),
     getProject: (id) => get(`/projects/${encodeURIComponent(id)}`),

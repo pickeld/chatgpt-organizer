@@ -2,9 +2,11 @@
  * TanStack Query hooks over the Api. Query keys are centralised so mutations can invalidate precisely.
  */
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import { useApi } from "./context";
-import type { ConversationQuery, Job, ProjectMetadataEntry, ProjectPatch, ReviewRequest, SettingsUpdate } from "./types";
+import { isApiError } from "./errors";
+import type { AuthMode, ConversationQuery, Job, ProjectMetadataEntry, ProjectPatch, ReviewRequest, RunSummary, SettingsUpdate } from "./types";
 
 export const qk = {
   me: ["me"] as const,
@@ -27,6 +29,7 @@ export const qk = {
   audit: (q: { limit: number; offset: number; action?: string }) => ["audit", q] as const,
   calibration: ["calibration"] as const,
   settings: ["settings"] as const,
+  liveSync: ["live-sync"] as const,
 };
 
 export const isJobActive = (j: Pick<Job, "status"> | undefined) => j?.status === "queued" || j?.status === "running";
@@ -59,6 +62,64 @@ export function useJob(id: string | null | undefined) {
     enabled: Boolean(id),
     refetchInterval: (q) => (q.state.data && !isJobActive(q.state.data) ? false : 1000),
   });
+}
+
+export function useLiveSyncStatus() {
+  const api = useApi();
+  return useQuery({ queryKey: qk.liveSync, queryFn: () => api.liveSyncStatus(), refetchInterval: 60_000 });
+}
+
+/** The run summary in a finished `chatgpt_sync` job's result, if it has one. */
+export function liveSyncRunOf(job: Pick<Job, "result"> | undefined): RunSummary | null {
+  const r = job?.result;
+  if (!r || typeof r !== "object" || !("live_sync" in r)) return null;
+  const run = (r as { live_sync: unknown }).live_sync;
+  return run && typeof run === "object" ? (run as RunSummary) : null;
+}
+
+/**
+ * Poll a live sync or probe job. When it ends (success or failure) the live sync state and /status refresh; when the
+ * sync landed an import, the inventory and analysis queries refresh too.
+ */
+export function useLiveSyncJob(id: string | null | undefined) {
+  const job = useJob(id);
+  const qc = useQueryClient();
+  const j = job.data;
+  const doneId = j && !isJobActive(j) ? j.id : null;
+  const landedImport = doneId ? (liveSyncRunOf(j)?.import_id ?? null) : null;
+
+  useEffect(() => {
+    if (!doneId) return;
+    for (const key of [qk.liveSync, qk.status, qk.jobs]) void qc.invalidateQueries({ queryKey: key });
+    if (!landedImport) return;
+    for (const key of [qk.imports, qk.projects, qk.stats, qk.review, qk.names, qk.overlaps]) void qc.invalidateQueries({ queryKey: key });
+    void qc.invalidateQueries({ queryKey: ["conversations"] });
+  }, [doneId, landedImport, qc]);
+
+  return job;
+}
+
+function useLiveSyncMutation<T>(fn: (arg: T) => Promise<{ job_id: string }>) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.jobs }),
+    // 409 (disabled, no credential) and 429 (cooldown) mean our view of the state is stale.
+    onError: (e) => {
+      if (!isApiError(e) || (e.status !== 409 && e.status !== 429)) return;
+      for (const key of [qk.liveSync, qk.status]) void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+export function useStartLiveSync() {
+  const api = useApi();
+  return useLiveSyncMutation<void>(() => api.startLiveSync());
+}
+
+export function useStartLiveSyncProbe() {
+  const api = useApi();
+  return useLiveSyncMutation<AuthMode>((mode) => api.startLiveSyncProbe(mode));
 }
 
 export function useImports() {

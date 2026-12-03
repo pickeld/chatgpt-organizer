@@ -48,6 +48,15 @@ describe("overview", () => {
     expect(screen.getByText("Offline heuristic mode", { selector: "p" })).toBeInTheDocument();
   });
 
+  it("shows live sync in the system status panel, linking to the Import page", async () => {
+    renderApp("/", { mock: { liveSync: "token_expired" } });
+    const title = await screen.findByText("Live sync", { selector: "p" });
+    const row = title.closest("div.flex.gap-3") as HTMLElement;
+    expect(within(row).getByText("Failed")).toBeInTheDocument();
+    expect(within(row).getByText(/Token expired: ChatGPT rejected the credential/)).toBeInTheDocument();
+    expect(within(row).getByRole("link", { name: "Open live sync" })).toHaveAttribute("href", "/import");
+  });
+
   it("renders unknown counts as an em dash, never a placeholder number", async () => {
     const api = createMockApi();
     const real = await api.stats();
