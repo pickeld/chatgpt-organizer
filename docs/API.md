@@ -111,6 +111,26 @@ problems are part of the result (the job still `succeeded`; a diagnostic probe c
 Organizer `401`. A job that fails with an unexpected error has a fixed `error` text (the exception type only).
 Refresh the status when a job ends, successfully or not.
 
+While a `chatgpt_sync` job runs, its `stage` is `list`, `fetch`, `import` or `verify` (then the pipeline's stages:
+`analyze`, `embed`, …), `progress` rises monotonically (the live step takes 0–0.65 of it, the pipeline the rest;
+a scheduled `sync` gives the inbox 0–0.15, the live step 0.15–0.70 and the pipeline the rest), and `message` is a
+count-only line such as `63 of 250 details fetched; 50 imported` or `Waiting to retry ChatGPT`. `result` is
+still written only when the job ends.
+
+**Batches become visible before the run ends.** Validated conversations are committed in write batches
+(`ORGANIZER_LIVE_SYNC_BATCH_SIZE`, default 50, or earlier when the staged bytes would exceed the per-batch
+limit), so `GET /conversations`, `/projects`, `/stats` and `/imports` (one `running` "ChatGPT live sync" row
+from the first batch) show them while the run continues. The run's single snapshot, plan verification and the
+analysis pipeline come only at the end: inventory can be newer than the latest snapshot for the length of a run
+(or after a crash, until the next run). Refetch inventory when `running.batches_committed` grows, and analysis
+data when the run ends.
+
+**Live progress (`running`).** `LiveSyncStatus.running` describes the active live run, whoever started it (Sync
+now, the scheduler, or `organizer sync` on the host), from local state only: reading it never contacts ChatGPT.
+It is `null` when no run is active, when its heartbeat (`updated_at`) is invalid or more than 120 s old (a run
+that died), or when its job is no longer `running`. It covers listing, details, the final import and
+verification, not the pipeline that follows (follow the job for that). Ids in it are Organizer ids only.
+
 ```jsonc
 // AuthMode
 "bearer_only" | "session_context"
@@ -124,9 +144,28 @@ Refresh the status when a job ends, successfully or not.
   "last_run": null,                 // RunSummary | null: the last attempt
   "retry_at": null,                 // UTC timestamp | null: cooldown end while active
   "last_probe": {"bearer_only": null, "session_context": null},  // Record<AuthMode, ProbeReport | null>
-  "paused": false                   // additional: scheduled runs paused after an auth / access / schema failure
+  "paused": false,                  // additional: scheduled runs paused after an auth / access / schema failure
                                     // (or a listing-level credential_echo) until an explicit Sync now (or
                                     // `organizer sync`)
+  "running": null                   // LiveSyncProgress | null (older servers omit it: treat as null)
+}
+
+// LiveSyncProgress
+{
+  "run_id": "live_123",             // opaque, stable for the run; not a job or import id
+  "job_id": "job_456",              // string | null: null for `organizer sync` (no job)
+  "job_kind": "chatgpt_sync",       // "chatgpt_sync" | "sync" | null (CLI)
+  "started_at": "2026-12-03T10:00:00Z",
+  "updated_at": "2026-12-03T10:03:00Z", // UTC heartbeat (every few seconds, also while waiting to retry)
+  "stage": "fetch",                 // "list" | "fetch" | "import" | "verify"
+  "conversations_seen": 1840,       // distinct ids from accepted listing items (not database rows)
+  "details_total": 250,             // int | null: null while listing, then the exact selected queue size;
+                                    // 0 is a known empty queue, not unknown
+  "details_fetched": 63,            // validated details read, including staged ones not committed yet
+  "conversations_imported": 50,     // details accepted by committed batches (never derived from fetched)
+  "batches_committed": 1,           // committed write batches, including a listing-only or tail batch
+  "requests": 84,                   // wire requests sent, retries and the session exchange included
+  "import_id": "imp_789"            // string | null: null until the first batch commits
 }
 
 // RunSummary
@@ -134,9 +173,11 @@ Refresh the status when a job ends, successfully or not.
   "started_at": "2026-12-03T10:00:00Z", "finished_at": "2026-12-03T10:04:12Z",
   "status": "partial",              // succeeded | partial | failed | busy
   "inventory_complete": false,      // always false until coverage is verified (absence never marks missing)
-  "requests": 212, "conversations_seen": 1840, "details_fetched": 96, "projects_seen": 14,
-  "import_id": "imp_…",             // null when nothing was imported
-  "snapshot_id": "snap_…",          // null when nothing was imported
+  "requests": 212, "conversations_seen": 1840, "details_fetched": 96,
+  "conversations_imported": 96,     // int; null or absent in summaries stored before this field existed
+  "projects_seen": 14,
+  "import_id": "imp_…",             // null when no batch was committed
+  "snapshot_id": "snap_…",          // null when no snapshot was published
   "issue": {"code": "budget_exhausted", "operation": null, "http_status": null}   // or null
 }
 
@@ -173,8 +214,32 @@ Refresh the status when a job ends, successfully or not.
   already skipped before still stop it (`permission_denied` / `upstream_changed`, `operation:
   "get_conversation"`). `operation` is one of the probe operation keys or `null`; `http_status` is `null` when
   no HTTP status applies. No upstream text ever appears.
+- **Stops keep what was read.** An upstream stop (`rate_limited`, `token_expired`, `blocked_cloudflare`,
+  five object failures in a row, …) after validated details commits the staged tail and publishes a partial
+  snapshot: `status: "partial"` with the stop as `issue`, the import and snapshot ids and the real counts, plus
+  the usual pause or cooldown. The stop outranks `credential_echo`, `budget_exhausted` and
+  `coverage_unverified`. `conversations_imported` can be 0 when every fetched copy was older than the stored
+  one. The same stop **before** any validated detail is `failed` with null ids: listing metadata alone is never
+  published, but `requests` and `conversations_seen` still count the pages read. The budget (requests, the
+  fetch deadline, or one detail larger than a batch's byte limit) is a controlled stop that publishes too,
+  including a valid listing-only run.
+- **A local failure is not an upstream stop.** If writing a batch or the final import fails in the database, the
+  run is `failed` / `import_failed`; `import_id` is set when a batch had already committed (that import row is
+  `failed`, its committed rows stay in the inventory), `snapshot_id` is null and nothing is verified. A cooldown
+  or pause from an upstream stop in the same run still applies.
+- **Rate limits.** Within a run, a 429 whose `Retry-After` (seconds or an HTTP-date) is at most 120 s is retried
+  on the same request, at most twice, after `max(server delay, 5 s × 2^retry, the run's spacing)`; the run's
+  request spacing then doubles for the rest of the run. Each retry is a request in `requests` and in the budget.
+  A missing, invalid or longer `Retry-After`, a third 429, or no budget left for the retry stops the run with
+  `rate_limited`. The stored cooldown (`retry_at`) is then at least 15 minutes from the stop (longer when the
+  server asked for longer) and never shortens one already stored. A retried 429 that then succeeds sets no
+  cooldown. The probe never retries.
+- A pipeline failure after a published live import reports `pipeline_failed` in the summary, unless the run had
+  already stopped upstream: that stop stays the `issue` and the pipeline error is in the job's `pipeline` result.
 - `organizer sync` exits `3` when its live sync step ended `failed` (the rest of the sync still ran and the
-  summary is printed), otherwise `0`. `organizer chatgpt-probe` exits `0` when every attempted check passed, `1`
+  summary is printed), otherwise `0` (also for a `partial` run that published). It prints stage changes,
+  committed batches and retry waits while it runs (not every detail), and the summary includes
+  `conversations imported`; `--json` output stays clean. `organizer chatgpt-probe` exits `0` when every attempted check passed, `1`
   when not configured / busy / cooling down / given an invalid mode, `3` when a check failed.
 - `ProbeReport.rows[].ok`: `true` / `false`, or `null` = not attempted (`reason`: `not_used`, `no_sample`,
   `disabled`, `stopped`, `budget_exhausted`). A failed row's `reason` is an issue code or `unsupported` (404).

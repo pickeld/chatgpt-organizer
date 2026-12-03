@@ -122,3 +122,43 @@ If needed, the root equivalent is `backend/.venv/bin/python -m pytest -q`. [pack
 - **Rate/throughput and scale:** 3 s pacing and inline retry waits trade throughput for fewer repeated 429s; the fetch deadline still bounds remote work. Listings/snapshot bookkeeping still scale with inventory size, although detail bodies are bounded. Newest-first may push old work back under constant new activity; comparable committed versions are skipped on later runs and existing deferred ordering remains. The UI can miss a very short transient stage, but committed batches and terminal counts are not lost. Offset-sorted lists may shift as rows arrive.
 - **Parallel ownership:** Backend owns `backend/`, root `tests/`, and root deployment/docs files; frontend owns only `frontend/` including Vitest. They can start independently from §2; no shared files or ordering. Join and validate the cross-track smoke case after both implementations.
 - **Owner only:** Confirm when to resume the presently disabled production ingestion. Recommended first enablement is one watched `organizer sync`, with hourly unattended ingestion restored only after the retained batch and cooldown behavior are confirmed. No unresolved implementation decision blocks either track.
+
+## Changes from the plan
+
+Backend track (Claude, 2026-12-03). The §2 contract is implemented as written; these are the departures and the
+choices the plan left open.
+
+- **This file.** Copied from the crew's plan with its absolute local links rewritten to repo-relative ones; the
+  crew's scratch notes are named in plain text.
+- **Heartbeat.** `running` also ignores a heartbeat more than 120 s *ahead* of the server clock (treated as
+  invalid), not only one older than 120 s.
+- **Busy contenders.** A run refused by the outbound lock keeps the stored `last_run` only while the active run's
+  marker is fresh; with a stale (dead) marker it records its `busy` summary as before. A new run overwrites a dead
+  run's marker at start: it holds the outbound lock, so no other marker can be live.
+- **Unexpected errors.** An unexpected exception after the writer opened (a bug, not a database or upstream
+  failure) marks the `running` import failed before the job fails with the fixed `LiveSyncCrashed` text, whose
+  wording is now "no snapshot was published" (batches may have committed). A `BaseException` (process-death
+  stand-in) leaves the row `running` for recovery, as the plan's crash case describes.
+- **Hard-stop warning.** A partial run that ended on an upstream stop adds the import warning `stopped early
+  (<code>): N selected conversation(s) not fetched yet; what was read is kept`.
+- **Additive fields.** `import.stats.write_batches` (committed batches of the run). `RunSummary.inventory_complete`
+  now comes from the finalized import's `export_complete` (identical while coverage is unverified).
+- **Stages.** Job `stage` uses the same names as `running.stage` (`list`, `fetch`, `import`, `verify`), then the
+  pipeline's stages. Batches commit during `fetch`; `import` is the final listed fallback and snapshot. The
+  frontend needs labels for `list` and `verify`.
+- **Job throttling.** `JobContext.set_stage` makes the *next* progress message bypass the 0.5 s throttle (the
+  stage's first message is never dropped), rather than changing how the throttle window is counted.
+- **CLI.** `run_live_sync` / `run_sync` take an `events` callback (count-only lines: stage changes, committed
+  batches, retry waits) that `organizer sync` prints to stderr; `--json` passes none. The summary table also shows
+  the import id.
+- **Progress bar without live sync.** A scheduled `sync` with live sync disabled gives the inbox 0–40 % and the
+  pipeline 40–100 % (previously 50–100 % with an unused gap).
+- **Queue order.** A listed conversation without an update time (new, missing or stored) joins the unversioned
+  group (never-checked first, then oldest-checked), since it has no time to sort newest first by.
+- **Detail spacing floor** is YAML-only (`live_sync.detail_min_interval_seconds`), as the plan says; there is no
+  environment variable for it.
+- **Retry budget.** A 429 during the listings is retried against the listing share of the request cap (the cap in
+  force for that request); no room for the retry there stops with `rate_limited`.
+- **Not done.** The probe job does not set a `probe` stage (optional in §3.8; the frontend has no label for it).
+- **Frontend plan.** [live-sync-frontend.md](live-sync-frontend.md) got a short "superseded by batching" section
+  instead of in-place rewrites; the prior backend plan's lock and 429 rules are marked superseded in place.

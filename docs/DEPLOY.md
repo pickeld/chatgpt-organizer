@@ -89,11 +89,23 @@ op read op://homelab/chatgpt-organizer/chatgpt_access_token | ssh srv3 'd=/home/
 (the same for `chatgpt_session_cookie`). To revoke, delete the file. A different ChatGPT account needs its own
 data directory: rotating a token is not an account switch.
 
-Non-secret settings, defaults in compose: `ORGANIZER_LIVE_SYNC_ENABLED` (`false`) and
-`ORGANIZER_LIVE_SYNC_AUTH_MODE` (`bearer_only`); only these may be added to the Portainer Env (send the full Env
-list back). `ORGANIZER_LIVE_SYNC_PAGE_SIZE`, `_MIN_INTERVAL_SECONDS`, `_MAX_REQUESTS_PER_RUN` and
-`_INCLUDE_ARCHIVED` keep their defaults unless tuned after the first probe. The write kill switch
-(`ORGANIZER_WEB_ADAPTER_ENABLED: "false"`) and dry-run stay as they are.
+Non-secret settings, defaults in compose: `ORGANIZER_LIVE_SYNC_ENABLED` (`false`),
+`ORGANIZER_LIVE_SYNC_AUTH_MODE` (`bearer_only`) and `ORGANIZER_LIVE_SYNC_BATCH_SIZE` (`50`: validated
+conversations per committed write batch, so a run's conversations appear in the UI as each batch commits);
+only these may be added to the Portainer Env (send the full Env list back). `ORGANIZER_LIVE_SYNC_PAGE_SIZE`,
+`_MIN_INTERVAL_SECONDS` (2 s between listing requests), `_MAX_REQUESTS_PER_RUN` and `_INCLUDE_ARCHIVED` keep
+their defaults unless tuned after the first probe. Detail requests are spaced at least 3 s apart
+(`live_sync.detail_min_interval_seconds` in `config.yaml`; the larger of it and the general interval wins), and a
+run that hits a 429 doubles its spacing. The write kill switch (`ORGANIZER_WEB_ADAPTER_ENABLED: "false"`) and
+dry-run stay as they are.
+
+How a run behaves (useful when watching the first one): listings first (no import lock: an export upload still
+works), then details newest first under the import lock, committed in batches; a CLI `organizer import` or an
+inbox sync in **another process** gets "another import is running" until the run finishes (at most the 900 s
+fetch deadline plus the final write). A 429 with `Retry-After` up to 120 s is waited out and retried (twice at
+most); otherwise the run stops, keeps every committed batch plus the staged tail as a `partial` import, and
+stores a cooldown of at least 15 minutes. The Import card shows the active run's stage and counts, also for a
+run started by the scheduler or `organizer sync`.
 
 Rollout, each step with the owner's approval: deploy with live sync disabled; provision the secret; run the
 connection check from srv3 (`ssh srv3 docker exec chatgpt-organizer organizer chatgpt-probe --auth-mode
@@ -137,7 +149,9 @@ leave it disabled and keep importing exports.
   a cooldown and whether scheduled runs are paused (after `token_expired`, `blocked_cloudflare`,
   `permission_denied`, `upstream_changed` or a listing-level `credential_echo`). Fix the cause (for example rotate
   the secret), then run **Sync now** or `organizer sync` once to resume. `organizer sync` exits 3 when its live
-  step failed. A partial run with `credential_echo` means a chat or project contains the configured credential:
-  it was skipped and not stored; remove it from that chat (and rotate the credential).
+  step failed (0 for a `partial` run that kept what it read) and prints each committed batch and retry wait. A
+  partial run with `credential_echo` means a chat or project contains the configured credential: it was skipped
+  and not stored; remove it from that chat (and rotate the credential). After a crash mid-run, the committed
+  batches stay in the inventory and the next run (or a server restart) marks the unfinished import failed.
 - Rollback of a bad image: re-tag `:deploy` to an older `:sha-<SHA>` (`docker buildx imagetools create`) and
   "Pull and redeploy" in Portainer.
