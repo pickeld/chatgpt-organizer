@@ -90,9 +90,10 @@ op read op://homelab/chatgpt-organizer/chatgpt_access_token | ssh srv3 'd=/home/
 data directory: rotating a token is not an account switch.
 
 Non-secret settings, defaults in compose: `ORGANIZER_LIVE_SYNC_ENABLED` (`false`),
-`ORGANIZER_LIVE_SYNC_AUTH_MODE` (`bearer_only`) and `ORGANIZER_LIVE_SYNC_BATCH_SIZE` (`50`: validated
-conversations per committed write batch, so a run's conversations appear in the UI as each batch commits);
-only these may be added to the Portainer Env (send the full Env list back). `ORGANIZER_LIVE_SYNC_PAGE_SIZE`,
+`ORGANIZER_LIVE_SYNC_AUTH_MODE` (`bearer_only`), `ORGANIZER_LIVE_SYNC_BATCH_SIZE` (`50`: validated
+conversations per committed write batch, so a run's conversations appear in the UI as each batch commits) and
+`ORGANIZER_SYNC_CATCH_UP` (`true`: catch-up runs, below); only these may be added to the Portainer Env (send the
+full Env list back). `ORGANIZER_LIVE_SYNC_PAGE_SIZE`,
 `_MIN_INTERVAL_SECONDS` (2 s between listing requests), `_MAX_REQUESTS_PER_RUN` and `_INCLUDE_ARCHIVED` keep
 their defaults unless tuned after the first probe. Detail requests are spaced at least 3 s apart
 (`live_sync.detail_min_interval_seconds` in `config.yaml`; the larger of it and the general interval wins), and a
@@ -108,6 +109,29 @@ fetch deadline plus the final write). A 429 with `Retry-After` up to 120 s is wa
 most); otherwise the run stops, keeps every committed batch plus the staged tail as a `partial` import, and
 stores a cooldown of at least 15 minutes. The Import card shows the active run's stage and counts, also for a
 run started by the scheduler or `organizer sync`.
+
+**Catch-up runs.** When a live run stops with work left over (a 429, also one during the listings; the request or
+time budget; or a landed run that still has selected conversations not fetched), the scheduler arms one extra
+run instead of waiting for the next hourly tick. It starts at `max(cooldown end, now, last run end + 5 min)` plus
+30–120 s of jitter, and only when that is earlier than the next hourly tick allowed to send live requests. The
+hourly grid never moves; a tick during a cooldown still imports the inbox but sends nothing to ChatGPT, and an
+automatic live step within 5 minutes of the previous one is skipped (`min_gap`). Never chained: `busy`,
+`not_configured`, `credential_echo`, a pause (`token_expired`, `blocked_cloudflare`, `permission_denied`,
+`upstream_changed`), `import_failed`, `pipeline_failed` (also behind a kept 429), or `coverage_unverified` alone.
+Limits: no catch-up once 48 sync jobs (hourly, manual and catch-up) started in the last 24 hours; a run that
+fetched fewer than 5 conversations still gets one normal retry, then the next ones wait 15, then 30 more
+minutes, then only the hourly schedule runs until a run makes healthy progress. Defaults live in `config.yaml`
+(`organizer.sync.catch_up_*`). Status shows the next automatic live attempt and the backlog
+(`live_sync.next_run`, `live_sync.backlog`). The one-shot is rebuilt from the database on every start: a restart
+before the cooldown ends keeps the same start time; after it, the run comes soon after the restart (or the first
+tick, one minute after start, does the work). A CLI `organizer sync` in another process is picked up after the
+server's next sync job. **Kill switch:** `ORGANIZER_SYNC_CATCH_UP=false` in the stack Env restores hourly-only live
+sync (no catch-up, no min-gap); it takes effect on the next deploy or restart.
+
+The import lock can be held longer than before: the details phase now ends only after the batches already
+committed have been classified for the live preview, so a CLI `organizer import` or an inbox sync in another
+process may be refused for that extra local time, after the 900 s fetch deadline. No transaction spans that work,
+and no ChatGPT request is made during it.
 
 Rollout, each step with the owner's approval: deploy with live sync disabled; provision the secret; run the
 connection check from srv3 (`ssh srv3 docker exec chatgpt-organizer organizer chatgpt-probe --auth-mode
@@ -147,7 +171,8 @@ leave it disabled and keep importing exports.
 - CLI inside the container: `ssh srv3 docker exec chatgpt-organizer organizer audit`.
 - New export: upload it in the UI (Import), or copy the zip to `/home/pickeld/docker/chatgpt-organizer/data/inbox/`
   and the scheduled sync imports it.
-- Live sync (when enabled): the hourly sync runs it after the inbox; `organizer status` shows the last run,
+- Live sync (when enabled): the hourly sync runs it after the inbox, plus a catch-up run after a run that left
+  work over (above); `organizer status` shows the last run,
   a cooldown and whether scheduled runs are paused (after `token_expired`, `blocked_cloudflare`,
   `permission_denied`, `upstream_changed` or a listing-level `credential_echo`). Fix the cause (for example rotate
   the secret), then run **Sync now** or `organizer sync` once to resume. `organizer sync` exits 3 when its live

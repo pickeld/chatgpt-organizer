@@ -276,3 +276,50 @@ cd frontend && npm ci && npm run lint && npm run typecheck && npm test && npm ru
 - Compare provisional with final changes in Review, and check that reviewed, unchanged chats do not reopen.
 - This rollout does not resolve encryption at rest or secure erasure.
 - No implementation decision blocks the three branches.
+
+## Changes from the plan
+
+Piece B (branch `feat/live-catch-up-b`), as built:
+
+- **A new module.** The eligibility rules, timing, the backoff row and the status projection live in
+  `backend/organizer/scheduler/catch_up.py`. `scheduler/jobs.py` only arms, dispatches and reconciles, and both
+  status routes call `catch_up.with_schedule`. The module reads `chatgpt_live` through `chatgpt_sync.load_state`
+  and never writes it.
+- **Attempt identity.** `RunSummary` has no run id, so an attempt is identified by its summary's `started_at`.
+  That value survives `mark_pipeline_failed`.
+- **Jitter is deterministic.** It is 30–120 s, derived from a hash of the attempt identity rather than drawn at
+  random. Reconciling the same attempt again, including after a restart, gives the same start time. Tests inject a
+  fixed jitter.
+- **Due check.** When the one-shot fires, and again when its queued job starts, it runs only if
+  `max(retry_at, last_finished + min_gap) + backoff <= now`. The full formula, which adds `now` and the jitter, is
+  only used when arming the job. A catch-up job that is no longer due when it starts records
+  `{"skipped": "catch_up_not_due"}` and sends nothing. It still counts as a started `sync` job for the daily cap.
+- **Streak rules.**
+  - The streak grows only for a low-progress attempt that has a trigger.
+  - It resets on healthy progress, and also on an attempt that leaves nothing to catch up on (no trigger and no
+    veto).
+  - A vetoed attempt leaves it unchanged.
+  - Attempts that sent no request (a cooldown or credential refusal) and `busy` attempts are not counted.
+  - The steps are fixed constants (`BACKOFF_SECONDS = 0, 15 min, 30 min`; a longer streak falls back to hourly),
+    not config knobs.
+- **Local-failure suppression.** If a job body raises, or returns a pipeline error behind a kept import, and its
+  live attempt started after the job did, that attempt is stored as `suppressed` in the `chatgpt_catch_up` row and
+  never chains. This covers any local exception, not only a pipeline error.
+- **The min-gap follows the kill switch.** The automatic min-gap in `discovery/sync.py`, and in the
+  "first eligible tick" calculation, applies only while `sync.catch_up_enabled` is on. So
+  `ORGANIZER_SYNC_CATCH_UP=false` restores today's behavior exactly. The gap is measured from
+  `last_run.finished_at`. A skipped live step reports `live_sync: {"skipped": "min_gap"}`.
+- **Status.**
+  - `live_sync.next_run` reflects the armed one-shot only when its time is at or after the cooldown and min-gap
+    floor. Otherwise it shows the first eligible interval tick.
+  - A GET does not re-evaluate the cap or the backoff. Every sync job reconciles the one-shot, so the armed job is
+    current.
+  - `SchedulerStatus`, like every `Out` model, has `extra="allow"`, so `next_run_reason` passes through without a
+    `schemas.py` change. `/api/status` defaults it to `null` when there is no scheduler.
+- **CLI runs.** An `organizer sync` in another process is noticed at the server's next reconcile, which happens
+  after its next sync job. There is no file watcher.
+- **A shared test edited.** `tests/test_service_chatgpt_sync.py::test_api_status_contract` pins the exact
+  `LiveSyncStatus` key set. B adds `next_run` and `backlog` to it. Expect a one-line conflict with A's
+  `classification_revision` when the branches are joined.
+- **DEPLOY.md and the import-lock hold.** The note about the longer import-lock hold describes A's drain behavior.
+  Check its wording when the branches are joined.
