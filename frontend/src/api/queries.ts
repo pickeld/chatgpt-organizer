@@ -96,10 +96,17 @@ const INVENTORY_KEYS = [qk.stats, qk.projects, qk.imports, qk.status, ["conversa
 const VERIFICATION_KEYS = [["plans"], ["operations"], ["audit"]] as const;
 /** Derived by the pipeline, which runs once after the live step. */
 const ANALYSIS_KEYS = [qk.review, qk.names, qk.overlaps] as const;
+/** Everything that shows a classification result: prefixes cover every list page, conversation, project and search term. */
+const CLASSIFICATION_KEYS = [qk.review, ["conversation"], ["conversations"], qk.projects, ["search"], qk.stats] as const;
 
 /** After a live batch commits: inventory only, no analysis. */
 export function refreshAfterLiveBatch(qc: QueryClient) {
   invalidate(qc, INVENTORY_KEYS, KEEP_IN_FLIGHT);
+}
+
+/** After classification published results (provisional previews mid-run, or the final pass), whoever ran it. */
+export function refreshAfterClassification(qc: QueryClient) {
+  invalidate(qc, CLASSIFICATION_KEYS, KEEP_IN_FLIGHT);
 }
 
 /** After the live step ends (final snapshot and verification), whoever ran it, CLI included. */
@@ -127,9 +134,11 @@ const lastRunKey = (s: LiveSyncStatus) => (s.last_run ? `${s.last_run.started_at
 
 /**
  * Mounted once in the app shell: polls the live sync status for every page, refreshes the inventory once per new
- * committed batch (keyed on run id and batch count, never on heartbeats or per-detail counts), refreshes inventory and
- * verification when a run ends (marker cleared or replaced, or a changed `last_run` for a run too short to see), and
- * follows a job-backed run to its end so analysis refreshes even if nobody stays on the Import page.
+ * committed batch (keyed on run id and batch count, never on heartbeats or per-detail counts), refreshes every view of
+ * a classification when the classification revision changes (previews mid-run, and the final pass of any run, CLI
+ * included), refreshes inventory and verification when a run ends (marker cleared or replaced, or a changed
+ * `last_run` for a run too short to see), and follows a job-backed run to its end so analysis refreshes even if
+ * nobody stays on the Import page.
  */
 export function useLiveSyncWatch() {
   const status = useLiveSyncStatus();
@@ -139,6 +148,17 @@ export function useLiveSyncWatch() {
   const runId = running?.run_id ?? null;
   const batches = running?.batches_committed ?? 0;
   const runKey = data ? lastRunKey(data) : null;
+  // `undefined` before the first status and from older servers, which never change it.
+  const revision = data?.classification_revision;
+
+  const seenRevision = useRef<{ value: string | null } | null>(null);
+  useEffect(() => {
+    if (revision === undefined) return;
+    const prev = seenRevision.current;
+    seenRevision.current = { value: revision };
+    // The first value is the baseline the pages just loaded with.
+    if (prev && prev.value !== revision) refreshAfterClassification(qc);
+  }, [revision, qc]);
 
   const seenBatch = useRef<{ runId: string | null; batches: number }>({ runId: null, batches: 0 });
   useEffect(() => {
