@@ -17,17 +17,18 @@ import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
 import { useApi } from "@/api/context";
-import { errorMessage } from "@/api/errors";
+import { errorMessage, isApiError } from "@/api/errors";
 import { qk, useReviewQueue } from "@/api/queries";
 import type { Candidate, ReviewItem, ReviewRequest } from "@/api/types";
 import { NO_MATCH } from "@/api/types";
-import { DecisionBadge, LanguageBadge, VerificationBadge } from "@/components/badges";
+import { DecisionBadge, LanguageBadge, ProvisionalBadge, VerificationBadge } from "@/components/badges";
 import { CandidatesList, Contradictions, EvidenceList } from "@/components/classification";
 import { ConfidenceBar } from "@/components/ConfidenceBar";
 import { PageHeader } from "@/components/PageHeader";
 import { ProjectName } from "@/components/ProjectName";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/states";
 import { Text } from "@/components/Text";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -48,9 +49,18 @@ const SHORTCUTS: Array<[keys: string[], action: string]> = [
 ];
 
 interface Pending {
+  /** The item as shown when the decision was made; the queue may be refreshed while the decision waits for Undo. */
   item: ReviewItem;
   req: ReviewRequest;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+const SUGGESTION_CHANGED = "The suggestion changed while you were deciding. Check the new one before deciding again.";
+
+/** The request as sent: it names the result the reviewer saw, so the server refuses (409) one replaced meanwhile. */
+function submitted(p: Pending): ReviewRequest {
+  const id = p.item.result.id;
+  return id ? { ...p.req, result_id: id } : p.req;
 }
 
 function describe(req: ReviewRequest, item: ReviewItem): string {
@@ -126,6 +136,7 @@ function QueueList({ items, selectedId, onSelect }: { items: ReviewItem[]; selec
             >
               <div className="flex items-center gap-2">
                 <Text value={it.conversation.title} fallback="Untitled" lines={1} className="min-w-0 flex-1 text-sm font-medium" />
+                <ProvisionalBadge provisional={it.result.provisional} />
                 <LanguageBadge language={it.conversation.language} />
               </div>
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -145,15 +156,24 @@ function ReviewDetail({
   item,
   onDecide,
   pendingChoice,
+  changed = false,
 }: {
   item: ReviewItem;
   onDecide: (req: ReviewRequest) => void;
   pendingChoice?: string | null;
+  /** A decision on this conversation was refused because its suggestion was replaced. */
+  changed?: boolean;
 }) {
   const r = item.result;
   const conf = resultConfidence(r);
   return (
     <div className="space-y-5">
+      {changed && (
+        <Alert variant="warning" data-testid="review-changed">
+          <RefreshCw />
+          <AlertDescription>{SUGGESTION_CHANGED}</AlertDescription>
+        </Alert>
+      )}
       <div className="space-y-2">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <h2 className="min-w-0 text-lg font-semibold">
@@ -161,7 +181,8 @@ function ReviewDetail({
               <Text value={item.conversation.title} fallback="Untitled" />
             </Link>
           </h2>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ProvisionalBadge provisional={r.provisional} />
             <DecisionBadge decision={r.decision} />
             <VerificationBadge status={r.verification_status} />
           </div>
@@ -233,6 +254,8 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [savedCount, setSavedCount] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
+  /** Conversations whose decision was refused because the suggestion was replaced, until decided again. */
+  const [changed, setChanged] = useState<Set<string>>(() => new Set());
   const pendingRef = useRef<Pending | null>(null);
   const detailRef = useRef<HTMLDivElement>(null);
 
@@ -249,8 +272,9 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
         pendingRef.current = null;
         setPendingId(null);
       }
+      const id = p.item.conversation.id;
       api
-        .submitReview(p.item.conversation.id, p.req)
+        .submitReview(id, submitted(p))
         .then(() => {
           setSavedCount((n) => n + 1);
           void qc.invalidateQueries({ queryKey: qk.stats });
@@ -260,9 +284,16 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
         .catch((e: unknown) => {
           setDecided((d) => {
             const n = new Set(d);
-            n.delete(p.item.conversation.id);
+            n.delete(id);
             return n;
           });
+          if (isApiError(e) && e.status === 409) {
+            // Nothing was saved: reload the queue so the item comes back with the suggestion that replaced it.
+            setChanged((s) => new Set(s).add(id));
+            void qc.invalidateQueries({ queryKey: qk.review });
+            toast.warning("The suggestion changed", { description: SUGGESTION_CHANGED });
+            return;
+          }
           toast.error("Could not save the decision", { description: errorMessage(e) });
         });
     },
@@ -319,6 +350,12 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
     const item = current;
     const next = visible[currentIdx + 1] ?? visible[currentIdx - 1] ?? null;
     setDecided((d) => new Set(d).add(item.conversation.id));
+    setChanged((s) => {
+      if (!s.has(item.conversation.id)) return s;
+      const n = new Set(s);
+      n.delete(item.conversation.id);
+      return n;
+    });
     setSelectedId(next?.conversation.id ?? null);
     const p: Pending = { item, req, timer: null };
     if (undoWindowMs <= 0) {
@@ -456,7 +493,7 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
               </div>
             </div>
             <div ref={detailRef} className="flex-1 p-4 sm:p-5 lg:max-h-[calc(100dvh-20rem)] lg:overflow-y-auto lg:scrollbar-thin" data-testid="review-detail">
-              <ReviewDetail item={current} onDecide={decide} />
+              <ReviewDetail item={current} onDecide={decide} changed={changed.has(current.conversation.id)} />
             </div>
             <div className="sticky bottom-0 z-10 flex gap-2 rounded-b-xl border-t bg-card p-3">
               <Button onClick={accept} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="Enter a">
