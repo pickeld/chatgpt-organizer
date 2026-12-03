@@ -111,10 +111,27 @@ class RunSummary(Out):
     requests: int
     conversations_seen: int
     details_fetched: int
+    conversations_imported: int | None = None  # absent from summaries stored before batching
     projects_seen: int
     import_id: str | None
     snapshot_id: str | None
     issue: LiveSyncIssue | None
+
+
+class LiveSyncProgress(Out):
+    run_id: str
+    job_id: str | None
+    job_kind: Literal["chatgpt_sync", "sync"] | None
+    started_at: str
+    updated_at: str
+    stage: Literal["list", "fetch", "import", "verify"]
+    conversations_seen: int
+    details_total: int | None
+    details_fetched: int
+    conversations_imported: int
+    batches_committed: int
+    requests: int
+    import_id: str | None
 
 
 class ProbeRow(Out):
@@ -140,6 +157,7 @@ class LiveSyncStatus(Out):
     last_run: RunSummary | None
     retry_at: str | None
     last_probe: dict[AuthMode, ProbeReport | None]
+    running: LiveSyncProgress | None = None
 
 
 class ChatGPTSyncIn(In):

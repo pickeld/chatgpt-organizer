@@ -139,6 +139,40 @@ export interface RunSummary {
   import_id: string | null;
   snapshot_id: string | null;
   issue: LiveSyncIssue | null;
+  /** Detail rows the writer accepted in committed batches (optional: older summaries omit it or send null). */
+  conversations_imported?: number | null;
+}
+
+/** Step of an active live run; the local pipeline after it is reported by the job, not here. */
+export type LiveSyncStage = "list" | "fetch" | "import" | "verify";
+
+/**
+ * The live read/import/verification step in progress, whoever started it (Sync now, the scheduler or the CLI).
+ * Counts only; never titles, chat ids or upstream text.
+ */
+export interface LiveSyncProgress {
+  /** Opaque run id; not a job or import id. */
+  run_id: string;
+  /** `null` for a CLI run. */
+  job_id: string | null;
+  job_kind: "chatgpt_sync" | "sync" | null;
+  started_at: string;
+  /** UTC heartbeat. */
+  updated_at: string;
+  stage: LiveSyncStage;
+  /** Distinct ids from accepted listing items. */
+  conversations_seen: number;
+  /** `null` while listing (unknown); `0` is a known empty queue. */
+  details_total: number | null;
+  /** Validated details, including staged ones not committed yet. */
+  details_fetched: number;
+  /** Detail rows in committed batches. */
+  conversations_imported: number;
+  /** Increments once per committed write batch. */
+  batches_committed: number;
+  requests: number;
+  /** `null` until the first batch commits. */
+  import_id: string | null;
 }
 
 export interface ProbeRow {
@@ -171,6 +205,8 @@ export interface LiveSyncStatus {
   last_probe: Record<AuthMode, ProbeReport | null>;
   /** Scheduled runs are paused after an auth / access / schema failure until an explicit Sync now (optional: older servers omit it). */
   paused?: boolean;
+  /** The live run in progress, or `null` when none is (optional: older servers omit it). */
+  running?: LiveSyncProgress | null;
 }
 
 /** `GET /api/jobs/{id}` result of a `chatgpt_sync` job. */

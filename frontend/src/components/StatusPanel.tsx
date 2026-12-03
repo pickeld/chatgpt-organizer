@@ -2,11 +2,12 @@ import { Bot, CalendarClock, CloudDownload, Database, Gauge, PenTool, Upload } f
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 
+import { useLiveSyncStatus } from "@/api/queries";
 import type { LiveSyncStatus, Status } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
-import { issueHint, issueLabel, liveSyncBadge } from "@/lib/liveSync";
+import { issueHint, issueLabel, liveProgressText, liveRunLabel, liveSyncBadge } from "@/lib/liveSync";
 
 function Row({ icon, title, children, badge }: { icon: ReactNode; title: string; children: ReactNode; badge?: ReactNode }) {
   return (
@@ -27,17 +28,25 @@ function Row({ icon, title, children, badge }: { icon: ReactNode; title: string;
 
 const yes = (b: boolean, on = "on", off = "off") => (b ? on : off);
 
-function LiveSyncRow({ live }: { live: LiveSyncStatus | undefined }) {
+/** The shell's 2 s live sync query when it has data (no extra request), else the 60 s /api/status copy. */
+function LiveSyncRow({ fallback }: { fallback: LiveSyncStatus | undefined }) {
+  const polled = useLiveSyncStatus().data;
+  const live = polled ?? fallback;
   if (!live) return null;
   const badge = liveSyncBadge(live);
   const run = live.last_run;
   return (
     <Row icon={<CloudDownload />} title="Live sync" badge={<Badge variant={badge.variant}>{badge.label}</Badge>}>
+      {live.running && (
+        <p className="text-foreground" data-testid="status-live-running">
+          {liveRunLabel(live.running)} running now · {liveProgressText(live.running)}
+        </p>
+      )}
       {!live.enabled ? (
         <p>Read-only ChatGPT reader is off; imports come from export uploads only.</p>
       ) : run ? (
         <p title={fmtDateTime(run.started_at)}>
-          Last attempt {fmtRelative(run.started_at)} · {fmtCount(run.conversations_seen)} conversations seen ·{" "}
+          {live.running ? "Previous attempt" : "Last attempt"} {fmtRelative(run.started_at)} · {fmtCount(run.conversations_seen)} conversations seen ·{" "}
           {run.inventory_complete ? "complete inventory" : "partial inventory"}
         </p>
       ) : (
@@ -55,7 +64,7 @@ function LiveSyncRow({ live }: { live: LiveSyncStatus | undefined }) {
   );
 }
 
-/** System status: LLM, embeddings, calibration gate, write adapter, scheduler, live sync, last import (from /api/status). */
+/** System status: LLM, embeddings, calibration gate, write adapter, scheduler, live sync, last import (from /api/status; the live sync row prefers the live sync status the shell polls). */
 export function StatusPanel({ status }: { status: Status }) {
   const { llm, embeddings, calibration_gate: gate, write_adapter: wa, scheduler, last_import } = status;
   return (
@@ -125,7 +134,7 @@ export function StatusPanel({ status }: { status: Status }) {
           {scheduler.last_run?.status ? ` · ${scheduler.last_run.status}` : ""}
         </p>
       </Row>
-      <LiveSyncRow live={status.live_sync} />
+      <LiveSyncRow fallback={status.live_sync} />
       <Row icon={<Upload />} title="Last import">
         {last_import ? (
           <p title={fmtDateTime(last_import.imported_at)}>

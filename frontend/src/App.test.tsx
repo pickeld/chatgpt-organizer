@@ -1,8 +1,11 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import type { QueryClient } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { ApiError } from "@/api/errors";
 import { createMockApi } from "@/api/mock";
+import { qk } from "@/api/queries";
+import type { LiveSyncProgress, LiveSyncStatus, RunSummary } from "@/api/types";
 import { renderApp } from "@/test/render";
 
 describe("auth", () => {
@@ -23,8 +26,9 @@ describe("auth", () => {
     await user.clear(screen.getByLabelText("Password"));
     await user.type(screen.getByLabelText("Password"), "correct horse");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
-  });
+    // The Overview page is lazy-loaded; under a parallel test run its first import can take over a second.
+    expect(await screen.findByRole("heading", { name: "Overview" }, { timeout: 5000 })).toBeInTheDocument();
+  }, 15_000); // above the inner 5 s wait, which the default 5 s test timeout would cut short
 
   it("shows a retryable error (not the login page) when the backend is down", async () => {
     const api = createMockApi();
@@ -71,6 +75,171 @@ describe("overview", () => {
     expect(badge).toHaveTextContent("LIVE");
     expect(screen.getByText(/LIVE — eligible operations/)).toBeInTheDocument();
     expect(screen.queryByText("Offline heuristic mode", { selector: "p" })).not.toBeInTheDocument();
+  });
+});
+
+describe("live sync, away from the Import page", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** Re-read the status, then let the query's (setTimeout 0) notification render and run the shell's effects. */
+  const reread = async (queryClient: QueryClient) => {
+    await act(() => queryClient.refetchQueries({ queryKey: qk.liveSync }));
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+  };
+
+  const progress = (over: Partial<LiveSyncProgress>): LiveSyncProgress => ({
+    run_id: "live-ext",
+    job_id: "job-ext",
+    job_kind: "sync",
+    started_at: "2026-12-03T10:00:00Z",
+    updated_at: "2026-12-03T10:00:05Z",
+    stage: "fetch",
+    conversations_seen: 30,
+    details_total: 8,
+    details_fetched: 2,
+    conversations_imported: 0,
+    batches_committed: 0,
+    requests: 11,
+    import_id: null,
+    ...over,
+  });
+  const keyCalls = (spy: { mock: { calls: unknown[][] } }, key: readonly unknown[]) =>
+    spy.mock.calls.filter(([f]) => JSON.stringify((f as { queryKey?: unknown } | undefined)?.queryKey) === JSON.stringify(key)).length;
+
+  it("refreshes the inventory once per committed batch, never on heartbeats, and analysis when the run's job ends (failed too)", async () => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    let current: LiveSyncStatus = { ...base, running: progress({}) };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(current));
+    const getJob = vi.spyOn(api, "getJob").mockResolvedValue({
+      id: "job-ext", kind: "sync", status: "failed", stage: "analyze", progress: 0.8, message: null, created_at: "2026-12-03T10:00:00Z",
+      started_at: "2026-12-03T10:00:00Z", finished_at: "2026-12-03T10:02:00Z", error: "Pipeline failed", result: null,
+    });
+    const { queryClient } = renderApp("/conversations", { api });
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    const step = async (next: LiveSyncStatus) => {
+      current = next;
+      await reread(queryClient);
+    };
+    const batches = () => keyCalls(inv, ["conversations"]);
+
+    await step({ ...current, running: progress({ batches_committed: 1, conversations_imported: 3, details_fetched: 3, import_id: "imp-9" }) });
+    expect(batches()).toBe(1);
+    expect(keyCalls(inv, qk.stats)).toBe(1);
+    expect(keyCalls(inv, qk.imports)).toBe(1);
+    // A heartbeat and more fetched details without a new batch refresh nothing.
+    await step({ ...current, running: progress({ batches_committed: 1, conversations_imported: 3, details_fetched: 5, updated_at: "2026-12-03T10:00:09Z", import_id: "imp-9" }) });
+    expect(batches()).toBe(1);
+    await step({ ...current, running: progress({ batches_committed: 2, conversations_imported: 6, details_fetched: 6, import_id: "imp-9" }) });
+    expect(batches()).toBe(2);
+    expect(keyCalls(inv, qk.review)).toBe(0); // no analysis per batch
+    expect(keyCalls(inv, ["plans"])).toBe(0);
+    expect(getJob).not.toHaveBeenCalled(); // the job is followed only once the live step is over
+
+    const lastRun: RunSummary = {
+      started_at: "2026-12-03T10:00:00Z", finished_at: "2026-12-03T10:01:00Z", status: "partial", inventory_complete: false, requests: 19,
+      conversations_seen: 30, details_fetched: 8, projects_seen: 7, import_id: "imp-9", snapshot_id: "snap-9", issue: null, conversations_imported: 8,
+    };
+    // The run ends (final inventory and verification), then its job, found failed, refreshes analysis as well.
+    await step({ ...current, running: null, last_run: lastRun });
+    await waitFor(() => expect(getJob).toHaveBeenCalledWith("job-ext"));
+    await waitFor(() => expect(keyCalls(inv, qk.review)).toBe(1));
+    expect(keyCalls(inv, qk.overlaps)).toBe(1);
+    expect(keyCalls(inv, ["plans"])).toBe(2);
+    expect(batches()).toBe(4);
+    // Later reads of the same finished state refresh nothing more.
+    await step(current);
+    expect(batches()).toBe(4);
+    expect(keyCalls(inv, qk.review)).toBe(1);
+    // The finished job is dropped: a later CLI run's end does not read it again.
+    const jobReads = getJob.mock.calls.length;
+    await step({ ...current, running: progress({ run_id: "live-cli", job_id: null, job_kind: null }) });
+    await step({ ...current, running: null, last_run: { ...lastRun, started_at: "2026-12-03T10:05:00Z" } });
+    expect(batches()).toBe(5);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(getJob).toHaveBeenCalledTimes(jobReads);
+  });
+
+  it("refreshes once when a run is replaced by another, then on the new run's first batch", async () => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    const cli = { job_id: null, job_kind: null } as const;
+    let current: LiveSyncStatus = { ...base, running: progress({ ...cli, run_id: "live-a", batches_committed: 2, conversations_imported: 6 }) };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(current));
+    const { queryClient } = renderApp("/conversations", { api });
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    await reread(queryClient);
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    const step = async (next: LiveSyncStatus) => {
+      current = next;
+      await reread(queryClient);
+    };
+
+    // A's marker is replaced by B's (A's summary lands in the same read): one end-of-run refresh, B's 0 batches none.
+    const aSummary: RunSummary = {
+      started_at: "2026-12-03T10:00:00Z", finished_at: "2026-12-03T10:01:00Z", status: "partial", inventory_complete: false, requests: 19,
+      conversations_seen: 30, details_fetched: 8, projects_seen: 7, import_id: "imp-a", snapshot_id: "snap-a", issue: null, conversations_imported: 8,
+    };
+    await step({ ...current, last_run: aSummary, running: progress({ ...cli, run_id: "live-b", stage: "list", details_total: null, details_fetched: 0 }) });
+    expect(keyCalls(inv, ["conversations"])).toBe(1);
+    expect(keyCalls(inv, ["plans"])).toBe(1);
+    // B's first batch counts from zero again, even though A had already committed two.
+    await step({ ...current, running: progress({ ...cli, run_id: "live-b", batches_committed: 1, conversations_imported: 3, details_fetched: 3 }) });
+    expect(keyCalls(inv, ["conversations"])).toBe(2);
+    expect(keyCalls(inv, ["plans"])).toBe(1);
+  });
+
+  // Counting requests cannot show a second poller: TanStack re-arms every observer's interval on each query update,
+  // so duplicate intervals line up and their fetches dedupe. The observers' own intervals are what to check.
+  it.each([
+    ["/import", "live-sync-run"],
+    ["/", "status-live-running"],
+  ])("polls the live sync status from the shell alone on %s", async (path, testId) => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    const running: LiveSyncStatus = { ...base, running: progress({ job_id: null, job_kind: null }) };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(running));
+    const { queryClient } = renderApp(path, { api });
+    expect(await screen.findByTestId(testId)).toHaveTextContent("Command-line sync");
+    const observers = queryClient.getQueryCache().find({ queryKey: qk.liveSync })?.observers ?? [];
+    expect(observers.length).toBeGreaterThan(1); // the shell and the page both read it
+    const polling = observers.filter((o) => o.options.refetchInterval !== false && o.options.refetchInterval !== undefined);
+    expect(polling).toHaveLength(1);
+    const interval = polling[0]?.options.refetchInterval;
+    const query = queryClient.getQueryCache().find({ queryKey: qk.liveSync });
+    expect(typeof interval === "function" && query ? interval(query as never) : interval).toBe(2000);
+  });
+
+  it("shows a scheduled run's batches on Overview before it ends", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.parse("2026-12-03T10:00:00Z");
+    vi.setSystemTime(t0);
+    const api = createMockApi({ liveSync: "running_scheduled", jobDurationMs: 10_000 });
+    const before = (await api.stats()).conversations_total;
+    const { queryClient } = renderApp("/", { api });
+    await waitFor(() => expect(screen.getByTestId("stat-Conversations")).toHaveTextContent(String(before)));
+    expect(await screen.findByTestId("status-live-running")).toHaveTextContent("Scheduled sync running now · Listing conversations");
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    const statusReads = vi.spyOn(api, "status");
+
+    vi.setSystemTime(t0 + 1800); // between batches: 2 details fetched, nothing committed, so /api/status is not re-read
+    await reread(queryClient);
+    await waitFor(() => expect(screen.getByTestId("status-live-running")).toHaveTextContent("Reading from ChatGPT · 2 of 8 details fetched · 0 imported"));
+    expect(statusReads).not.toHaveBeenCalled();
+    const row = (await screen.findByText("Live sync", { selector: "p" })).closest("div.flex.gap-3") as HTMLElement;
+    expect(within(row).getByText("Running")).toBeInTheDocument();
+
+    vi.setSystemTime(t0 + 2300); // first batch of 3 new conversations committed
+    await reread(queryClient);
+    await waitFor(() => expect(screen.getByTestId("stat-Conversations")).toHaveTextContent(String(before + 3)));
+    await waitFor(() => expect(screen.getByTestId("status-live-running")).toHaveTextContent("3 of 8 details fetched · 3 imported"));
+
+    vi.setSystemTime(t0 + 8001); // live step and pipeline both over
+    await reread(queryClient);
+    await waitFor(() => expect(keyCalls(inv, qk.review)).toBe(1));
+    await waitFor(() => expect(screen.getByTestId("stat-Conversations")).toHaveTextContent(String(before + 5)));
+    await waitFor(() => expect(screen.queryByTestId("status-live-running")).not.toBeInTheDocument());
   });
 });
 

@@ -18,8 +18,10 @@ npm run typecheck && npm run lint && npm test
 
 `ORGANIZER_BACKEND_URL` overrides the proxy target. In mock mode any username/password signs in (except the
 password `wrong`, which shows the 401 error state), and `?mock_live_sync=<state>` previews a live sync state:
-`off`, `off_configured`, `never_run`, `succeeded`, `partial` (default), `token_expired`, `blocked_cloudflare` or
-`rate_limited`.
+`off`, `off_configured`, `never_run`, `succeeded`, `partial` (default), `token_expired`, `blocked_cloudflare`,
+`rate_limited`, `rate_limited_partial` (stopped on a 429 after batches landed), `running_scheduled` (an hourly sync is
+already importing batches) or `running_cli` (an `organizer sync` from the command line is, with no job). A mock sync
+imports 8 conversation details in batches of 3, so new conversations appear in the lists before the run ends.
 
 ## Layout
 

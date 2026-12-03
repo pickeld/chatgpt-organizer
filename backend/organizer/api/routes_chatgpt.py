@@ -54,7 +54,8 @@ async def sync(request: Request, _body: ChatGPTSyncIn = Body(default_factory=Cha
     app_state = request.app.state
 
     def job(ctx: JobContext) -> dict[str, Any]:
-        return mod.run_live_ingest(db, app_state.settings, actor=actor, progress=ctx.progress)
+        return mod.run_live_ingest(db, app_state.settings, actor=actor, progress=ctx.progress, on_stage=ctx.set_stage,
+                                   job_id=ctx.job_id, job_kind="chatgpt_sync")
 
     return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_sync", job, dedupe=True)}
 
