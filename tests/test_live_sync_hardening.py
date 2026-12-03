@@ -38,6 +38,7 @@ from test_live_sync_batching import (
     _newest_first,
     detail_requests,
     kw,
+    read_other,
     run,
     synthetic,
 )
@@ -510,6 +511,39 @@ def test_the_marker_ttl_follows_the_run_and_is_bounded(db, live):
     assert running(WALL + 121) is None
 
 
+def test_the_heartbeat_stays_fresh_through_a_long_retry_wait(db, live):
+    fake = FakeChatGPT()
+    clock = FakeClock()
+    wall = lambda: WALL + clock.now - 1000.0
+    seen: dict = {}
+    events: list[str] = []
+
+    def hook(op, _req):
+        if op == "get_conversation":
+            if detail_requests(fake) == 2:
+                fake.statuses[op] = (429, {"retry-after": "120"}, b"{}")
+            else:
+                fake.statuses.pop(op, None)
+
+    async def sleep(s):
+        await clock.sleep(s)
+        if sum(clock.slept[-12:]) > 110 and "running" not in seen and detail_requests(fake) == 2:
+            seen["running"] = chatgpt_sync.live_sync_status(db, live, env=env_with(), now=wall())["running"]
+            seen["wall"] = wall()
+            seen["message"] = messages[-1]
+
+    messages: list[str] = []
+    fake.on_request = hook
+    args = kw(fake, wall=wall, clock=clock)
+    args["sleep"] = sleep
+    s = chatgpt_sync.run_live_sync(db, live, actor="test", progress=lambda _f, m: messages.append(m),
+                                   events=events.append, **args)["summary"]
+    assert s["status"] == "succeeded" and seen["running"] is not None
+    assert seen["wall"] - _parse_iso(seen["running"]["updated_at"]) <= 15
+    assert seen["message"] == "Waiting to retry ChatGPT"
+    assert any(re.fullmatch(r"live sync: ChatGPT rate-limited the run; waiting \d+ s to retry", e) for e in events)
+
+
 # --------------------------------------------------------------------------- L7: busy contenders
 
 
@@ -587,3 +621,80 @@ def test_each_committed_batch_reaches_the_job_message(db, live, monkeypatch):
                                      **kw(FakeChatGPT(), clock=clock))
     assert out["summary"]["status"] == "succeeded" and len(seen) == math.ceil(38 / 5)
     assert all(f"; {k} imported" in (m or "") for k, m in seen), seen
+
+
+# --------------------------------------------------------------------------- L13: test gaps
+
+
+def test_a_failed_first_flush_leaves_no_row_and_no_data(db, live, monkeypatch):
+    live.live_sync.batch_size = 3
+    real = export_importer._write_provider_detail
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("disk on fire")
+        return real(*a, **k)
+
+    monkeypatch.setattr(export_importer, "_write_provider_detail", flaky)
+    s = run(db, live, FakeChatGPT())["summary"]
+    assert s["status"] == "failed" and s["issue"]["code"] == "import_failed"
+    assert s["import_id"] is None and s["snapshot_id"] is None and s["conversations_imported"] == 0
+    for table in ("imports", "conversations", "projects", "snapshots"):
+        assert db.scalar(f"SELECT COUNT(*) FROM {table}") == 0, table
+    actions = {r["action"] for r in db.query("SELECT action FROM audit_log")}
+    assert "project.provider_metadata" not in actions and "import.failed" not in actions
+    assert "current_run" not in _state(db)
+
+
+def test_a_failed_finalize_without_any_flush_leaves_no_row(db, live, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("snapshot exploded")
+
+    monkeypatch.setattr(export_importer, "create_snapshot", boom)
+    s = run(db, live, FakeChatGPT(convs={}, names={}))["summary"]
+    assert s["status"] == "failed" and s["issue"]["code"] == "import_failed" and s["import_id"] is None
+    assert db.scalar("SELECT COUNT(*) FROM imports") == 0 and db.scalar("SELECT COUNT(*) FROM snapshots") == 0
+
+
+def test_stale_details_are_fetched_but_not_counted_as_imported(db, live):
+    fake = FakeChatGPT()
+    assert run(db, live, fake)["summary"]["status"] == "succeeded"
+    live.live_sync.batch_size = 2
+    stale = _newest_first(fake)[:3]
+    for cid in stale:
+        old = dict(fake.convs[cid], update_time=fake.convs[cid]["update_time"] - 86_400)  # older than stored
+        _override(fake, cid, json.dumps(old))
+        fake.convs[cid]["update_time"] += 10_000  # the listing claims a newer version: selected again
+    fake.requests.clear()
+    mid: dict = {}
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 3:
+            mid.update(read_other(lambda: chatgpt_sync.live_sync_status(db, live, env=env_with(),
+                                                                         now=WALL)["running"]))
+
+    fake.on_request = hook
+    res = run(db, live, fake)
+    s = res["summary"]
+    assert mid["batches_committed"] == 1 and mid["conversations_imported"] == 0 and mid["details_fetched"] == 2
+    assert res["import"]["stats"]["conversations_stale"] == 3
+    assert s["conversations_imported"] == s["details_fetched"] - 3
+
+
+def test_prod_run_1_a_persistent_short_retry_after_after_committed_batches(db, live):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 12:
+            fake.statuses[op] = (429, {"retry-after": "5"}, b"{}")
+
+    fake.on_request = hook
+    s = run(db, live, fake)["summary"]
+    assert s["status"] == "partial" and s["issue"]["code"] == "rate_limited"
+    assert s["conversations_imported"] == 11 and s["import_id"] and s["snapshot_id"]
+    assert detail_requests(fake) == 14  # the 429 and its two inline retries
+    assert _state(db)["retry_at"] == _iso(WALL + 900)
+    assert db.scalar("SELECT COUNT(*) FROM conversations") == 11

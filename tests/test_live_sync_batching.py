@@ -156,7 +156,7 @@ def test_staged_bytes_flush_early_and_never_stop_the_run(db, live):
     s = res["summary"]
     assert sum(sizes) > live.live_sync.max_staged_bytes  # the run's total exceeds one batch's limit
     assert s["status"] == "succeeded" and s["conversations_imported"] == 38
-    assert 1 < res["import"]["stats"]["write_batches"] < 38
+    assert 1 < res["import"]["stats"]["write_batches"] <= math.ceil(38 / 2) + 1  # staged bytes reset per batch
 
 
 def test_an_oversize_detail_is_skipped_and_deferred(db, live):
