@@ -119,11 +119,17 @@ class SyncScheduler:
 
         def body(ctx: JobContext) -> dict[str, Any]:
             if catch_up_run:
+                from ..discovery.chatgpt_sync import active_live_run_id
+
                 with self._lock:
                     merged = self._catch_up_jobs.pop(ctx.job_id, False)
                     cu = self._due(exclude_job=ctx.job_id)
-                    if cu is not None:
+                    deferred = (cu is not None and not merged and active_live_run_id(db, now=self._now()) is not None
+                                and catch_up.defer_busy(db, get_settings(), cu.attempt, now=self._now()))
+                    if cu is not None and not deferred:
                         catch_up.mark_dispatched(db, cu.attempt)  # single use, even if this run crashes or is busy
+                if deferred:
+                    return {"skipped": "catch_up_busy"}  # another process's run is still draining: re-armed later
                 if cu is None and not merged:
                     return {"skipped": "catch_up_not_due"}  # a newer run, a longer cooldown or a pause since it fired
             return run_sync(db, get_settings(), actor="scheduler", progress=ctx.progress, on_stage=ctx.set_stage,

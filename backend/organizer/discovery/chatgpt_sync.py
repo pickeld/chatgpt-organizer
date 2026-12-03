@@ -1288,19 +1288,26 @@ def _settle_previews(db: Database, out: dict[str, Any], prog: _Progress, run_id:
     if prog.worker is None:
         return
     prog.draining = True
-    prog.event("live sync: finishing the live classification previews")
     try:
-        _run_async(_drain(prog))
-    except Exception as e:  # noqa: BLE001 - the run is recorded; the full pass classifies what is left
-        log.error("live preview drain failed", extra={"error_type": type(e).__name__})
-        _abandon_worker(prog)
-    warnings = prog.preview_warnings()
-    if warnings and out["import"] is not None:
-        out["import"]["warnings"] = [*out["import"]["warnings"], *warnings]
-    try:
-        _clear_marker(db, run_id)
-    except Exception as e:  # noqa: BLE001 - a stale marker expires with its heartbeat
-        log.error("live sync could not clear its progress marker", extra={"error_type": type(e).__name__})
+        try:
+            if prog.marker.get("stage") != "verify":  # every drain reports `verify`, also when nothing landed
+                prog.stage("verify")
+            prog.event("live sync: finishing the live classification previews")
+            _run_async(_drain(prog))
+        except Exception as e:  # noqa: BLE001 - the run is recorded; the full pass classifies what is left
+            log.error("live preview drain failed", extra={"error_type": type(e).__name__})
+            _abandon_worker(prog)
+        except BaseException:  # Ctrl-C or exit during a CLI drain: drop the queue, then clear the marker below
+            _abandon_worker(prog)
+            raise
+        warnings = prog.preview_warnings()
+        if warnings and out["import"] is not None:
+            out["import"]["warnings"] = [*out["import"]["warnings"], *warnings]
+    finally:
+        try:
+            _clear_marker(db, run_id)
+        except Exception as e:  # noqa: BLE001 - a stale marker expires with its heartbeat
+            log.error("live sync could not clear its progress marker", extra={"error_type": type(e).__name__})
 
 
 def _abandon_worker(prog: _Progress) -> None:

@@ -424,6 +424,24 @@ def test_local_finalize_failure_keeps_committed_batches(db, live, monkeypatch):
     assert db.scalar("SELECT COUNT(*) FROM snapshots") == 0 and db.scalar("SELECT COUNT(*) FROM conversations") == 38
 
 
+def test_the_drain_after_a_failed_import_reports_the_verify_stage(db, live, monkeypatch):
+    live.live_sync.batch_size = 10
+    seen = {}
+    real = chatgpt_sync._drain
+
+    async def watching(prog):
+        seen["stage"] = prog.marker["stage"]
+        await real(prog)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("snapshot exploded")
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", watching)
+    monkeypatch.setattr(export_importer, "create_snapshot", boom)
+    res = run(db, live, FakeChatGPT())
+    assert res["summary"]["issue"]["code"] == "import_failed" and seen["stage"] == "verify"
+
+
 class _Abort(BaseException):
     """An abrupt stop outside normal failure handling (like the process dying)."""
 
@@ -1076,6 +1094,40 @@ def test_provisional_retrieval_never_uses_a_chat_as_evidence_for_its_own_project
     assert aware["unique_entities"] == pytest.approx(unaware["unique_entities"], abs=0.05)  # idf moves slightly
 
 
+def test_a_chat_that_just_left_a_project_is_still_scored_leave_one_out_against_it(seeded_db, settings):
+    """A live run publishes its snapshot before the final pass rebuilds profiles: a chat that left a project in this
+    run is still inside that project's stored vector and profile, so its preview must score it leave-one-out."""
+    from conftest import FIN as SEED_FIN
+    from conftest import P3D as SEED_P3D
+    from organizer.classification.candidate_retrieval import (
+        RetrievalContext,
+        _cos,
+        _unit,
+    )
+    from organizer.discovery.snapshots import create_snapshot
+    from organizer.llm.factory import make_embedder
+
+    old = create_snapshot(seeded_db, None, source="provider", is_complete=True)
+    pipeline_mod.run_pipeline(seeded_db, settings)  # profiles and project vectors are built on `old`
+    with seeded_db.tx() as c:  # the move lands, and the run's snapshot is published before any profile rebuild
+        c.execute("UPDATE conversations SET current_project_id = ? WHERE id = 'c-fin-1'", (SEED_P3D,))
+    create_snapshot(seeded_db, None, source="provider", is_complete=True)
+    ctx = RetrievalContext(seeded_db, make_embedder(settings), provisional=True)
+    prof = ctx.projects[SEED_FIN].profile
+    assert prof.snapshot_id == old
+    for ids in (prof.representative_conversation_ids, prof.outlier_conversation_ids):  # an ordinary member
+        ids[:] = [i for i in ids if i != "c-fin-1"]
+    ctx.prefetch(["c-fin-1"])
+    assert ctx._contains("c-fin-1", SEED_FIN) and ctx._contains("c-fin-1", SEED_P3D)
+    vec = ctx._cache["c-fin-1"].vec
+    ctx._project_vec[SEED_FIN] = vec  # worst case: FIN's stored vectors are this very chat
+    ctx._profile_vec[SEED_FIN] = vec
+    others = _unit(sum(ctx._stored[m].vec for m in ("c-fin-2", "c-fin-3")))
+    raw = ctx._raw("c-fin-1", SEED_FIN)
+    assert raw["semantic_alignment"] == pytest.approx(_cos(vec, others))
+    assert raw["semantic_alignment"] < 0.99 and raw["representative_similarity"] < 0.99
+
+
 def test_in_project_previews_agree_with_the_final_pass(settings, tmp_path):
     """Previews of chats in named projects score their own project from the other members' stored data: mostly not
     NO_MATCH, and the same leader as the final pass where the final pass finds the chat already well placed."""
@@ -1414,6 +1466,24 @@ def test_a_kill_during_the_preview_drain_keeps_the_snapshot_summary_cooldown_and
         assert out["skipped"] == ("rate_limited" if kind == "429" else "paused") and fake.requests == []
 
 
+def test_ctrl_c_during_a_cli_drain_drops_the_previews_and_clears_the_marker(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    seen = {}
+
+    async def interrupted_drain(prog):  # the owner presses Ctrl-C while `organizer sync` finishes its previews
+        seen["stage"] = prog.marker["stage"]
+        seen["running"] = chatgpt_sync.active_live_run_id(db, now=WALL)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", interrupted_drain)
+    with pytest.raises(KeyboardInterrupt):
+        run(db, live, FakeChatGPT())
+    assert seen["stage"] == "verify" and seen["running"] is not None
+    state = chatgpt_sync.load_state(db)
+    assert "current_run" not in state and chatgpt_sync.active_live_run_id(db, now=WALL) is None
+    assert state["last_run"]["status"] == "succeeded"  # the run itself was recorded before the drain
+
+
 def test_a_manual_sync_during_the_drain_after_a_429_is_busy_and_never_replaces_the_summary(db, live, monkeypatch):
     live.live_sync.batch_size = 5
     fake = FakeChatGPT()
@@ -1625,6 +1695,36 @@ def test_classify_one_waits_for_a_preview_batch(seeded_db, settings):
     one.join(60)
     t.join(10)
     assert box["r"]["provisional"] is False
+
+
+def test_a_heuristic_analysis_that_would_not_be_stored_is_never_built(seeded_db, monkeypatch):
+    from organizer.intelligence import conversation_analyzer as ca
+
+    built = []
+    monkeypatch.setattr(ca, "heuristic_analysis", lambda *a, **k: built.append(1))
+    n = pipeline_mod.call_maybe_async(ca.analyze_all, seeded_db, None, conversation_ids=["c-un-1"],
+                                      store_heuristic=False)
+    assert n == 0 and built == []
+    assert seeded_db.scalar("SELECT analyzed_hash FROM conversations WHERE id = 'c-un-1'") is None
+
+
+def test_classify_one_answers_busy_instead_of_waiting_out_a_whole_pass(seeded_db, settings):
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with pipeline_mod.pipeline_guard(seeded_db):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert held.wait(10)
+        with pytest.raises(services.Conflict):
+            services.classify_one(seeded_db, settings, "c-un-1", guard_timeout=0.2)
+    finally:
+        release.set()
+        t.join(10)
 
 
 def test_a_preview_never_replaces_a_current_result_that_landed_during_its_batch(seeded_db, settings, monkeypatch):

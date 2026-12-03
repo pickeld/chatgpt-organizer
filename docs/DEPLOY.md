@@ -119,7 +119,8 @@ one retry. It starts at
 next hourly tick allowed to send live requests. The 5 minutes run from the last run that sent a request; a refusal
 that sent nothing does not restart them. After a 5xx (`upstream_error`) or network (`transport_error`) stop the
 catch-up waits at least 15 minutes. Each run gets at most one catch-up: once that job starts, a crash, a busy lock
-or a skip never re-arms it, and only a new run's result can chain again. The hourly grid never moves; a tick during
+or a skip never re-arms it, and only a new run's result can chain again. The one exception: a catch-up that finds
+a CLI `organizer sync` still finishing its previews waits 10 more minutes instead (at most 3 times). The hourly grid never moves; a tick during
 a cooldown still imports the inbox but sends nothing to ChatGPT, and an automatic live step within 5 minutes of
 the previous one is skipped (`min_gap`). `Sync now` and the CLI ignore the min-gap. Never chained: `busy`,
 `not_configured`, `credential_echo`, a pause (`token_expired`, `blocked_cloudflare`, `permission_denied`,

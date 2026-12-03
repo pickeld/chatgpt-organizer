@@ -1498,17 +1498,27 @@ def run_evaluation(db: Database, settings: Settings, *, dataset: str = "default"
 # --------------------------------------------------------------------------- misc helpers for CLI / MCP
 
 
-def classify_one(db: Database, settings: Settings, conversation_id: str) -> dict[str, Any] | None:
-    """Classify a single conversation now (read-only with respect to the account) and return its result."""
+CLASSIFY_ONE_GUARD_TIMEOUT = 30.0  # seconds `classify_one` waits for a running pipeline pass, then answers 409
+
+
+def classify_one(db: Database, settings: Settings, conversation_id: str, *,
+                 guard_timeout: float = CLASSIFY_ONE_GUARD_TIMEOUT) -> dict[str, Any] | None:
+    """Classify a single conversation now (read-only with respect to the account) and return its result.
+
+    Raises `Conflict` when another pipeline pass (a full pass or a live sync preview batch) still holds the guard
+    after `guard_timeout` seconds, so an MCP client gets an answer instead of waiting out the whole pass."""
     if db.one("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
         raise NotFound(f"conversation {conversation_id} not found")
-    from .pipeline import call_maybe_async, pipeline_guard
+    from .pipeline import PipelineBusy, call_maybe_async, pipeline_guard
 
     cls = lazy("classification.pipeline")
     from .llm.factory import make_embedder, make_llm
 
-    with pipeline_guard(db):  # never interleaved with a live sync preview batch or another pass
-        call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
-                         conversation_ids=[conversation_id], only_changed=False)
+    try:
+        with pipeline_guard(db, timeout=guard_timeout):  # never interleaved with a preview batch or another pass
+            call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
+                             conversation_ids=[conversation_id], only_changed=False)
+    except PipelineBusy:
+        raise Conflict("a classification pass is running; try again when it finishes") from None
     return conversation_detail(db, conversation_id)["result"]
 

@@ -10,6 +10,9 @@ a local import or pipeline failure, the daily cap, or the low-progress backoff.
 Single use: each attempt gets at most one catch-up job. The job stores the attempt as `dispatched` before it runs
 `run_sync`, so a job that crashes, loses to a busy contender or a busy import lock, or is skipped, never re-arms
 for the same attempt; only a new live summary can chain again. A job that raises also suppresses the latest attempt.
+One exception: a job that finds another process's live run still in progress (a CLI run draining its previews after
+its summary was stored) is pushed back by 10 minutes (at least the min-gap) instead, at most 3 times
+(`defer_busy`), then it is used up.
 
 Everything here reads `sync_state` and the `jobs` table: it never contacts ChatGPT and never arms a job (status
 reads use it too). `run_live_sync`'s cooldown check under the outbound lock stays the final guard.
@@ -50,6 +53,8 @@ JITTER_MIN_SECONDS, JITTER_MAX_SECONDS = 30, 120
 BACKOFF_SECONDS = (0.0, 15 * 60.0, 30 * 60.0)  # low-progress streak 1, 2, 3; a longer streak: hourly only
 DAY_SECONDS = 24 * 3600
 SYNC_JOB_KINDS = ("sync", "chatgpt_sync")
+BUSY_DEFER_SECONDS = 10 * 60.0  # a catch-up that met another process's live run waits this long (or the min-gap)
+MAX_BUSY_DEFERRALS = 3  # then it is used up: a preview drain is bounded well inside 3 deferrals
 TRIGGER_CODES = ("rate_limited", "budget_exhausted")
 ERROR_STOP_CODES = frozenset({"upstream_error", "transport_error"})  # never healthy; 15 min floor before chaining
 VETO_CODES = frozenset({"busy", "not_configured", "credential_echo", "import_failed", "pipeline_failed"}) | PAUSE_CODES
@@ -232,6 +237,21 @@ def note_attempt(db: Database, settings: Settings, *, failed: bool = False) -> d
     return row
 
 
+def defer_busy(db: Database, settings: Settings, attempt: str, *, now: float) -> bool:
+    """The catch-up for `attempt` fired while another process's live run (a CLI run draining its previews) still
+    holds the outbound lock. Push it back by `BUSY_DEFER_SECONDS` (at least the min-gap) without using it up, at
+    most `MAX_BUSY_DEFERRALS` times; returns False once that is spent (the caller then marks it dispatched)."""
+    gap = max(BUSY_DEFER_SECONDS, settings.organizer.sync.catch_up_min_gap_minutes * 60)
+    with db.tx() as c:
+        row = _read_row(c)
+        used = (_count(row.get("busy_deferrals")) or 0) if row.get("busy_attempt") == attempt else 0
+        if used >= MAX_BUSY_DEFERRALS:
+            return False
+        row.update(busy_attempt=attempt, busy_deferrals=used + 1, busy_until=_iso(now + gap))
+        _save_row(c, row)
+    return True
+
+
 def mark_dispatched(db: Database, attempt: str) -> None:
     """A catch-up job for `attempt` is about to run: no other catch-up job is ever armed for that attempt."""
     with db.tx() as c:
@@ -285,6 +305,8 @@ def plan(db: Database, settings: Settings, *, now: float, configured: bool, sche
     finished = _parse_iso(last.get("finished_at"))
     if _issue_code(last) in ERROR_STOP_CODES and finished is not None:
         floor = max(floor, finished + DEFAULT_COOLDOWN_SECONDS)
+    if row.get("busy_attempt") == ident and (busy_until := _parse_iso(row.get("busy_until"))) is not None:
+        floor = max(floor, busy_until)  # it fired while another process's live run was still in progress
     gate = floor + backoff
     at = max(floor, now) + backoff + jitter(ident)
     cu = CatchUp(attempt=ident, trigger=cause, gate=gate, at=at, tick=first_tick(tick_floor))

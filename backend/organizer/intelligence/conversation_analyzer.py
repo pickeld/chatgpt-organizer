@@ -456,6 +456,10 @@ async def analyze_all(
     if conversation_ids is not None:
         scope = set(conversation_ids)
         ids = [i for i in ids if i in scope]
+    if llm is None and not store_heuristic:  # a heuristic analysis that is not stored would be thrown away
+        if progress:
+            progress(1.0, "heuristic analysis left to the full pass")
+        return 0
     if progress:
         progress(0.0, f"analysing {len(ids)} conversations ({'llm' if llm else 'heuristic'})")
     if not ids:

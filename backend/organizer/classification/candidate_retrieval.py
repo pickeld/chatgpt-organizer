@@ -399,13 +399,24 @@ class RetrievalContext:
 
     # ------------------------------------------------------------------ provisional mode
     def _baseline_projects(self, cid: str) -> set[str]:
-        """Projects whose stored profile may already contain `cid`: the latest snapshot's membership and profiles
-        naming it as representative or outlier."""
+        """Projects whose stored profile may already contain `cid`: the latest snapshot's membership, membership in
+        the snapshot each project's stored profile and vector were built on (a live run publishes its snapshot before
+        the final pass rebuilds them, so a chat that just left a project is still inside that project's aggregates),
+        and profiles naming it as representative or outlier."""
         hit = self._baseline.get(cid)
         if hit is None:
-            hit = {r[0] for r in self.db.query(
-                "SELECT project_id FROM snapshot_conversations WHERE conversation_id = ? AND project_id IS NOT NULL "
-                "AND snapshot_id = (SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1)", (cid,))}
+            latest = self.db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
+            built_on = {pid: info.profile.snapshot_id for pid, info in self.projects.items()
+                        if info.profile is not None and info.profile.snapshot_id}
+            wanted = sorted({s for s in (latest, *built_on.values()) if s})
+            hit = set()
+            if wanted:
+                marks = ",".join("?" * len(wanted))
+                cond = f"conversation_id = ? AND project_id IS NOT NULL AND snapshot_id IN ({marks})"
+                sql = f"SELECT snapshot_id, project_id FROM snapshot_conversations WHERE {cond}"  # noqa: S608
+                for snap, pid in self.db.query(sql, (cid, *wanted)):
+                    if snap == latest or built_on.get(pid) == snap:
+                        hit.add(pid)
             for pid, info in self.projects.items():
                 prof = info.profile
                 if prof is not None and (cid in prof.representative_conversation_ids

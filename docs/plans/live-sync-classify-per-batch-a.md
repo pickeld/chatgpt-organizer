@@ -364,9 +364,10 @@ version; these changes replace them where they differ.
   vector or title features. It needs the members' cached intent vectors, which any earlier pass or preview batch
   stores; a database profiled but never classified gets 6 of 19.
 - **M6, keyword model.** The worker adds each batch's conversations to the model before analysing it. While the
-  model covers fewer than `LIVE_KEYWORD_MIN_DOCS` (50) conversations, a heuristic analysis is used for the
-  preview but not stored, so the final pass analyses that chat on the whole corpus (an LLM analysis is stored as
-  before). On a first sync this is the first chat, and its preview document vector is computed again by the
+  model covers fewer than `LIVE_KEYWORD_MIN_DOCS` (50) conversations, no heuristic analysis is made or stored
+  (the preview embeds and classifies without one), so the final pass analyses that chat on the whole corpus (an
+  LLM analysis is stored as before). The re-review found the first version built that analysis and threw it away;
+  `analyze_all` now skips it. On a first sync this is the first chat, and its preview document vector is computed again by the
   final pass.
 - **M7.** A test of the Review queue's same-content rule through the API and `review_open`.
 - **L1.** When the drain gives up, every batch not heard back from (`submitted - collected`) is reported dropped.
@@ -395,3 +396,18 @@ version; these changes replace them where they differ.
   after the run returns. The pipeline guard serializes it with the final pass, and its write re-checks currency.
 - `stream_keyword_model` reads the whole corpus once per run on the worker thread.
 - Provisional retrieval reads every member's stored vectors per batch (about 8 KiB per member with e5-large).
+
+## After the re-review (on PR #8)
+
+No Critical or High findings. Fixed:
+
+- **A chat that just left a project (Medium).** Since M4 the run's snapshot is published before the final pass
+  rebuilds profiles, so a chat that left project P was no longer "contained" in P while P's stored vector and
+  profile still included it, and its preview suggested moving it back. `_baseline_projects` now also counts
+  membership in the snapshot each project's stored profile was built on (`profile.snapshot_id`).
+- **Ctrl-C during a CLI drain.** `_settle_previews` drops the worker's queue on any `BaseException` and clears the
+  run's marker in a `finally`, so no phantom `running` run is left.
+- **Drain stage.** The drain always reports `verify`, also after an import that did not land.
+- **Unused heuristic analysis.** Without an LLM and with `store_heuristic=False`, `analyze_all` analyses nothing.
+- **Catch-up during another process's drain.** See plan B's notes: the catch-up is pushed back, not used up.
+- **`classify_one`** waits at most 30 s for the pipeline guard, then raises `Conflict` (MCP answers an error).

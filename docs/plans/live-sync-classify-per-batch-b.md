@@ -373,3 +373,12 @@ After the second review (thread-level fixes):
 - Tests: a non-shrinking budget stop with real sends (chains once), the extended backlog test, a failed attempt with
   details, and a refusal behind a dispatched and a suppressed attempt. All four fail on the previous head.
 
+After the re-review of A on PR #8:
+
+- **A catch-up that meets another process's live run is pushed back, not used up (Low).** A CLI run stores its
+  summary before draining its previews, while still holding the outbound lock. A catch-up that fired then was
+  marked `dispatched` and lost to `busy`. When `active_live_run_id` reports a fresh marker, the job now records
+  `busy_attempt`, `busy_deferrals` and `busy_until = now + max(10 min, min_gap)` (`catch_up.defer_busy`), returns
+  `{"skipped": "catch_up_busy"}`, and `plan()` floors that attempt's catch-up at `busy_until`. At most 3 deferrals,
+  then the job is used as before; a deferral never passes the next interval tick (`interval_sooner`).
+

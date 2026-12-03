@@ -195,7 +195,7 @@ All functions take a `Database` first. Async functions are async because they ma
 - `intelligence.conversation_analyzer.analyze_all(db, llm|None, *, only_changed=True, progress=None,
   conversation_ids=None, keywords=None, store_heuristic=True) -> int` (`conversation_ids` scopes the run;
   `keywords` reuses a `KeywordModel`, e.g. one from `stream_keyword_model(db)`, built a conversation at a time
-  and grown with `extend_keyword_model`; `store_heuristic=False` stores LLM analyses only)
+  and grown with `extend_keyword_model`; `store_heuristic=False` stores LLM analyses only, and without an LLM analyses nothing)
 - `intelligence.project_profiler.build_profiles(db, llm|None, embedder, *, snapshot_id=None, progress=None) -> list[ProjectProfile]`
   (writes `projects.semantic_profile`, bumps `profile_version`, stores `project_profiles`, project centroid vectors
   with `owner_type='project'`)
@@ -260,7 +260,7 @@ final result with unchanged content.
   `LIVE_BATCH_GUARD_TIMEOUT` (60 s).
 - `pipeline.pipeline_guard(db, *, timeout=None)`: one pipeline pass per database, across threads (a condition)
   and processes (`flock` on `<db>.pipeline-lock`); re-entrant per thread. `run_pipeline`, `run_live_batch` and
-  `services.classify_one` (MCP) take it. Lock order: no pipeline path takes the import lock while holding the
+  `services.classify_one` (MCP; it waits at most 30 s, then answers `Conflict`) take it. Lock order: no pipeline path takes the import lock while holding the
   guard.
 - `api.app.create_app(settings) -> FastAPI`; `cli.main()`; `mcp.server.build_server(settings)`.
 

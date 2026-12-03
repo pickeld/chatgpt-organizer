@@ -619,6 +619,44 @@ def test_a_busy_catch_up_is_used_once(h, db, T, contender):
     assert len(h.sends) == mark and sync_jobs(db) == jobs + 1
 
 
+def test_a_catch_up_that_meets_another_process_draining_is_pushed_back_not_used_up(h, db, T, monkeypatch):
+    """A CLI run stores its summary before draining its previews: a catch-up firing during that drain waits (at
+    least 10 minutes each time, at most 3 times) instead of being spent on a `busy` refusal."""
+    rate_limited_once(h, first_run_delay=timedelta(hours=6))  # a far interval tick: every deferral stays armable
+    monkeypatch.setattr(chatgpt_sync, "active_live_run_id", lambda _db, now=None: "live_cli")
+    jobs, mark = sync_jobs(db), len(h.sends)
+    for n in range(1, catch_up.MAX_BUSY_DEFERRALS + 1):
+        fired_at = h.sched.catch_up_at()
+        assert h.fire()["result"] == {"skipped": "catch_up_busy"}
+        assert catch_up.load_row(db)["busy_deferrals"] == n
+        again = h.sched.catch_up_at()
+        assert again is not None and again >= fired_at + catch_up.BUSY_DEFER_SECONDS
+    assert len(h.sends) == mark and sync_jobs(db) == jobs + catch_up.MAX_BUSY_DEFERRALS
+    res = h.fire()  # deferrals spent: this one is used, whatever it meets
+    assert res["result"]["live_sync"] is not None and len(h.sends) > mark
+
+
+def test_a_deferred_catch_up_never_passes_the_interval_tick(h, db, T, monkeypatch):
+    rate_limited_once(h)  # the hourly tick is one hour out: the second deferral would land after it
+    monkeypatch.setattr(chatgpt_sync, "active_live_run_id", lambda _db, now=None: "live_cli")
+    for _ in range(2):
+        assert h.fire()["result"] == {"skipped": "catch_up_busy"}
+    assert h.fire()["result"] == {"skipped": "catch_up_busy"}
+    assert h.sched.catch_up_at() is None and h.sched.last_decision.why == "interval_sooner"
+
+
+def test_a_catch_up_after_a_drain_ends_runs_and_sends(h, db, T, monkeypatch):
+    rate_limited_once(h)
+    draining = {"on": True}
+    monkeypatch.setattr(chatgpt_sync, "active_live_run_id",
+                        lambda _db, now=None: "live_cli" if draining["on"] else None)
+    mark = len(h.sends)
+    assert h.fire()["result"] == {"skipped": "catch_up_busy"}
+    draining["on"] = False
+    res = h.fire()
+    assert res["result"]["live_sync"] is not None and len(h.sends) > mark
+
+
 def test_a_failed_attempt_never_resets_the_low_progress_streak(sched, db, T):
     s = sched.start()
     for _ in range(3):
