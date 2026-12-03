@@ -1,12 +1,14 @@
 /**
  * TanStack Query hooks over the Api. Query keys are centralised so mutations can invalidate precisely.
  */
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { keepPreviousData, type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+
+import { liveSyncPollMs } from "@/lib/liveSync";
 
 import { useApi } from "./context";
 import { isApiError } from "./errors";
-import type { AuthMode, ConversationQuery, Job, ProjectMetadataEntry, ProjectPatch, ReviewRequest, RunSummary, SettingsUpdate } from "./types";
+import type { AuthMode, ConversationQuery, Job, LiveSyncStatus, ProjectMetadataEntry, ProjectPatch, ReviewRequest, RunSummary, SettingsUpdate } from "./types";
 
 export const qk = {
   me: ["me"] as const,
@@ -54,19 +56,117 @@ export function useJobs(limit = 10) {
 }
 
 /** Poll a job until it finishes. */
-export function useJob(id: string | null | undefined) {
+export function useJob(id: string | null | undefined, enabled = true) {
   const api = useApi();
   return useQuery({
     queryKey: qk.job(id ?? ""),
     queryFn: () => api.getJob(id as string),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && enabled,
     refetchInterval: (q) => (q.state.data && !isJobActive(q.state.data) ? false : 1000),
   });
 }
 
+/** True below the app shell, whose watcher already polls the live sync status for every page. */
+const LiveSyncPolledAbove = createContext(false);
+export const LiveSyncPollProvider = LiveSyncPolledAbove.Provider;
+
+/** The live sync status, polled at {@link liveSyncPollMs} unless the shell above already polls it. */
 export function useLiveSyncStatus() {
   const api = useApi();
-  return useQuery({ queryKey: qk.liveSync, queryFn: () => api.liveSyncStatus(), refetchInterval: 60_000 });
+  const polledAbove = useContext(LiveSyncPolledAbove);
+  return useQuery({
+    queryKey: qk.liveSync,
+    queryFn: () => api.liveSyncStatus(),
+    refetchInterval: polledAbove ? false : (q) => liveSyncPollMs(q.state.data),
+  });
+}
+
+const invalidate = (qc: QueryClient, keys: ReadonlyArray<readonly unknown[]>) => {
+  for (const queryKey of keys) void qc.invalidateQueries({ queryKey });
+};
+
+/** Inventory a committed batch can change. Prefix keys cover every page/filter of a list and project details. */
+const INVENTORY_KEYS = [qk.stats, qk.projects, qk.imports, qk.status, ["conversations"]] as const;
+/** Imports also verify marked plan items against the new snapshot. */
+const VERIFICATION_KEYS = [["plans"], ["operations"], ["audit"]] as const;
+/** Derived by the pipeline, which runs once after the live step. */
+const ANALYSIS_KEYS = [qk.review, qk.names, qk.overlaps] as const;
+
+/** After a live batch commits: inventory only, no analysis. */
+export function refreshAfterLiveBatch(qc: QueryClient) {
+  invalidate(qc, INVENTORY_KEYS);
+}
+
+/** After the live step ends (final snapshot and verification), whoever ran it, CLI included. */
+export function refreshAfterLiveRun(qc: QueryClient) {
+  invalidate(qc, [...INVENTORY_KEYS, ...VERIFICATION_KEYS, qk.jobs]);
+}
+
+const refreshedJobs = new WeakMap<QueryClient, Set<string>>();
+
+/**
+ * After a live sync, scheduled sync or probe job ends (success or failure), once per job id per client.
+ * Any sync job refreshes inventory, analysis and verification: a failed one may still have committed batches.
+ */
+export function refreshAfterLiveSyncJob(qc: QueryClient, job: Pick<Job, "id" | "kind" | "result">) {
+  const seen = refreshedJobs.get(qc) ?? new Set<string>();
+  refreshedJobs.set(qc, seen);
+  if (seen.has(job.id)) return;
+  seen.add(job.id);
+  invalidate(qc, [qk.liveSync, qk.status, qk.jobs]);
+  if (!liveSyncRunOf(job)?.import_id && job.kind !== "chatgpt_sync" && job.kind !== "sync") return;
+  invalidate(qc, [...INVENTORY_KEYS, ...ANALYSIS_KEYS, ...VERIFICATION_KEYS]);
+}
+
+const lastRunKey = (s: LiveSyncStatus) => (s.last_run ? `${s.last_run.started_at}|${s.last_run.finished_at ?? ""}|${s.last_run.status}` : "");
+
+/**
+ * Mounted once in the app shell: polls the live sync status for every page, refreshes the inventory once per new
+ * committed batch (keyed on run id and batch count, never on heartbeats or per-detail counts), refreshes inventory and
+ * verification when a run ends (marker cleared or replaced, or a changed `last_run` for a run too short to see), and
+ * follows a job-backed run to its end so analysis refreshes even if nobody stays on the Import page.
+ */
+export function useLiveSyncWatch() {
+  const status = useLiveSyncStatus();
+  const qc = useQueryClient();
+  const data = status.data;
+  const running = data?.running ?? null;
+  const runId = running?.run_id ?? null;
+  const batches = running?.batches_committed ?? 0;
+  const runKey = data ? lastRunKey(data) : null;
+
+  const seenBatch = useRef<{ runId: string | null; batches: number }>({ runId: null, batches: 0 });
+  useEffect(() => {
+    if (!runId) return;
+    const prev = seenBatch.current;
+    const before = prev.runId === runId ? prev.batches : 0;
+    seenBatch.current = { runId, batches };
+    if (batches > before) refreshAfterLiveBatch(qc);
+  }, [runId, batches, qc]);
+
+  const seenEnd = useRef<{ runId: string | null; runKey: string | null } | null>(null);
+  useEffect(() => {
+    if (runKey === null) return; // no status yet
+    const prev = seenEnd.current;
+    seenEnd.current = { runId, runKey };
+    if (!prev) return;
+    const runEnded = prev.runId !== null && prev.runId !== runId;
+    if (runEnded || prev.runKey !== runKey) refreshAfterLiveRun(qc);
+  }, [runId, runKey, qc]);
+
+  // Follow the job behind a run through its pipeline. Its own poll starts once the live step is over.
+  const [jobId, setJobId] = useState<string | null>(null);
+  const runJobId = running?.job_id ?? null;
+  useEffect(() => {
+    if (runJobId) setJobId(runJobId);
+  }, [runJobId]);
+  const job = useJob(jobId, !running).data;
+  const doneJob = job && !isJobActive(job) ? job : null;
+  useEffect(() => {
+    if (doneJob) refreshAfterLiveSyncJob(qc, doneJob);
+  }, [doneJob, qc]);
+
+  return status;
 }
 
 /** The run summary in a finished `chatgpt_sync` job's result, if it has one. */
@@ -78,25 +178,19 @@ export function liveSyncRunOf(job: Pick<Job, "result"> | undefined): RunSummary 
 }
 
 /**
- * Poll a live sync or probe job. When it ends (success or failure) the live sync state and /status refresh; when the
- * sync landed an import, the inventory and analysis queries refresh too.
+ * Poll a live sync or probe job. When it ends (success or failure) the live sync state and /status refresh; a sync job
+ * also refreshes inventory, analysis and plan verification (batches refresh the inventory as they land, see
+ * {@link useLiveSyncWatch}).
  */
 export function useLiveSyncJob(id: string | null | undefined) {
   const job = useJob(id);
   const qc = useQueryClient();
   const j = job.data;
-  const doneId = j && !isJobActive(j) ? j.id : null;
-  const landedImport = doneId ? (liveSyncRunOf(j)?.import_id ?? null) : null;
+  const doneJob = j && !isJobActive(j) ? j : null;
 
   useEffect(() => {
-    if (!doneId) return;
-    for (const key of [qk.liveSync, qk.status, qk.jobs]) void qc.invalidateQueries({ queryKey: key });
-    // A failed sync job can still have committed an import (e.g. pipeline_failed), so any finished sync refreshes inventory.
-    if (!landedImport && j?.kind !== "chatgpt_sync") return;
-    for (const key of [qk.imports, qk.projects, qk.stats, qk.review, qk.names, qk.overlaps]) void qc.invalidateQueries({ queryKey: key });
-    // Imports also verify marked plan items against the new snapshot.
-    for (const key of [["conversations"], ["plans"], ["operations"], ["audit"]]) void qc.invalidateQueries({ queryKey: key });
-  }, [doneId, landedImport, j?.kind, qc]);
+    if (doneJob) refreshAfterLiveSyncJob(qc, doneJob);
+  }, [doneJob, qc]);
 
   return job;
 }
@@ -105,7 +199,8 @@ function useLiveSyncMutation<T>(fn: (arg: T) => Promise<{ job_id: string }>) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.jobs }),
+    // A started run shows up in the status before its first poll tick.
+    onSuccess: () => invalidate(qc, [qk.jobs, qk.liveSync]),
     // 409 (disabled, no credential) and 429 (cooldown) mean our view of the state is stale.
     onError: (e) => {
       if (!isApiError(e) || (e.status !== 409 && e.status !== 429)) return;
