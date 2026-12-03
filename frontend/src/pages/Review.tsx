@@ -19,7 +19,7 @@ import { toast } from "sonner";
 import { useApi } from "@/api/context";
 import { errorMessage, isApiError } from "@/api/errors";
 import { qk, useReviewQueue } from "@/api/queries";
-import type { Candidate, ReviewItem, ReviewRequest } from "@/api/types";
+import type { Candidate, Paginated, ReviewItem, ReviewRequest } from "@/api/types";
 import { NO_MATCH } from "@/api/types";
 import { DecisionBadge, LanguageBadge, ProvisionalBadge, VerificationBadge } from "@/components/badges";
 import { CandidatesList, Contradictions, EvidenceList } from "@/components/classification";
@@ -56,12 +56,20 @@ interface Pending {
 }
 
 const SUGGESTION_CHANGED = "The suggestion changed while you were deciding. Check the new one before deciding again.";
+const NO_LONGER_QUEUED = "Its suggestion was replaced, and the conversation no longer needs review. Nothing was saved.";
+const SELECTION_GONE = "The conversation you were reviewing no longer needs review: the queue was refreshed. Pick another one to continue (j or k).";
 
-/** The request as sent: it names the result the reviewer saw, so the server refuses (409) one replaced meanwhile. */
+/**
+ * The request as sent: it names the result the reviewer saw, so the server refuses (409) one replaced meanwhile.
+ * Only servers that check it report `provisional`; older ones reject the unknown field (422), so they never get it.
+ */
 function submitted(p: Pending): ReviewRequest {
   const id = p.item.result.id;
-  return id ? { ...p.req, result_id: id } : p.req;
+  return id && p.item.result.provisional !== undefined ? { ...p.req, result_id: id } : p.req;
 }
+
+/** "2 of 5 reviewed · 3 left", counted from this session's decisions so a background refresh does not reset it. */
+const progressText = (done: number, left: number) => `${done} of ${done + left} reviewed · ${left} left`;
 
 function describe(req: ReviewRequest, item: ReviewItem): string {
   switch (req.action) {
@@ -136,8 +144,8 @@ function QueueList({ items, selectedId, onSelect }: { items: ReviewItem[]; selec
             >
               <div className="flex items-center gap-2">
                 <Text value={it.conversation.title} fallback="Untitled" lines={1} className="min-w-0 flex-1 text-sm font-medium" />
-                <ProvisionalBadge provisional={it.result.provisional} />
                 <LanguageBadge language={it.conversation.language} />
+                <ProvisionalBadge provisional={it.result.provisional} />
               </div>
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <ArrowRight className="size-3 shrink-0" aria-hidden="true" />
@@ -161,7 +169,7 @@ function ReviewDetail({
   item: ReviewItem;
   onDecide: (req: ReviewRequest) => void;
   pendingChoice?: string | null;
-  /** A decision on this conversation was refused because its suggestion was replaced. */
+  /** The suggestion was replaced while the reviewer was deciding: a refused decision, or a refresh while it was shown. */
   changed?: boolean;
 }) {
   const r = item.result;
@@ -250,9 +258,16 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
   const qc = useQueryClient();
   const queue = useReviewQueue();
   const [decided, setDecided] = useState<Set<string>>(() => new Set());
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** The selected conversation and the result it showed. `null` shows the head of the queue until it is pinned. */
+  const [selected, setSelected] = useState<{ id: string; resultId: string | null } | null>(null);
+  /** The selected conversation left the queue in a refresh: nothing is selected until the reviewer picks one. */
+  const [selectionGone, setSelectionGone] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [savedCount, setSavedCount] = useState(0);
+  /** Decisions made but not saved yet: waiting out the Undo delay, or in flight. */
+  const [unsaved, setUnsaved] = useState(0);
+  /** The progress the live region last announced; decisions change it, a background refresh does not. */
+  const [announcement, setAnnouncement] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
   /** Conversations whose decision was refused because the suggestion was replaced, until decided again. */
   const [changed, setChanged] = useState<Set<string>>(() => new Set());
@@ -261,9 +276,28 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
 
   const items = useMemo(() => queue.data?.items ?? [], [queue.data]);
   const visible = useMemo(() => items.filter((i) => !decided.has(i.conversation.id)), [items, decided]);
-  const current = visible.find((i) => i.conversation.id === selectedId) ?? visible[0] ?? null;
+  const found = selected ? (visible.find((i) => i.conversation.id === selected.id) ?? null) : null;
+  const current = selected ? found : selectionGone ? null : (visible[0] ?? null);
   const currentIdx = current ? visible.indexOf(current) : -1;
-  const total = items.length;
+  // Pin what is shown, so a refresh cannot put another conversation under the next key.
+  if (!selected && current) setSelected({ id: current.conversation.id, resultId: current.result.id });
+  // The selected conversation left the queue: say so, rather than falling back to whatever is first now.
+  if (selected && !found) {
+    setSelected(null);
+    setSelectionGone(true);
+  }
+  /** A refresh replaced the suggestion on screen: the next decision only acknowledges it. */
+  const stale = Boolean(current && selected && current.result.id !== selected.resultId);
+  const done = savedCount + unsaved;
+  const left = visible.length;
+  const total = done + left;
+
+  const lastDone = useRef(done);
+  useEffect(() => {
+    if (lastDone.current === done) return;
+    lastDone.current = done;
+    setAnnouncement(progressText(done, left));
+  }, [done, left]);
 
   const commit = useCallback(
     (p: Pending) => {
@@ -273,27 +307,38 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
         setPendingId(null);
       }
       const id = p.item.conversation.id;
+      const restore = () => {
+        setUnsaved((n) => n - 1);
+        setDecided((d) => {
+          const n = new Set(d);
+          n.delete(id);
+          return n;
+        });
+      };
       api
         .submitReview(id, submitted(p))
         .then(() => {
+          setUnsaved((n) => n - 1);
           setSavedCount((n) => n + 1);
           void qc.invalidateQueries({ queryKey: qk.stats });
           void qc.invalidateQueries({ queryKey: qk.calibration });
           void qc.invalidateQueries({ queryKey: qk.plans });
         })
-        .catch((e: unknown) => {
-          setDecided((d) => {
-            const n = new Set(d);
-            n.delete(id);
-            return n;
-          });
+        .catch(async (e: unknown) => {
           if (isApiError(e) && e.status === 409) {
-            // Nothing was saved: reload the queue so the item comes back with the suggestion that replaced it.
-            setChanged((s) => new Set(s).add(id));
-            void qc.invalidateQueries({ queryKey: qk.review });
-            toast.warning("The suggestion changed", { description: SUGGESTION_CHANGED });
+            // Nothing was saved. Reload the queue first, so the item comes back with its replacement, or not at all.
+            await qc.invalidateQueries({ queryKey: qk.review });
+            const queued = qc.getQueryData<Paginated<ReviewItem>>(qk.review)?.items.some((i) => i.conversation.id === id);
+            restore();
+            if (queued) {
+              setChanged((s) => new Set(s).add(id));
+              toast.warning("The suggestion changed", { description: SUGGESTION_CHANGED });
+            } else {
+              toast.info("No longer needs review", { description: NO_LONGER_QUEUED });
+            }
             return;
           }
+          restore();
           toast.error("Could not save the decision", { description: errorMessage(e) });
         });
     },
@@ -321,10 +366,13 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
     detailRef.current?.scrollTo?.({ top: 0 });
   }, [current?.conversation.id]);
 
-  const select = (idx: number) => {
-    const it = visible[Math.max(0, Math.min(visible.length - 1, idx))];
-    if (it) setSelectedId(it.conversation.id);
+  /** Show another conversation; picking the one on screen again keeps the result it first showed. */
+  const show = (it: ReviewItem | undefined) => {
+    if (!it) return;
+    setSelectionGone(false);
+    if (it.conversation.id !== selected?.id) setSelected({ id: it.conversation.id, resultId: it.result.id });
   };
+  const select = (idx: number) => show(visible[Math.max(0, Math.min(visible.length - 1, idx))]);
 
   const undo = useCallback(() => {
     const p = pendingRef.current;
@@ -335,28 +383,38 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
     if (p.timer) clearTimeout(p.timer);
     pendingRef.current = null;
     setPendingId(null);
+    setUnsaved((n) => n - 1);
     setDecided((d) => {
       const n = new Set(d);
       n.delete(p.item.conversation.id);
       return n;
     });
-    setSelectedId(p.item.conversation.id);
+    // Back to the result it showed: if a refresh replaced it meanwhile, the replacement reads as changed.
+    setSelected({ id: p.item.conversation.id, resultId: p.item.result.id });
+    setSelectionGone(false);
     toast.dismiss(`review-${p.item.conversation.id}`);
   }, []);
 
   const decide = (req: ReviewRequest) => {
     if (!current) return;
-    if (pendingRef.current) commit(pendingRef.current);
     const item = current;
+    if (stale) {
+      setSelected({ id: item.conversation.id, resultId: item.result.id });
+      setChanged((s) => new Set(s).add(item.conversation.id));
+      toast.warning("The suggestion changed", { description: SUGGESTION_CHANGED });
+      return;
+    }
+    if (pendingRef.current) commit(pendingRef.current);
     const next = visible[currentIdx + 1] ?? visible[currentIdx - 1] ?? null;
     setDecided((d) => new Set(d).add(item.conversation.id));
+    setUnsaved((n) => n + 1);
     setChanged((s) => {
       if (!s.has(item.conversation.id)) return s;
       const n = new Set(s);
       n.delete(item.conversation.id);
       return n;
     });
-    setSelectedId(next?.conversation.id ?? null);
+    setSelected(next ? { id: next.conversation.id, resultId: next.result.id } : null);
     const p: Pending = { item, req, timer: null };
     if (undoWindowMs <= 0) {
       commit(p);
@@ -399,8 +457,6 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
     "?": () => setHelpOpen((o) => !o),
   });
 
-  const done = total - visible.length;
-
   return (
     <div className="space-y-5">
       <PageHeader
@@ -427,15 +483,17 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
         }
       />
 
+      {/* Stays mounted, and only decisions change it: a refresh that moves the totals is not announced. */}
+      <p className="sr-only" aria-live="polite" data-testid="review-announcer">
+        {announcement}
+      </p>
       {total > 0 && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span aria-live="polite" data-testid="review-progress">
-              {done} of {total} reviewed · {visible.length} left
-            </span>
+            <span data-testid="review-progress">{progressText(done, left)}</span>
             <span>{savedCount} saved this session</span>
           </div>
-          <Progress value={total ? (done / total) * 100 : 0} aria-label="Review progress" />
+          <Progress value={(done / total) * 100} aria-label="Review progress" />
         </div>
       )}
 
@@ -456,7 +514,7 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
             </Button>
           }
         />
-      ) : !current ? (
+      ) : left === 0 ? (
         <EmptyState
           icon={<PartyPopper />}
           title="Queue cleared"
@@ -476,12 +534,12 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
       ) : (
         <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
           <Card className="hidden max-h-[calc(100dvh-16rem)] overflow-y-auto scrollbar-thin lg:block">
-            <QueueList items={visible} selectedId={current.conversation.id} onSelect={setSelectedId} />
+            <QueueList items={visible} selectedId={current?.conversation.id ?? null} onSelect={(id) => show(visible.find((i) => i.conversation.id === id))} />
           </Card>
           <Card className="flex min-w-0 flex-col">
             <div className="flex items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
               <span className="tabular">
-                {currentIdx + 1} / {visible.length}
+                {current ? currentIdx + 1 : "–"} / {visible.length}
               </span>
               <div className="ml-auto flex gap-1">
                 <Button variant="ghost" size="icon-sm" aria-label="Previous (k)" disabled={currentIdx <= 0} onClick={() => select(currentIdx - 1)}>
@@ -493,16 +551,23 @@ export default function ReviewPage({ undoWindowMs = 4000 }: { undoWindowMs?: num
               </div>
             </div>
             <div ref={detailRef} className="flex-1 p-4 sm:p-5 lg:max-h-[calc(100dvh-20rem)] lg:overflow-y-auto lg:scrollbar-thin" data-testid="review-detail">
-              <ReviewDetail item={current} onDecide={decide} changed={changed.has(current.conversation.id)} />
+              {current ? (
+                <ReviewDetail item={current} onDecide={decide} changed={stale || changed.has(current.conversation.id)} />
+              ) : (
+                <Alert variant="info" data-testid="review-selection-gone">
+                  <ListChecks />
+                  <AlertDescription>{SELECTION_GONE}</AlertDescription>
+                </Alert>
+              )}
             </div>
             <div className="sticky bottom-0 z-10 flex gap-2 rounded-b-xl border-t bg-card p-3">
-              <Button onClick={accept} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="Enter a">
+              <Button onClick={accept} disabled={!current} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="Enter a">
                 <Check /> Accept <kbd className="ml-1 hidden rounded bg-primary-foreground/20 px-1 font-mono text-[10px] sm:inline">A</kbd>
               </Button>
-              <Button variant="outline" onClick={() => decide({ action: "no_match" })} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="n">
+              <Button variant="outline" onClick={() => decide({ action: "no_match" })} disabled={!current} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="n">
                 <CircleSlash /> No match <kbd className="ml-1 hidden rounded bg-muted px-1 font-mono text-[10px] sm:inline">N</kbd>
               </Button>
-              <Button variant="ghost" onClick={() => decide({ action: "skip" })} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="s">
+              <Button variant="ghost" onClick={() => decide({ action: "skip" })} disabled={!current} className="flex-1 px-3 sm:flex-none sm:px-4" aria-keyshortcuts="s">
                 <SkipForward /> Skip <kbd className="ml-1 hidden rounded bg-muted px-1 font-mono text-[10px] sm:inline">S</kbd>
               </Button>
               <Button variant="ghost" onClick={undo} disabled={!pendingId} className="ml-auto px-3" aria-keyshortcuts="u" aria-label="Undo">
