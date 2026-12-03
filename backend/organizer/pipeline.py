@@ -260,14 +260,14 @@ LIVE_BATCH_GUARD_TIMEOUT = 60.0  # a preview batch waits this long for the guard
 
 def run_live_batch(db: Database, settings: Settings, conversation_ids: Sequence[str], *, live_run_id: str,
                    import_id: str | None, keywords: Any = None,
-                   guard_timeout: float = LIVE_BATCH_GUARD_TIMEOUT) -> dict[str, Any]:
+                   guard_timeout: float | None = None) -> dict[str, Any]:
     """Live sync preview of one committed batch: analyze -> embed -> classify on `conversation_ids` only.
 
     Never profiles, names or overlaps; current analyses and document vectors are reused by hash. Analysis uses the
     configured analyzer (the final pass reuses what it stores); classification is a provisional run (heuristic,
     uncalibrated, see `classification.pipeline.classify_conversations`). `keywords` is the run's keyword model.
     Returns `{"run_id", "classified": [ids with a new preview result], "analyzed", "embedded", "seconds"}`.
-    Raises `PipelineBusy` when the guard is not free within `guard_timeout` seconds.
+    Raises `PipelineBusy` when the guard is not free within `guard_timeout` seconds (LIVE_BATCH_GUARD_TIMEOUT).
     """
     from .classification.pipeline import classify_conversations
     from .classification.results import is_error_result, result_from_row
@@ -277,7 +277,7 @@ def run_live_batch(db: Database, settings: Settings, conversation_ids: Sequence[
 
     ids = list(dict.fromkeys(conversation_ids))
     t0 = time.perf_counter()
-    with pipeline_guard(db, timeout=guard_timeout):
+    with pipeline_guard(db, timeout=LIVE_BATCH_GUARD_TIMEOUT if guard_timeout is None else guard_timeout):
         embedder = make_embedder(settings)
         analyzed = call_maybe_async(analyze_all, db, make_llm(settings), only_changed=True, conversation_ids=ids,
                                     keywords=keywords)
