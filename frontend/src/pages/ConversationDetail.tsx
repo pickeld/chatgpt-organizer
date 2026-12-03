@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { useConversation } from "@/api/queries";
-import { DecisionBadge, LanguageBadge } from "@/components/badges";
+import { DecisionBadge, LanguageBadge, ProvisionalBadge } from "@/components/badges";
 import { Chips } from "@/components/Chips";
 import { CandidatesList, ClassificationSummary, Contradictions, EvidenceList } from "@/components/classification";
 import { MessageThread } from "@/components/MessageThread";
@@ -71,6 +71,7 @@ export default function ConversationDetailPage() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <ProvisionalBadge provisional={c.provisional} />
             <DecisionBadge decision={c.decision} />
             <OpenInChatGPT href={c.deep_link} />
           </div>

@@ -2,7 +2,7 @@ import { ChevronRight } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import type { ConvRow } from "@/api/types";
-import { DecisionBadge, LanguageBadge } from "@/components/badges";
+import { DecisionBadge, LanguageBadge, ProvisionalBadge } from "@/components/badges";
 import { Text } from "@/components/Text";
 import { fmtRelative } from "@/lib/format";
 
@@ -21,6 +21,7 @@ export function ConversationList({ items, empty = "None." }: { items: ConvRow[];
               </p>
             </div>
             <LanguageBadge language={c.language} />
+            <ProvisionalBadge provisional={c.provisional} />
             <DecisionBadge decision={c.decision} />
             <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </Link>
