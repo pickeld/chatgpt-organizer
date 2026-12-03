@@ -67,7 +67,9 @@ MAX_RETRY_AFTER_SECONDS = 7 * 24 * 3600
 MAX_INLINE_RETRIES = 2          # per request, live runs only
 MAX_INLINE_WAIT_SECONDS = 120.0  # a longer Retry-After stops the run (the cooldown takes over)
 RETRY_BASE_SECONDS = 5.0         # wait max(server delay, 5 s * 2^retry, remaining pace)
+RETRY_ROOM_SECONDS = 5.0         # a retry is sent only with this much deadline (or the request timeout) left after it
 WAIT_SLICE_SECONDS = 10.0        # long waits are slept in slices so the run can report a heartbeat
+MAX_EPOCH_SECONDS = 253402300799.0  # 9999-12-31T23:59:59Z: a later "timestamp" is not one
 
 Operation = Literal["list_conversations", "get_conversation", "list_projects", "list_project_conversations",
                     "list_archived_conversations", "session_exchange"]
@@ -105,6 +107,8 @@ OBJECT_FAILURE_CODES = frozenset({"permission_denied", "upstream_changed", "cred
 
 _CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _CURSOR_RE = re.compile(r"^[\x21-\x7e]{1,2048}$")
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_SURROGATE_HINT = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")  # a surrogate escape, or one in raw bytes
 _LOGIN_HOSTS = {"auth.openai.com", "auth0.openai.com", "auth.chatgpt.com"}
 _LOGIN_PATHS = ("/auth/login", "/login", "/api/auth/signin", "/auth/error")
 _CLOUDFLARE_MARKERS = (b"cf-chl", b"challenge-platform", b"cf_chl_opt", b"just a moment...",
@@ -132,9 +136,22 @@ class SchemaError(LiveSyncError):
         super().__init__("upstream_changed", operation=operation, http_status=http_status)
 
 
+BudgetLimit = Literal["requests", "deadline", "size"]
+
+
 class BudgetExhausted(LiveSyncError):
-    def __init__(self, operation: Operation | None):
+    """The request cap or the fetch deadline (`limit`) was reached, or one response was over the size limit."""
+
+    def __init__(self, operation: Operation | None, limit: BudgetLimit = "requests"):
         super().__init__("budget_exhausted", operation=operation)
+        self.limit = limit
+
+
+class ResponseTooLarge(BudgetExhausted):
+    """One response was over the size limit: that object cannot be read live, the rest of the budget is intact."""
+
+    def __init__(self, operation: Operation | None):
+        super().__init__(operation, "size")
 
 
 class CredentialEcho(LiveSyncError):
@@ -170,6 +187,8 @@ def parse_retry_after(value: str | None, now: float) -> float | None:
         return None
     if dt is None:
         return None
+    if dt.tzinfo is None:  # `-0000` and the asctime form: GMT by RFC 9110, never the host's local time
+        dt = dt.replace(tzinfo=UTC)
     ts = dt.timestamp()
     return min(max(ts, now), now + MAX_RETRY_AFTER_SECONDS)
 
@@ -200,23 +219,42 @@ def precise_epoch(value: Any) -> float | None:
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, int | float):
-        ts = float(value)
-    elif isinstance(value, str):
-        v = value.strip()
-        try:
-            ts = float(v)
-        except ValueError:
+    try:
+        if isinstance(value, int | float):
+            ts = float(value)
+        elif isinstance(value, str):
+            v = value.strip()
             try:
-                dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                ts = float(v)
             except ValueError:
-                return None
-            return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
-    else:
+                try:
+                    dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                except ValueError:
+                    return None
+                return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
+        else:
+            return None
+    except OverflowError:  # an integer too large for a float
         return None
     if not math.isfinite(ts) or ts < 0:
         return None
-    return ts / 1000.0 if ts > 1e11 else ts
+    ts = ts / 1000.0 if ts > 1e11 else ts
+    return ts if ts <= MAX_EPOCH_SECONDS else None
+
+
+def scrub_surrogates(value: Any) -> Any:
+    """`value` with every lone UTF-16 surrogate (in keys and strings) replaced by U+FFFD.
+
+    A lone `\\ud83d` escape (a JS-side truncated emoji) is valid JSON but cannot be stored as UTF-8. The decoder has
+    already joined valid pairs, so every surrogate left is a lone one.
+    """
+    if isinstance(value, str):
+        return _SURROGATE_RE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {scrub_surrogates(k): scrub_surrogates(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_surrogates(v) for v in value]
+    return value
 
 
 def contains_secret(value: Any, secrets: list[str]) -> bool:
@@ -502,15 +540,17 @@ class ChatGPTReader:
 
     def _check_budget(self, operation: Operation) -> None:
         if self.requests >= min(self.cap, self.cfg.max_requests_per_run):
-            raise BudgetExhausted(operation)
+            raise BudgetExhausted(operation, "requests")
         if self._clock() - self.started > self.cfg.fetch_deadline_seconds:
-            raise BudgetExhausted(operation)
+            raise BudgetExhausted(operation, "deadline")
 
     def _room_for(self, wait: float) -> bool:
-        """True when one more request still fits the request cap and the deadline after waiting `wait` seconds."""
+        """True when one more request still fits the request cap, and the deadline after waiting `wait` seconds
+        with time left to answer."""
         if self.requests >= min(self.cap, self.cfg.max_requests_per_run):
             return False
-        return self._clock() - self.started + wait < self.cfg.fetch_deadline_seconds
+        answer = min(self.cfg.request_timeout_seconds, RETRY_ROOM_SECONDS)
+        return self._clock() - self.started + wait + answer < self.cfg.fetch_deadline_seconds
 
     def _interval(self, operation: Operation) -> float:
         base = self.cfg.min_interval_seconds
@@ -530,14 +570,22 @@ class ChatGPTReader:
 
     async def _get(self, path: str, params: dict[str, Any] | None, operation: Operation, *,
                    cookie: str | None = None, max_bytes: int | None = None) -> Any:
-        """One logical GET. A live run retries the identical request after a short, valid `Retry-After`."""
+        """One logical GET. A live run retries the identical request after a short, valid `Retry-After`.
+
+        A retry that then runs out of requests or time re-raises the 429: ChatGPT's last answer was a rate limit.
+        A 429 of the session exchange inside this request was already retried there: it is never retried again.
+        """
         retry = 0
+        limited: LiveSyncError | None = None
         while True:
             try:
                 return await self._send(path, params, operation, cookie=cookie, max_bytes=max_bytes)
             except LiveSyncError as e:
-                if e.code != "rate_limited" or not self.live_run:
+                if limited is not None and isinstance(e, BudgetExhausted) and e.limit != "size":
+                    raise limited from None
+                if e.code != "rate_limited" or not self.live_run or e.operation != operation:
                     raise
+                limited = e
                 if self.pace == 1.0:
                     self.pace = 2.0  # once per run, not on every 429
                 delay = None if e.advice is None else max(0.0, e.advice - self._wall())
@@ -589,10 +637,10 @@ class ChatGPTReader:
                 async for chunk in resp.aiter_bytes():
                     body += chunk
                     if len(body) > limit:
-                        raise BudgetExhausted(operation)
+                        raise ResponseTooLarge(operation)
                     now = self._clock()
                     if now - self.started > self.cfg.fetch_deadline_seconds:
-                        raise BudgetExhausted(operation)
+                        raise BudgetExhausted(operation, "deadline")
                     if now - sent > timeout:
                         raise LiveSyncError("transport_error", operation=operation)
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -601,7 +649,7 @@ class ChatGPTReader:
             raise
         except TimeoutError:
             if by_deadline:
-                raise BudgetExhausted(operation) from None
+                raise BudgetExhausted(operation, "deadline") from None
             raise LiveSyncError("transport_error", operation=operation) from None
         except Exception:  # httpx errors or anything else the transport raised
             raise LiveSyncError("transport_error", operation=operation) from None
@@ -638,6 +686,8 @@ class ChatGPTReader:
             raise SchemaError(operation, status)
         try:
             data = json.loads(body)
+            if _SURROGATE_HINT.search(body):
+                data = scrub_surrogates(data)
         except (ValueError, RecursionError):
             raise SchemaError(operation, status) from None
         secrets = self.secrets() if operation != "session_exchange" else []

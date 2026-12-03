@@ -31,7 +31,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -50,12 +50,14 @@ from ..integrations.chatgpt_reader import (
     Listed,
     LiveSyncError,
     NotFoundError,
+    ResponseTooLarge,
     ScanResult,
     SchemaError,
     SidebarProject,
     precise_epoch,
 )
 from ..integrations.export_importer import (
+    OBJECT_WRITE_ERRORS,
     REMOTE_MEMBERSHIP_SOURCES,
     ImportBusy,
     ImportResult,
@@ -567,8 +569,13 @@ class Crawl:
     fetched: set[str] = field(default_factory=set)  # validated details read in this run
     detail_missing: set[str] = field(default_factory=set)
     detail_failed: dict[str, str] = field(default_factory=dict)  # conversation id -> issue code (403, shape, echo)
+    unstored: set[str] = field(default_factory=set)  # fetched details that could not be stored (an odd value)
+    too_large: set[str] = field(default_factory=set)  # details over the response size limit (not read)
+    projects_unstored: set[str] = field(default_factory=set)  # sidebar projects whose name could not be stored
+    listings_done: bool = False  # every listing finished (else a hard stop ended them: counts are partial)
     selected: int = 0
     budget_exhausted: bool = False
+    budget_limit: str | None = None  # what ended the details: "requests" | "deadline" (None: the listings)
     requests: int = 0
 
     def _scans(self) -> list[ScanResult]:
@@ -604,11 +611,15 @@ class Crawl:
 
     @property
     def pending_details(self) -> int:
-        return max(0, self.selected - len(self.fetched) - len(self.detail_missing) - len(self.detail_failed))
+        return max(0, self.selected - len(self.fetched) - len(self.detail_missing) - len(self.detail_failed)
+                   - len(self.too_large))
 
     def deferral(self, at: str) -> Deferral:
-        return Deferral(at, frozenset(self.fetched), frozenset(self.detail_missing | set(self.detail_failed)),
-                        frozenset(self.project_scans), frozenset(self.project_unsupported | set(self.project_failed)))
+        """Failed objects (an unstored detail was fetched, yet failed) go last next time; the rest are cleared."""
+        return Deferral(at, frozenset(self.fetched - self.unstored),
+                        frozenset(self.detail_missing | set(self.detail_failed) | self.unstored | self.too_large),
+                        frozenset(self.project_scans),
+                        frozenset(self.project_unsupported | set(self.project_failed) | self.projects_unstored))
 
 
 def _last(ids: list[str], deferred: dict[str, str]) -> list[str]:
@@ -791,7 +802,7 @@ class _Evidence:
             elif self.exhaustive or self._left_its_project(cid):
                 explicit = (True, None)
         membership: tuple[bool, str | None] = (False, None)
-        unverifiable = False
+        unverifiable = cid in self.unverifiable  # rejected before it was resolved
         positive = self.in_projects.get(cid, set())
         if len(positive) > 1:
             self.ambiguous += 1
@@ -848,6 +859,15 @@ class _Evidence:
         if failed_details:
             out.append(f"{failed_details} listed conversation(s) could not be read (403 or an unexpected shape); "
                        "kept as they were, retried last next time")
+        if cr.too_large:
+            out.append(f"{len(cr.too_large)} listed conversation(s) are over the response size limit and were not "
+                       "read; kept as they were, retried last next time (import an export to update them)")
+        if cr.unstored:
+            out.append(f"{len(cr.unstored)} fetched conversation(s) could not be stored (an unexpected value in the "
+                       "detail); kept as they were, retried last next time")
+        if cr.projects_unstored:
+            out.append(f"{len(cr.projects_unstored)} project name(s) or instructions could not be stored (an "
+                       "unexpected value); kept as they were")
         if self.echo:
             out.append(f"{len(cr.echo_conversations)} conversation(s) and {len(cr.echo_projects)} project(s) "
                        "contain the configured ChatGPT credential and were skipped, not stored: remove it from "
@@ -858,6 +878,12 @@ class _Evidence:
         if self.ambiguous:
             out.append(f"{self.ambiguous} conversation(s) listed in more than one project; previous membership kept")
         return out
+
+    def reject(self, cid: str) -> None:
+        """A detail that could not be stored: its listing evidence is still observed, but never verifies a plan item."""
+        self.unverifiable.add(cid)
+        if cid in self._done:
+            self._done[cid] = replace(self._done[cid], unverifiable=True, live_meta=None)
 
     @property
     def echo(self) -> int:
@@ -877,7 +903,10 @@ class _Evidence:
             out.append("listing pages alone used up their share of the request budget: raise "
                        "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN or import an export; this run is not a full sync")
         if cr.budget_exhausted:
-            out.append(f"request budget used up: {cr.pending_details} selected conversation(s) not fetched yet")
+            what = {"requests": "request budget used up (ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN)",
+                    "deadline": "fetch time limit reached (live_sync.fetch_deadline_seconds)"}.get(
+                cr.budget_limit or "", "request or time budget used up")
+            out.append(f"{what}: {cr.pending_details} selected conversation(s) not fetched yet")
         if stop is not None:
             out.append(f"stopped early ({stop.code}): {cr.pending_details} selected conversation(s) not fetched "
                        "yet; what was read is kept")
@@ -961,12 +990,13 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
     queued = set(queue)
     never_selected = [cid for cid in sorted(ev.listed) if cid not in queued]
     first = True  # project metadata and never-selected observations go with the first batch
-    buffer: list[tuple[str, dict[str, Any]]] = []
+    buffer: list[tuple[dict[str, Any], ProviderEvidence]] = []
     staged = 0
+    unstored_streak = 0  # fresh details in a row the writer rejected (no detail of their batches was stored)
 
     def flush() -> None:
-        nonlocal first, buffer, staged
-        details = [(obj, ev.resolve(cid, obj)) for cid, obj in buffer]
+        nonlocal first, buffer, staged, unstored_streak
+        details = buffer
         listed = [(cid, ev.resolve(cid)) for cid in never_selected] if first else []
         projects = list(ev.projects.values()) if first else []
         if not details and not listed and not projects:
@@ -976,15 +1006,31 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
         except Exception as e:
             raise _WriteFailed(e) from None
         first, buffer, staged = False, [], 0
+        for cid in writer.rejected:
+            cr.unstored.add(cid)
+            ev.reject(cid)
+        for pid in writer.rejected_projects:
+            cr.projects_unstored.add(pid)
+            ev.names.pop(pid, None)
+        fresh = sum(1 for cid in writer.rejected if cid not in deferred_convs)
+        unstored_streak = unstored_streak + fresh if len(writer.rejected) == len(details) else 0
+        if unstored_streak >= OBJECT_FAILURE_LIMIT and out.stop is None:
+            out.stop = SchemaError("get_conversation")  # systematic: every detail has a value we cannot store
         assert writer.import_id is not None
         prog.committed(writer.import_id, writer.imported, writer.batches)
 
     streak = 0
     for cid in queue:
+        if out.stop is not None:  # a flush found every detail unstorable
+            break
         try:
             obj = await reader.conversation(cid)
-        except BudgetExhausted:
-            cr.budget_exhausted = True  # includes one response over the staging limit: the tail is still kept
+        except ResponseTooLarge:
+            cr.too_large.add(cid)  # skipped and deferred; the request budget is intact
+            prog.attempt()
+            continue
+        except BudgetExhausted as e:
+            cr.budget_exhausted, cr.budget_limit = True, e.limit
             break
         except NotFoundError:
             cr.detail_missing.add(cid)  # listed, then gone: an incompleteness warning, never deletion evidence
@@ -1002,13 +1048,26 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
                     out.stop = e
                     break
             continue
+        cr.fetched.add(cid)
+        try:
+            evidence = ev.resolve(cid, obj)
+        except OBJECT_WRITE_ERRORS as e:  # an odd value in a validated detail: skip and defer it, never the run
+            log.warning("live sync skipped a detail it could not use", extra={"error_type": type(e).__name__})
+            cr.unstored.add(cid)
+            ev.reject(cid)
+            prog.attempt(fetched=True)
+            if cid not in deferred_convs:
+                streak += 1
+                if streak >= OBJECT_FAILURE_LIMIT:
+                    out.stop = SchemaError("get_conversation")
+                    break
+            continue
         streak = 0
         size = reader.last_detail_bytes
         if buffer and staged + size > cfg.max_staged_bytes:
             flush()
-        buffer.append((cid, obj))
+        buffer.append((obj, evidence))
         staged += size
-        cr.fetched.add(cid)
         prog.attempt(fetched=True)
         if len(buffer) >= cfg.batch_size:
             flush()
@@ -1017,11 +1076,11 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
         return  # a hard stop before anything validated: publish nothing (not even listing metadata)
     flush()
     prog.stage("import")
-    out.anomalies = ev.anomalies()
-    # Selected conversations no batch wrote (unfetched, 404, skipped): their listing evidence only, never a detail
-    # that echoed the credential (carried forward instead).
+    # Selected conversations no batch wrote (unfetched, 404, skipped, unstorable): their listing evidence only, never
+    # a detail that echoed the credential (carried forward instead). Resolved before the anomalies are counted.
     skip = cr.echo_details | set(never_selected) | set(writer.run.status_by_id)
     fallback = [(cid, ev.resolve(cid)) for cid in queue if cid not in skip]
+    out.anomalies = ev.anomalies()
     try:
         out.result = writer.finalize(listed=fallback, warnings=ev.warnings(out.anomalies, out.stop),
                                      complete=ev.complete(out.anomalies) and out.stop is None)
