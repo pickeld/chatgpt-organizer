@@ -59,6 +59,7 @@ def test_status_shape(client):
     assert s["write_adapter"]["enabled"] is False
     assert s["scheduler"]["enabled"] is False
     assert s["last_import"]["source_name"] == "export.zip"
+    assert s["live_sync"]["enabled"] is False and s["live_sync"]["last_run"] is None
 
 
 def test_projects_list_and_detail(client):

@@ -350,6 +350,54 @@ def sync(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> N
     for e in res["errors"]:
         retry = " (left in the inbox; retried next run)" if e.get("retry") else ""
         err.print(f"[red]{e['file']}[/red]: {e['error']}{retry}")
+    live = res.get("live_sync")
+    if live:
+        console.print(_kv_table("Live sync", _live_rows(live)))
+
+
+def _live_rows(run: dict[str, Any]) -> list[tuple[str, Any]]:
+    if run.get("skipped"):
+        return [("status", f"skipped ({run['skipped']})")]
+    issue = run.get("issue") or {}
+    return [("status", run["status"]), ("requests", run["requests"]),
+            ("conversations seen", run["conversations_seen"]), ("details fetched", run["details_fetched"]),
+            ("projects seen", run["projects_seen"]), ("inventory complete", run["inventory_complete"]),
+            ("issue", f"{issue.get('code')} ({issue.get('operation') or '-'}, HTTP {issue.get('http_status') or '-'})"
+             if issue else None)]
+
+
+@app.command("chatgpt-probe")
+@handle_errors
+def chatgpt_probe(ctx: typer.Context,
+                  auth_mode: str = typer.Option(..., "--auth-mode", help="bearer_only | session_context"),
+                  as_json: bool = typer.Option(False, "--json")) -> None:
+    """Check the read-only ChatGPT connection (one first page per listing, one detail). Imports nothing.
+
+    Exit codes: 0 every attempted check passed, 1 not configured / busy / cooling down, 3 a check failed.
+    """
+    from .discovery.chatgpt_sync import run_probe
+
+    if auth_mode not in ("bearer_only", "session_context"):
+        err.print("[red]Error:[/red] --auth-mode must be bearer_only or session_context")
+        raise typer.Exit(1)
+    st = _state(ctx)
+    report = run_probe(st.db, st.settings, auth_mode, actor=ACTOR)  # type: ignore[arg-type]
+    failed = any(r["ok"] is False for r in report["rows"])
+    if as_json:
+        _print_json(report)
+    else:
+        t = Table(title=f"ChatGPT connection check ({auth_mode})")
+        for col in ("operation", "ok", "http", "auth", "schema", "reason"):
+            t.add_column(col)
+        for r in report["rows"]:
+            t.add_row(r["operation"], {True: "yes", False: "NO", None: "-"}[r["ok"]], str(r["http_status"] or "-"),
+                      r["auth_mode_used"] or "-", {True: "ok", False: "changed", None: "-"}[r["schema_ok"]],
+                      r["reason"] or "")
+        console.print(t)
+        console.print(f"requests: {report['requests']}  (a first page proves neither full coverage nor that "
+                      "cookies are required)", markup=False)
+    if failed:
+        raise typer.Exit(3)
 
 
 # --------------------------------------------------------------------------- review
@@ -423,11 +471,24 @@ def status(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) ->
         ("embeddings", f"{s['embeddings']['model_id']} local={s['embeddings']['local']}"),
         ("calibration gate", "open" if gate["open"] else "closed"),
         ("write adapter", f"{s['write_adapter']['name']} enabled={s['write_adapter']['enabled']}"),
+        ("live sync", _live_status_line(s["live_sync"])),
         ("last import", (s["last_import"] or {}).get("imported_at")),
         ("data dir", str(st.base.data_dir)),
     ]))
     for r in gate["reasons"]:
         console.print(f"  - {r}", markup=False)
+
+
+def _live_status_line(ls: dict[str, Any]) -> str:
+    last = ls.get("last_run") or {}
+    issue = (last.get("issue") or {}).get("code")
+    parts = [f"enabled={ls['enabled']}", f"mode={ls['auth_mode']}", f"configured={ls['configured']}",
+             f"last={last.get('status') or '-'}" + (f" ({issue})" if issue else "")]
+    if ls.get("retry_at"):
+        parts.append(f"retry_at={ls['retry_at']}")
+    if ls.get("paused"):
+        parts.append("paused (run `organizer sync` after fixing the cause)")
+    return " ".join(parts)
 
 
 @app.command()

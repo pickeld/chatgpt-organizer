@@ -256,6 +256,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from . import (
         routes_auth,
         routes_calibration,
+        routes_chatgpt,
         routes_conversations,
         routes_imports,
         routes_plans,
@@ -266,7 +267,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(routes_auth.public, prefix="/api")
     for mod in (routes_auth, routes_status, routes_imports, routes_projects, routes_conversations, routes_review,
-                routes_plans, routes_calibration):
+                routes_plans, routes_calibration, routes_chatgpt):
         app.include_router(mod.router, prefix="/api")
 
     gate = MCPGate(mcp_token, mcp_http)
@@ -285,7 +286,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def _install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(services.ServiceError)
     async def service_error(_req: Request, exc: services.ServiceError) -> JSONResponse:
-        return JSONResponse({"detail": exc.detail, **exc.extra}, status_code=exc.status)
+        return JSONResponse({"detail": exc.detail, **exc.extra}, status_code=exc.status,
+                            headers=getattr(exc, "headers", None))
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:

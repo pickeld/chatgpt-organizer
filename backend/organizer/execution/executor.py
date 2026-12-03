@@ -20,6 +20,7 @@ Every state change writes ``audit_log`` with the given actor.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -104,7 +105,40 @@ def mark_item(db: Database, plan_id: str, item_id: str, status: str, *, actor: s
     return out
 
 
-def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "system") -> dict[str, Any]:
+@dataclass(frozen=True)
+class _Evidence:
+    """Which facts of a snapshot may settle plan items (see ``verify_against_snapshot``)."""
+
+    snapshot_id: str
+    conversation_ids: frozenset[str] | None
+    provider_names: Mapping[str, str] | None
+    observed_at: str | None
+
+    def membership(self, db: Database, conversation_id: str) -> Any:
+        """The snapshot row when it is fresh evidence for this conversation, else None."""
+        if self.conversation_ids is not None and conversation_id not in self.conversation_ids:
+            return None
+        snap = db.one("SELECT project_id, membership_known, observed FROM snapshot_conversations "
+                      "WHERE snapshot_id = ? AND conversation_id = ?", (self.snapshot_id, conversation_id))
+        if snap is None or not snap["membership_known"] or not snap["observed"]:
+            return None
+        return snap
+
+    def name_matches(self, db: Database, project_id: str, name: str) -> bool:
+        if self.provider_names is not None:
+            return self.provider_names.get(project_id) == name
+        proj = db.one("SELECT current_name, name_known FROM projects WHERE id = ?", (project_id,))
+        return proj is not None and bool(proj["name_known"]) and proj["current_name"] == name
+
+    def predates(self, ts: str | None) -> bool:
+        """True when the evidence was gathered before `ts` (a newer mark or write): it cannot settle it."""
+        return self.observed_at is not None and ts is not None and ts > self.observed_at
+
+
+def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "system",
+                            conversation_ids: Collection[str] | None = None,
+                            provider_names: Mapping[str, str] | None = None,
+                            observed_at: str | None = None) -> dict[str, Any]:
     """Check manual (``marked_applied``) and still ``pending`` items against a snapshot (postcondition).
 
     move: the snapshot's membership equals ``to_value`` -> ``verified`` (+ a succeeded ``manual`` operation);
@@ -112,16 +146,24 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
     membership leaves the item as it is. rename: ``verified`` once the project's current (known) name equals
     ``to_value``; otherwise unchanged (the export has no project names).
 
+    Only fresh evidence counts: snapshot rows the source did not state in that import (``observed = 0``: stale
+    export copies, rows a partial live sync carried forward) never settle an item. A live sync also passes
+    ``conversation_ids`` (memberships it observed without conflict), ``provider_names`` (project names it
+    observed: renames are then compared to those, not to a local display name) and ``observed_at`` (when it
+    started fetching: an item marked, or an operation written, after that is left for a later run).
+
     First, automated operations with an uncertain outcome are reconciled when the snapshot shows their expected
     state (``report["reconciled"]``), in any plan, superseded ones included.
     """
     if db.one("SELECT id FROM snapshots WHERE id = ?", (snapshot_id,)) is None:
         raise LookupError(f"snapshot {snapshot_id} not found")
+    ev = _Evidence(snapshot_id, None if conversation_ids is None else frozenset(conversation_ids),
+                   provider_names, observed_at)
     report: dict[str, Any] = {"snapshot_id": snapshot_id, "checked": 0, "verified": 0, "failed": 0,
                               "unchanged": 0, "unknown": 0, "reconciled": 0, "verified_items": [], "failed_items": [],
                               "reconciled_operations": []}
     touched_plans: set[str] = set()
-    _reconcile_in_flight(db, snapshot_id, report, touched_plans, actor)
+    _reconcile_in_flight(db, ev, report, touched_plans, actor)
     rows = db.query(
         "SELECT pi.* FROM plan_items pi JOIN plans p ON p.id = pi.plan_id "
         "WHERE pi.status IN (?, ?) ORDER BY p.created_at, pi.seq", (MARKED_APPLIED, PENDING))
@@ -129,10 +171,12 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
         item = item_dict(row)
         assert item is not None
         report["checked"] += 1
+        if item["status"] == MARKED_APPLIED and ev.predates(item["marked_at"]):
+            report["unknown"] += 1
+            continue
         if item["kind"] == "move":
-            snap = db.one("SELECT project_id, membership_known FROM snapshot_conversations "
-                          "WHERE snapshot_id = ? AND conversation_id = ?", (snapshot_id, item["entity_id"]))
-            if snap is None or not snap["membership_known"]:
+            snap = ev.membership(db, item["entity_id"])
+            if snap is None:
                 report["unknown"] += 1
                 continue
             actual = snap["project_id"]
@@ -151,8 +195,7 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
             else:
                 report["unchanged"] += 1
         elif item["kind"] == "rename":
-            proj = db.one("SELECT current_name, name_known FROM projects WHERE id = ?", (item["entity_id"],))
-            if proj is not None and proj["name_known"] and proj["current_name"] == item["to_value"]:
+            if ev.name_matches(db, item["entity_id"], item["to_value"]):
                 _verify_manual(db, item, snapshot_id, actor)
                 report["verified"] += 1
                 report["verified_items"].append(item["id"])
@@ -166,7 +209,7 @@ def verify_against_snapshot(db: Database, snapshot_id: str, *, actor: str = "sys
     return report
 
 
-def _reconcile_in_flight(db: Database, snapshot_id: str, report: dict[str, Any], touched_plans: set[str],
+def _reconcile_in_flight(db: Database, ev: _Evidence, report: dict[str, Any], touched_plans: set[str],
                          actor: str) -> None:
     """Settle automated operations with an uncertain outcome whose postcondition the snapshot shows.
 
@@ -180,15 +223,14 @@ def _reconcile_in_flight(db: Database, snapshot_id: str, report: dict[str, Any],
         "ORDER BY created_at, rowid", _IN_FLIGHT,
     ):
         new_state = loads(op["new_state"], {}) or {}
-        if not isinstance(new_state, dict):
+        if not isinstance(new_state, dict) or ev.predates(op["created_at"]):
             continue
+        snapshot_id = ev.snapshot_id
         if "project_id" in new_state:
-            snap = db.one("SELECT project_id, membership_known FROM snapshot_conversations "
-                          "WHERE snapshot_id = ? AND conversation_id = ?", (snapshot_id, op["entity_id"]))
-            holds = snap is not None and bool(snap["membership_known"]) and snap["project_id"] == new_state["project_id"]
+            snap = ev.membership(db, op["entity_id"])
+            holds = snap is not None and snap["project_id"] == new_state["project_id"]
         elif "name" in new_state:
-            proj = db.one("SELECT current_name, name_known FROM projects WHERE id = ?", (op["entity_id"],))
-            holds = proj is not None and bool(proj["name_known"]) and proj["current_name"] == new_state["name"]
+            holds = ev.name_matches(db, op["entity_id"], new_state["name"])
         else:
             continue
         if not holds:

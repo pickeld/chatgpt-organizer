@@ -58,12 +58,47 @@ All functions take a `Database` first. Async functions are async because they ma
   messages/content hash and their `analyzed_hash` no longer matches (so incremental stages pick them up).
 - `integrations.export_importer.apply_project_metadata(db, entries: list[dict], *, actor) -> dict` — names /
   instructions / sharing supplied by the user; accepts chatgpt.com project URLs (`/g/g-p-<hex>-<slug>/project`).
-  A changed name keeps the previous one as an alias.
+  A changed name keeps the previous one as an alias. Records user provenance (`metadata.name_source = "user"`,
+  `instructions_source = "user"`, also for an explicit same-value edit), like `PATCH /api/projects/{id}`.
+- `integrations.export_importer.import_conversations(db, batch: ProviderBatch, *, actor, expected_snapshot_id) ->
+  ImportResult` — the provider (live sync) entry point. Shares `_ImportRun` and `_finalize_import` with
+  `import_export` (shrink heuristic, missing-marking, snapshot, `imports` row, audit). One atomic transaction;
+  `source = 'provider'`, source name `ChatGPT live sync`, synthetic `source_sha256 = live:<run id>`. Raises
+  `StaleBaseline` (an `ImportBusy`) when another import published a snapshot after `expected_snapshot_id`.
+  Listed-but-unchanged chats count as seen without rewriting messages (a fresh membership statement is
+  applied; a move alone is a change). A partial batch (always, until coverage is verified) never marks anything
+  missing: every present chat it did not observe is carried into the snapshot unchanged (`observed = 0`,
+  membership from the previous snapshot), so membership never shrinks. Membership statements from `export` and
+  `provider` are remote evidence (`REMOTE_MEMBERSHIP_SOURCES`); `user` / `applied` never are. Provider project
+  names replace placeholders, slug names and earlier provider names (kept as aliases); a user-supplied name
+  always wins locally (a distinct provider spelling becomes an alias); provider instructions never overwrite the
+  user's; omitted fields never clear; projects are never deactivated.
 - `integrations.provider`: `ChatGPTProvider` ABC (spec §11), `ProviderCapabilities`, typed errors, `ExportProvider`
   (read-only, backed by the latest snapshot), `ManualProvider` (write = human; `verify_*` reads the latest snapshot),
   `WebSessionProvider` (disabled skeleton; see below), `get_write_provider(settings) -> ChatGPTProvider`.
 - `discovery.snapshots`: `create_snapshot(db, import_id, *, source, is_complete) -> str`, `latest_snapshot(db) -> Row|None`,
-  `membership_in_snapshot(db, snapshot_id, conversation_id) -> (known: bool, project_id|None)`.
+  `membership_in_snapshot(db, snapshot_id, conversation_id) -> (known: bool, project_id|None)`. `SnapshotRow.observed`
+  (column `snapshot_conversations.observed`, migration 0004) is `False` for rows repeated from earlier evidence
+  (stale export copies, rows a partial live sync carried forward): they feed profiles and planning, never
+  verification.
+- `integrations.chatgpt_auth`: `load_credentials(env=None) -> Credentials` (read per run from
+  `ORGANIZER_CHATGPT_ACCESS_TOKEN[_FILE]` / `ORGANIZER_CHATGPT_SESSION_COOKIE[_FILE]`; values never in `repr`,
+  errors, logs or the DB), `build_auth(mode, creds, fetch_session)` (`AuthProvider`: static bearer, or a cookie
+  exchanged once per run at `GET /api/auth/session`; `session_context` adds the cookie; no mode switch or
+  refresh after a 401).
+- `integrations.chatgpt_reader.ChatGPTReader(creds, mode, cfg, *, transport, clock, sleep, wall)` — GET-only,
+  pinned `https://chatgpt.com`, no redirects, `trust_env=False`, validated ids, one request at a time
+  (`min_interval_seconds`), request cap / deadline / size limits, typed `LiveSyncError(code, operation,
+  http_status, retry_at)` with fixed messages. Offset scans advance by items returned and stop on an empty page or a
+  consistent total; cursor scans stop on an explicit `null` cursor; repeats, drift and the budget end a scan
+  without a proven terminal. Never returned by `get_write_provider`.
+- `discovery.chatgpt_sync`: `run_live_sync(db, settings, *, actor, unattended=False, …) -> {summary, skipped,
+  import, verification, landed}` (fetch outside the import lock, import under it, fresh-only verification,
+  `sync_state['chatgpt_live']` run summaries, cooldown and pause), `run_live_ingest` (`Sync now`: + pipeline),
+  `run_probe(db, settings, mode, *, actor) -> ProbeReport` (receipt per mode in `sync_state['chatgpt_probe:<mode>']`),
+  `live_sync_status(db, settings) -> LiveSyncStatus`, `outbound_lock(settings)` (one outbound run per data
+  directory across processes, separate from the import lock). `discovery.sync.run_sync` calls `run_live_sync`
+  after the inbox and before its single pipeline pass when `ORGANIZER_LIVE_SYNC_ENABLED` is on.
 - `discovery.inventory.inventory_stats(db) -> dict` (counts used by `/api/stats`).
 - Fixtures: `tests/fixtures/make_fixture_export.py` writes a synthetic Hebrew/English/mixed export zip
   (`tests/fixtures/synthetic_export.zip` is generated at test time, not committed if large).
@@ -98,7 +133,11 @@ All functions take a `Database` first. Async functions are async because they ma
 - `execution.planner.generate_plan(db, settings, *, actor) -> str` (plan id; supersedes older ready plans)
 - `execution.deep_links.conversation_link(conv_id)`, `project_link(project_id, name|None)`
 - `execution.executor.mark_item(db, plan_id, item_id, status, *, actor) -> dict`
-- `execution.executor.verify_against_snapshot(db, snapshot_id) -> dict` (marked items → verified/failed)
+- `execution.executor.verify_against_snapshot(db, snapshot_id, *, actor="system", conversation_ids=None,
+  provider_names=None, observed_at=None) -> dict` (marked items → verified/failed). Only `observed` snapshot rows
+  count, in the item checks and in the reconciliation of uncertain operations. A live sync passes the memberships
+  it observed without conflict, the project names it observed (renames then compare to those, not to a local
+  display name) and when it started fetching (items marked, or operations written, later are left alone).
 - `execution.executor.apply_plan(db, settings, plan_id, provider, *, actor) -> dict` (refuses with
   `ExecutionRefused(reasons)` in dry-run / no authorized adapter / gate closed)
 - `execution.rollback.rollback_operation(db, settings, operation_id, provider, *, actor) -> dict`
@@ -113,6 +152,10 @@ All functions take a `Database` first. Async functions are async because they ma
 verify) and raises typed errors (`CapabilityNotSupported`, `PermissionDenied`, `RateLimited`, `StaleState`,
 `UnknownOutcome`, `ProviderError`). Writes return only after a fresh read confirms the postcondition
 (`UnknownOutcome` otherwise; the executor reconciles before any retry).
+
+The read-only live sync (`integrations.chatgpt_reader`, `discovery.chatgpt_sync`) is separate from every write
+path: its own settings (`Settings.live_sync`), its own credentials, no write methods, and enabling it changes
+nothing about the kill switch, dry-run mode or the release gate.
 
 `WebSessionProvider` is a skeleton for ChatGPT's internal web endpoints (e.g. `PATCH /backend-api/conversation/{id}`
 with the project/gizmo id, then a GET to verify; project rename). It is **disabled**: it needs a global kill switch

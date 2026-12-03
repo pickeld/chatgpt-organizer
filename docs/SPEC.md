@@ -244,6 +244,8 @@ class ChatGPTProvider:
 
 Define read/write capability flags, typed errors, pagination, retry semantics and postcondition checks. Keep the export importer read-only. Test mutation support on disposable test conversations before processing real history.
 
+**Read-only live sync (optional, off by default).** A separate GET-only reader (`integrations/chatgpt_reader.py`) can feed the same importer from the community-reported read endpoints (conversation list, archived list, project sidebar, project conversation lists, conversation detail) with an owner-provisioned ChatGPT account token or session cookie. It never writes, never shares credentials with the write adapter or the LLM client, and leaves the kill switch, dry-run mode and plans unchanged. Its endpoint shapes, account coverage and auth requirements are unverified: the P0 probe (`organizer chatgpt-probe`, **Check connection**) records per-operation results for each auth mode before the owner enables it. Until coverage is verified, live runs are partial: absence never marks a conversation missing or proves "in no project", unobserved conversations are carried forward unchanged, and only freshly observed facts verify plan items. 401 / login redirect, a Cloudflare challenge, other 403s and unexpected shapes stop the run and pause scheduled retries; 429 sets a persisted cooldown. No bypasses, no automatic auth fallback. The export stays the supported fallback (docs/API.md, docs/DEPLOY.md).
+
 ## 12. Storage model
 
 ```sql

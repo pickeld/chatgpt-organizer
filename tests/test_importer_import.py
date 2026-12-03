@@ -306,3 +306,66 @@ def test_reconcile_latest_and_drift(db, tmp_path):
     assert drift["mismatches"] == [{"conversation_id": conversation_id("fin-rsu"), "expected": PROJECT_IDS["orion"],
                                     "actual": PROJECT_IDS["finance"]}]
     assert sorted(drift["unknown"]) == sorted([conversation_id("un-legacy"), removed])
+
+
+# --------------------------------------------------------------------------- provider (live sync) batches
+
+
+def _provider_batch(run_id, details, **kw):
+    from organizer.integrations.export_importer import ProviderBatch
+
+    return ProviderBatch(run_id=run_id, details=details,
+                         seen=kw.pop("seen", {d["conversation_id"] for d in details}), **kw)
+
+
+def test_partial_provider_batch_carries_unseen_rows(db, export_zip):
+    from organizer.integrations.export_importer import import_conversations
+
+    first = import_export(db, export_zip, actor="test")
+    convs = fixture_conversations()
+    one = copy.deepcopy(convs[0])
+    in_project = next(c for c in convs[1:] if (c.get("conversation_template_id") or "").startswith("g-p-"))
+    one["update_time"] += 10
+    seen_before = {r["id"]: r["last_seen_at"] for r in db.query("SELECT id, last_seen_at FROM conversations")}
+    res = import_conversations(db, _provider_batch("r1", [one]), actor="test",
+                               expected_snapshot_id=first["snapshot_id"])
+    s = res["stats"]
+    assert s["conversations_carried"] == N - 1 and s["missing_marked"] is False and s["export_complete"] is False
+    rows = snapshot_rows(db, res["snapshot_id"])
+    assert len(rows) == N and rows[one["conversation_id"]].observed is True
+    carried = rows[in_project["conversation_id"]]
+    assert carried.observed is False and carried.project_id == in_project["conversation_template_id"]
+    assert db.scalar("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 1") == 0
+    cid = in_project["conversation_id"]
+    assert db.scalar("SELECT last_seen_at FROM conversations WHERE id = ?", (cid,)) == seen_before[cid]
+    assert db.one("SELECT source FROM snapshots WHERE id = ?", (res["snapshot_id"],))["source"] == "provider"
+
+
+def test_complete_provider_batch_keeps_the_missing_marking_path(db, export_zip):
+    from organizer.integrations.export_importer import import_conversations
+
+    first = import_export(db, export_zip, actor="test")
+    convs = fixture_conversations()[8:]  # a verified-complete source that lacks the 8 oldest conversations
+    res = import_conversations(db, _provider_batch("r2", convs, complete=True), actor="test",
+                               expected_snapshot_id=first["snapshot_id"])
+    assert res["stats"]["missing_marked"] is True and res["stats"]["conversations_missing"] == N - 30
+    assert db.scalar("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 1") == N - 30
+
+
+def test_stale_provider_detail_never_rolls_back(db, export_zip):
+    from organizer.integrations.export_importer import (
+        StaleBaseline,
+        import_conversations,
+    )
+
+    first = import_export(db, export_zip, actor="test")
+    old = copy.deepcopy(fixture_conversations()[1])
+    old["update_time"] -= 1000
+    old["title"] = "older provider copy"
+    with pytest.raises(StaleBaseline):
+        import_conversations(db, _provider_batch("r3", [old]), actor="test", expected_snapshot_id=None)
+    res = import_conversations(db, _provider_batch("r3", [old]), actor="test",
+                               expected_snapshot_id=first["snapshot_id"])
+    assert res["stats"]["conversations_stale"] == 1
+    assert db.scalar("SELECT title FROM conversations WHERE id = ?", (old["conversation_id"],)) != "older provider copy"
+    assert snapshot_rows(db, res["snapshot_id"])[old["conversation_id"]].observed is False
