@@ -104,9 +104,12 @@ export function refreshAfterLiveBatch(qc: QueryClient) {
   invalidate(qc, INVENTORY_KEYS, KEEP_IN_FLIGHT);
 }
 
-/** After classification published results (provisional previews mid-run, or the final pass), whoever ran it. */
+/**
+ * After classification published results (provisional previews mid-run, or the final pass), whoever ran it. A fetch
+ * in flight may have started before the publish, so it is cancelled and repeated rather than counted as the refresh.
+ */
 export function refreshAfterClassification(qc: QueryClient) {
-  invalidate(qc, CLASSIFICATION_KEYS, KEEP_IN_FLIGHT);
+  invalidate(qc, CLASSIFICATION_KEYS);
 }
 
 /** After the live step ends (final snapshot and verification), whoever ran it, CLI included. */

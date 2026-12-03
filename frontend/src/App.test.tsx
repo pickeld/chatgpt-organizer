@@ -61,6 +61,20 @@ describe("overview", () => {
     expect(within(row).getByRole("link", { name: "Open live sync" })).toHaveAttribute("href", "/import");
   });
 
+  it("marks a scheduler run that is a catch-up, and only that one", async () => {
+    renderApp("/", { mock: { liveSync: "rate_limited_partial" } });
+    const title = await screen.findByText("Scheduler", { selector: "p" });
+    const row = title.closest("div.flex.gap-3") as HTMLElement;
+    expect(within(row).getByText(/^Next run .+ \(catch-up\)$/)).toBeInTheDocument();
+  });
+
+  it("shows no catch-up mark for the regular interval", async () => {
+    renderApp("/", { mock: { liveSync: "succeeded" } });
+    const title = await screen.findByText("Scheduler", { selector: "p" });
+    const row = title.closest("div.flex.gap-3") as HTMLElement;
+    expect(within(row).getByText(/^Next run /)).not.toHaveTextContent("catch-up");
+  });
+
   it("renders unknown counts as an em dash, never a placeholder number", async () => {
     const api = createMockApi();
     const real = await api.stats();
@@ -277,6 +291,44 @@ describe("live sync, away from the Import page", () => {
     expect(counts()).toEqual([1, 1, 1, 1, 1, 1]);
   });
 
+  it("takes the first revision it sees as the baseline, and cancels a fetch in flight when the revision changes", async () => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    let current: LiveSyncStatus = { ...base, classification_revision: "r1" };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(current));
+    const { queryClient } = renderApp("/conversations", { api });
+    // Watching from before the first status read: the pages load with that revision, so it refreshes nothing.
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    await waitFor(() => expect(queryClient.getQueryData<LiveSyncStatus>(qk.liveSync)?.classification_revision).toBe("r1"));
+    await reread(queryClient);
+    expect(keyCalls(inv, qk.review)).toBe(0);
+    expect(keyCalls(inv, ["conversations"])).toBe(0);
+
+    current = { ...current, classification_revision: "r2" };
+    await reread(queryClient);
+    expect(keyCalls(inv, qk.review)).toBe(1);
+    // A fetch that started before the publish could miss it, so it is cancelled and repeated (the default).
+    const call = inv.mock.calls.find(([f]) => JSON.stringify(f?.queryKey) === JSON.stringify(qk.review));
+    expect(call?.[1]).toBeUndefined();
+  });
+
+  it("refreshes after a first revision of null, once results are published", async () => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    let current: LiveSyncStatus = { ...base, classification_revision: null };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(current));
+    const { queryClient } = renderApp("/conversations", { api });
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    await waitFor(() => expect(queryClient.getQueryData<LiveSyncStatus>(qk.liveSync)?.classification_revision).toBeNull());
+    await reread(queryClient);
+    expect(keyCalls(inv, qk.review)).toBe(0);
+    current = { ...current, classification_revision: "r1" };
+    await reread(queryClient);
+    expect(keyCalls(inv, qk.review)).toBe(1);
+  });
+
   it("shows a preview's Provisional badge away from Import mid-run, and clears it on a CLI run's final pass", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const t0 = Date.parse("2026-12-03T10:00:00Z");
@@ -316,6 +368,50 @@ describe("conversation detail", () => {
     await user.click(evidence);
     await waitFor(() => expect(document.getElementById("msg-c0a1e2b3-0022-4f00-9a00-000000000022-m0")).toHaveFocus());
     expect(screen.getByRole("link", { name: /Open in ChatGPT/ })).toHaveAttribute("href", "https://chatgpt.com/c/c0a1e2b3-0022-4f00-9a00-000000000022");
+  });
+
+  it("badges a provisional result in the header and explains it in the classification summary", async () => {
+    const api = createMockApi();
+    const real = api.getConversation.bind(api);
+    vi.spyOn(api, "getConversation").mockImplementation(async (id) => {
+      const d = await real(id);
+      return { ...d, conversation: { ...d.conversation, provisional: true }, result: d.result && { ...d.result, provisional: true } };
+    });
+    renderApp("/conversations/c0a1e2b3-0022-4f00-9a00-000000000022", { api });
+    const heading = await screen.findByRole("heading", { level: 1 });
+    const header = heading.closest("div.flex.flex-col") as HTMLElement;
+    const badge = within(header).getByTestId("provisional-badge");
+    expect(badge).toHaveTextContent("Provisional");
+    // Right before the decision badge, as in every other view.
+    expect(badge.nextElementSibling).toHaveAttribute("data-decision");
+    expect(await screen.findByTestId("provisional-note")).toHaveTextContent(/final analysis after the sync replaces it/);
+  });
+
+  it("shows neither for a final result", async () => {
+    renderApp("/conversations/c0a1e2b3-0022-4f00-9a00-000000000022");
+    await screen.findByRole("list", { name: "Messages" });
+    expect(screen.queryByTestId("provisional-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("provisional-note")).not.toBeInTheDocument();
+  });
+});
+
+describe("search palette", () => {
+  it("badges a provisional result", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi();
+    const real = api.search.bind(api);
+    vi.spyOn(api, "search").mockImplementation(async (...args) => {
+      const r = await real(...args);
+      return { items: r.items.map((it, i) => ({ ...it, provisional: i === 0 })) };
+    });
+    renderApp("/", { api });
+    await user.click(await screen.findByRole("button", { name: "Search conversations" }));
+    await user.type(screen.getByPlaceholderText("Search in Hebrew or English…"), "nozzle");
+    const options = await screen.findAllByRole("option", {}, { timeout: 3000 });
+    const conversations = options.filter((o) => o.getAttribute("data-value")?.startsWith("conv-"));
+    expect(conversations.length).toBeGreaterThan(1);
+    expect(within(conversations[0] as HTMLElement).getByTestId("provisional-badge")).toHaveTextContent("Provisional");
+    expect(screen.getAllByTestId("provisional-badge")).toHaveLength(1);
   });
 });
 
