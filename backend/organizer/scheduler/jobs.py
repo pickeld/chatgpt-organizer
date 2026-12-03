@@ -1,10 +1,12 @@
 """APScheduler wiring: a periodic incremental sync, queued through the job runner (never run inline), plus a
 one-shot live catch-up (`scheduler/catch_up.py`) that never moves the interval grid.
 
-The one-shot is reconciled from persisted state at `start`, at `reschedule`, and after every sync job (scheduled,
-catch-up, or `Sync now` through `track`). When it fires it is checked again, and once more when its queued job
-starts: a newer manual run, a longer cooldown or a pause can cancel or postpone it. It is queued as a deduplicated
-`sync` job like the interval tick, so at most one sync is queued or running.
+The one-shot is reconciled from persisted state at `start`, at `reschedule`, after every sync job (scheduled,
+catch-up, or `Sync now` through `track`) and after a probe. When it fires it is checked again, and once more when
+its queued job starts: a newer manual run, a longer cooldown or a pause can cancel or postpone it. It is queued as
+a deduplicated `sync` job like the interval tick, so at most one sync is queued or running. A catch-up job that
+runs marks its attempt dispatched first, so it is used once whatever the run does; an interval tick merged into a
+catch-up job that is no longer due still gets its plain sync.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ class SyncScheduler:
         self._sync_kwargs = dict(sync_kwargs or {})
         self._lock = threading.RLock()  # one reconcile / dispatch at a time
         self._armed_attempt: str | None = None
+        self._catch_up_jobs: dict[str, bool] = {}  # queued catch-up job id -> an interval tick merged into it
 
     @property
     def interval_minutes(self) -> int:
@@ -88,7 +91,7 @@ class SyncScheduler:
         sched.start()
         self._sched = sched
         log.info("scheduler started", extra={"interval_minutes": self.interval_minutes})
-        self._reconcile_safely()
+        self.reconcile_safely()
 
     def shutdown(self) -> None:
         if self._sched is not None:
@@ -100,7 +103,7 @@ class SyncScheduler:
         if self._sched is not None:
             self._sched.reschedule_job(SYNC_JOB_ID, trigger=self._interval(minutes))
             log.info("scheduler rescheduled", extra={"interval_minutes": minutes})
-            self._reconcile_safely()
+            self.reconcile_safely()
 
     def _interval(self, minutes: int) -> IntervalTrigger:
         return IntervalTrigger(minutes=minutes, start_date=_dt(self._now()) + timedelta(minutes=minutes))
@@ -115,33 +118,47 @@ class SyncScheduler:
         db, get_settings, extra = self.db, self.get_settings, self._sync_kwargs
 
         def body(ctx: JobContext) -> dict[str, Any]:
-            if catch_up_run and not self._due():
-                return {"skipped": "catch_up_not_due"}  # a newer run, a longer cooldown or a pause since it fired
+            if catch_up_run:
+                with self._lock:
+                    merged = self._catch_up_jobs.pop(ctx.job_id, False)
+                    cu = self._due(exclude_job=ctx.job_id)
+                    if cu is not None:
+                        catch_up.mark_dispatched(db, cu.attempt)  # single use, even if this run crashes or is busy
+                if cu is None and not merged:
+                    return {"skipped": "catch_up_not_due"}  # a newer run, a longer cooldown or a pause since it fired
             return run_sync(db, get_settings(), actor="scheduler", progress=ctx.progress, on_stage=ctx.set_stage,
                             job_id=ctx.job_id, job_kind="sync", **extra)
 
         def job(ctx: JobContext) -> dict[str, Any] | None:
-            return self.track(lambda: body(ctx))
+            try:
+                return self.track(lambda: body(ctx))
+            finally:
+                with self._lock:
+                    self._catch_up_jobs.pop(ctx.job_id, None)
 
-        job_id = self.runner.submit("sync", job, dedupe=True)
+        with self._lock:
+            job_id = self.runner.submit("sync", job, dedupe=True)
+            if catch_up_run:
+                self._catch_up_jobs.setdefault(job_id, False)
+            elif job_id in self._catch_up_jobs:
+                self._catch_up_jobs[job_id] = True  # an interval tick merged into a queued catch-up: keep its scan
         self.last_enqueued_at = _iso(self._now())
         return job_id
 
     def track(self, fn: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
         """Run a sync job body, then reconcile the catch-up. A local failure (an exception, or a pipeline error
-        behind a kept import) means the live attempt this job made never chains. Reconciling never masks the
-        body's result or exception."""
-        started = _iso(self._now())
+        behind a kept import) means the latest live attempt never chains. Reconciling never masks the body's
+        result or exception."""
         failed = True
         try:
             result = fn()
             failed = _failed_locally(result)
             return result
         finally:
-            self._reconcile_safely(failed_since=started if failed else None)
+            self.reconcile_safely(failed=failed)
 
     # -- catch-up --------------------------------------------------------------
-    def _decide(self) -> catch_up.Decision:
+    def _decide(self, *, exclude_job: str | None = None) -> catch_up.Decision:
         settings = self.get_settings()
         configured = False
         if settings.live_sync.enabled:
@@ -149,26 +166,27 @@ class SyncScheduler:
 
             configured = load_credentials(self._env).configured(settings.live_sync.auth_mode)
         return catch_up.plan(self.db, settings, now=self._now(), configured=configured, scheduler_active=self.active,
-                             first_tick=self.first_tick, jitter=self._jitter)
+                             first_tick=self.first_tick, jitter=self._jitter, exclude_job=exclude_job)
 
-    def _due(self) -> bool:
-        cu = self._decide().catch_up
-        return cu is not None and cu.gate <= self._now() + DUE_TOLERANCE_SECONDS
+    def _due(self, *, exclude_job: str) -> catch_up.CatchUp | None:
+        cu = self._decide(exclude_job=exclude_job).catch_up
+        return cu if cu is not None and cu.gate <= self._now() + DUE_TOLERANCE_SECONDS else None
 
-    def reconcile(self, *, failed_since: str | None = None) -> catch_up.Decision | None:
+    def reconcile(self, *, failed: bool = False) -> catch_up.Decision | None:
         """Count the latest attempt once, then arm, move or drop the one-shot to match the persisted state."""
         with self._lock:
             if self._sched is None:
                 return None
-            catch_up.note_attempt(self.db, self.get_settings(), failed_since=failed_since)
+            catch_up.note_attempt(self.db, self.get_settings(), failed=failed)
             decision = self._decide()
             self._arm(decision)
             self.last_decision = decision
             return decision
 
-    def _reconcile_safely(self, *, failed_since: str | None = None) -> None:
+    def reconcile_safely(self, *, failed: bool = False) -> None:
+        """`reconcile` for completion hooks (sync jobs, the probe): never raises."""
         try:
-            self.reconcile(failed_since=failed_since)
+            self.reconcile(failed=failed)
         except Exception as e:  # noqa: BLE001 - scheduling must never mask a sync result or stop the server
             log.error("catch-up reconcile failed", extra={"error_type": type(e).__name__})
 

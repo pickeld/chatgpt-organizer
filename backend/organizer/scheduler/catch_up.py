@@ -2,23 +2,31 @@
 
 A live attempt that stopped with work left over may be followed by one catch-up run, off the hourly grid
 (`scheduler/jobs.py` arms it as a one-shot job). It chains on `rate_limited` (also when the listings failed before
-an import), `budget_exhausted`, or a positive `pending_details` in the checkpoint that attempt just landed; never
-on `inventory_complete=false` or `coverage_unverified` alone. It is vetoed by a busy attempt, missing
-credentials, a credential echo, a pause code, a local import or pipeline failure, the daily cap, or the
-low-progress backoff.
+an import), `budget_exhausted`, or a positive `pending_details` in the checkpoint that attempt just landed, but only
+when that backlog fell below the previous checkpoint's; never on `inventory_complete=false` or
+`coverage_unverified` alone. It is vetoed by a busy attempt, missing credentials, a credential echo, a pause code,
+a local import or pipeline failure, the daily cap, or the low-progress backoff.
+
+Single use: each attempt gets at most one catch-up job. The job stores the attempt as `dispatched` before it runs
+`run_sync`, so a job that crashes, loses to a busy contender or a busy import lock, or is skipped, never re-arms
+for the same attempt; only a new live summary can chain again. A job that raises also suppresses the latest attempt.
 
 Everything here reads `sync_state` and the `jobs` table: it never contacts ChatGPT and never arms a job (status
 reads use it too). `run_live_sync`'s cooldown check under the outbound lock stays the final guard.
 
 Timing: `max(retry_at, now, last_finished + min_gap) + backoff + jitter`, armed only when that is earlier than the
-first interval tick that may start a live attempt (one after the cooldown and the min-gap). The 30-120 s jitter is
+first interval tick that may start a live attempt (one after the cooldown and the min-gap). The min-gap runs from
+the last attempt that sent a request: a refusal that sent nothing does not start it. After an `upstream_error` or
+`transport_error` stop the floor is at least 15 minutes after that attempt finished. The 30-120 s jitter is
 derived from the attempt, so reconciling the same attempt again (a restart) gives the same time.
 
 Backoff: the `sync_state` row `chatgpt_catch_up` keeps the last processed attempt (the live summary's
-`started_at`), the low-progress streak, and the attempt whose job failed locally (`suppressed`). The live sync's own
-`chatgpt_live` row is never written here. One low-progress attempt still gets the normal retry; consecutive ones
-wait 15, then 30 more minutes; after that only the hourly schedule runs until an attempt makes healthy progress (or
-leaves nothing to catch up on).
+`started_at`), the low-progress streak, the backlog at that attempt and the one before, the finish of the last
+attempt that sent a request, the attempt whose job failed locally (`suppressed`), and the attempt whose catch-up
+job ran (`dispatched`). The live sync's own `chatgpt_live` row is never written here. One low-progress attempt
+still gets the normal retry; consecutive ones wait 15, then 30 more minutes; after that only the hourly schedule
+runs until an attempt makes healthy progress (or lands with nothing to catch up on). An upstream or transport error
+stop always counts as low progress; a failed attempt never resets the streak.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ from typing import Any, Protocol
 
 from ..config import Settings
 from ..discovery.chatgpt_sync import _iso, _parse_iso, load_state
-from ..integrations.chatgpt_reader import PAUSE_CODES
+from ..integrations.chatgpt_reader import DEFAULT_COOLDOWN_SECONDS, PAUSE_CODES
 from ..storage.db import Database, dumps, loads, utcnow
 
 log = logging.getLogger(__name__)
@@ -43,6 +51,7 @@ BACKOFF_SECONDS = (0.0, 15 * 60.0, 30 * 60.0)  # low-progress streak 1, 2, 3; a 
 DAY_SECONDS = 24 * 3600
 SYNC_JOB_KINDS = ("sync", "chatgpt_sync")
 TRIGGER_CODES = ("rate_limited", "budget_exhausted")
+ERROR_STOP_CODES = frozenset({"upstream_error", "transport_error"})  # never healthy; 15 min floor before chaining
 VETO_CODES = frozenset({"busy", "not_configured", "credential_echo", "import_failed", "pipeline_failed"}) | PAUSE_CODES
 
 FirstTick = Callable[[float], float | None]  # the first interval tick at or after a time (epoch s), or None
@@ -120,67 +129,108 @@ def veto(last: dict[str, Any]) -> str | None:
     return code if code in VETO_CODES else None
 
 
-def started_jobs(db: Database, now: float) -> int:
-    """Sync jobs (hourly, manual and catch-up) started in the last 24 hours."""
+def _backlog_fell(state: dict[str, Any], last: dict[str, Any], row: dict[str, Any]) -> bool:
+    """The backlog `last` landed is smaller than the checkpoint's before it (or there is nothing to compare)."""
+    before = _count(row.get("backlog_before") if row.get("attempt") == last["started_at"] else row.get("backlog"))
+    return before is None or _landed_pending(state, last) < before
+
+
+def started_jobs(db: Database, now: float, *, exclude_job: str | None = None) -> int:
+    """Sync jobs (hourly, manual and catch-up) started in the last 24 hours, except `exclude_job` (the job asking)."""
     marks = ",".join("?" * len(SYNC_JOB_KINDS))
-    return int(db.scalar(f"SELECT COUNT(*) FROM jobs WHERE kind IN ({marks}) AND started_at >= ?",  # noqa: S608
-                         (*SYNC_JOB_KINDS, _iso(now - DAY_SECONDS))) or 0)
+    sql = f"SELECT COUNT(*) FROM jobs WHERE kind IN ({marks}) AND started_at >= ?"  # noqa: S608
+    params: tuple[Any, ...] = (*SYNC_JOB_KINDS, _iso(now - DAY_SECONDS))
+    if exclude_job is not None:
+        sql, params = sql + " AND id != ?", (*params, exclude_job)
+    return int(db.scalar(sql, params) or 0)
 
 
-def automatic_floor(state: dict[str, Any], settings: Settings) -> float:
+def last_sent_finished(state: dict[str, Any], row: dict[str, Any]) -> float | None:
+    """When the last live attempt that sent a request finished. A refusal that sent nothing never counts."""
+    times = [_parse_iso(row.get("sent_finished_at"))]
+    last = _last_run(state)
+    if last is not None and (_count(last.get("requests")) or 0) > 0:
+        times.append(_parse_iso(last.get("finished_at")))
+    return max((t for t in times if t is not None), default=None)
+
+
+def automatic_floor(state: dict[str, Any], settings: Settings, row: dict[str, Any]) -> float:
     """Before this time no automatic live attempt starts: the cooldown, and the min-gap after the last attempt."""
     floor = _parse_iso(state.get("retry_at")) or 0.0
     cfg = settings.organizer.sync
-    last = _last_run(state)
-    if cfg.catch_up_enabled and last is not None:
-        finished = _parse_iso(last.get("finished_at"))
-        if finished is not None:
-            floor = max(floor, finished + cfg.catch_up_min_gap_minutes * 60)
+    if cfg.catch_up_enabled and (finished := last_sent_finished(state, row)) is not None:
+        floor = max(floor, finished + cfg.catch_up_min_gap_minutes * 60)
     return floor
 
 
-def note_attempt(db: Database, settings: Settings, *, failed_since: str | None = None) -> dict[str, Any]:
+def _next_streak(state: dict[str, Any], last: dict[str, Any], streak: int, min_progress: int) -> int:
+    if _issue_code(last) in ERROR_STOP_CODES:
+        return streak + 1
+    if (_count(last.get("details_fetched")) or 0) >= min_progress:
+        return 0
+    if trigger(state, last) is not None:
+        return streak + 1
+    if veto(last) is None and last.get("status") != "failed":
+        return 0  # landed with nothing left to catch up on
+    return streak
+
+
+def _save_row(c: Any, row: dict[str, Any]) -> None:
+    c.execute(
+        "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, status = excluded.status, "
+        "details = excluded.details",
+        (STATE_ID, utcnow(), None, None, dumps(row)))
+
+
+def _read_row(c: Any) -> dict[str, Any]:
+    r = c.execute("SELECT details FROM sync_state WHERE id = ?", (STATE_ID,)).fetchone()
+    row = loads(r["details"], {}) if r is not None else {}
+    return row if isinstance(row, dict) else {}
+
+
+def note_attempt(db: Database, settings: Settings, *, failed: bool = False) -> dict[str, Any]:
     """Count the latest live attempt into the low-progress streak once; returns the row.
 
-    Not an attempt: one that sent no request (a cooldown or credential refusal) or lost to another run (`busy`), or
-    one already counted (a restart, another reconcile). `failed_since`: the job that just ran started then and failed
-    locally, so its live attempt (if it made one) never chains.
+    Not counted: one that sent no request (a cooldown or credential refusal) or lost to another run (`busy`), or
+    one already counted (a restart, another reconcile). `failed`: the job that just ran failed locally (an
+    exception, or a pipeline error behind a kept import), so the latest attempt never chains, whichever job made it.
     """
     min_progress = settings.organizer.sync.catch_up_min_progress
     with db.tx() as c:
-        r = c.execute("SELECT details FROM sync_state WHERE id = ?", (STATE_ID,)).fetchone()
-        row = loads(r["details"], {}) if r is not None else {}
-        row = row if isinstance(row, dict) else {}
+        row = _read_row(c)
         state = load_state(db)
         last = _last_run(state)
         changed = False
-        if last is not None and last["started_at"] != row.get("attempt") and (_count(last.get("requests")) or 0) > 0 \
-                and last.get("status") != "busy":
-            streak = _count(row.get("streak")) or 0
-            if (_count(last.get("details_fetched")) or 0) >= min_progress:
-                streak = 0
-            elif trigger(state, last) is not None:
-                streak += 1
-            elif veto(last) is None:
-                streak = 0  # nothing left to catch up on
-            row.update(attempt=last["started_at"], streak=streak, counted_at=utcnow())
+        if last is not None and last["started_at"] != row.get("attempt") and (_count(last.get("requests")) or 0) > 0:
+            row.update(attempt=last["started_at"], counted_at=utcnow())
+            if isinstance(last.get("finished_at"), str):
+                row["sent_finished_at"] = last["finished_at"]
+            if last.get("status") != "busy":
+                row.update(streak=_next_streak(state, last, _count(row.get("streak")) or 0, min_progress),
+                           backlog_before=row.get("backlog"), backlog=backlog(state))
             changed = True
-        if failed_since is not None and last is not None and last["started_at"] >= failed_since \
-                and row.get("suppressed") != last["started_at"]:
+        if failed and last is not None and row.get("suppressed") != last["started_at"]:
             row["suppressed"] = last["started_at"]
             changed = True
         if changed:
-            c.execute(
-                "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?,?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, status = excluded.status, "
-                "details = excluded.details",
-                (STATE_ID, utcnow(), None, None, dumps(row)))
+            _save_row(c, row)
     return row
 
 
+def mark_dispatched(db: Database, attempt: str) -> None:
+    """A catch-up job for `attempt` is about to run: no other catch-up job is ever armed for that attempt."""
+    with db.tx() as c:
+        row = _read_row(c)
+        row["dispatched"] = attempt
+        _save_row(c, row)
+
+
 def plan(db: Database, settings: Settings, *, now: float, configured: bool, scheduler_active: bool,
-         first_tick: FirstTick, jitter: Callable[[str], float] = default_jitter) -> Decision:
-    """Whether a catch-up is permitted now, and its timing. A local read: never arms or sends anything."""
+         first_tick: FirstTick, jitter: Callable[[str], float] = default_jitter,
+         exclude_job: str | None = None) -> Decision:
+    """Whether a catch-up is permitted now, and its timing. A local read: never arms or sends anything.
+    `exclude_job`: the running catch-up job asking, which does not count toward the daily cap."""
     cfg = settings.organizer.sync
     if not settings.live_sync.enabled:
         return Decision(None, "disabled")
@@ -201,18 +251,25 @@ def plan(db: Database, settings: Settings, *, now: float, configured: bool, sche
     if (cause := trigger(state, last)) is None:
         return Decision(None, "no_trigger")
     row = load_row(db)
+    if row.get("dispatched") == last["started_at"]:
+        return Decision(None, "already_dispatched")
     if row.get("suppressed") == last["started_at"]:
         return Decision(None, "local_failure")
-    if started_jobs(db, now) >= cfg.catch_up_max_runs_per_day:
+    if cause == "pending_details" and not _backlog_fell(state, last, row):
+        return Decision(None, "backlog_not_shrinking")
+    if started_jobs(db, now, exclude_job=exclude_job) >= cfg.catch_up_max_runs_per_day:
         return Decision(None, "daily_cap")
     streak = _count(row.get("streak")) or 0  # of the latest attempt that sent a request
     if streak > len(BACKOFF_SECONDS):
         return Decision(None, "low_progress")
     backoff = BACKOFF_SECONDS[max(streak, 1) - 1]
-    floor = automatic_floor(state, settings)
+    tick_floor = floor = automatic_floor(state, settings, row)
+    finished = _parse_iso(last.get("finished_at"))
+    if _issue_code(last) in ERROR_STOP_CODES and finished is not None:
+        floor = max(floor, finished + DEFAULT_COOLDOWN_SECONDS)
     gate = floor + backoff
     at = max(floor, now) + backoff + jitter(last["started_at"])
-    cu = CatchUp(attempt=last["started_at"], trigger=cause, gate=gate, at=at, tick=first_tick(floor))
+    cu = CatchUp(attempt=last["started_at"], trigger=cause, gate=gate, at=at, tick=first_tick(tick_floor))
     return Decision(cu, "catch_up" if cu.armable else "interval_sooner")
 
 
@@ -233,7 +290,7 @@ def live_schedule(db: Database, settings: Settings, live: dict[str, Any], sched:
     if sched is None or not sched.active or not live.get("enabled") or not live.get("configured") \
             or live.get("paused"):
         return out
-    floor = max(automatic_floor(state, settings), now)
+    floor = max(automatic_floor(state, settings, load_row(db)), now)
     options: list[tuple[float, str]] = []
     if (at := sched.catch_up_at()) is not None and at >= floor:
         options.append((at, "catch_up"))

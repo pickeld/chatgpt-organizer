@@ -82,7 +82,12 @@ async def probe(request: Request, body: ChatGPTProbeIn, actor: str = Depends(get
 
     def job(ctx: JobContext) -> dict[str, Any]:
         ctx.progress(0.1, f"checking the ChatGPT connection ({body.auth_mode})")
-        return {"probe": mod.run_probe(db, app_state.settings, body.auth_mode, actor=actor)}
+        try:
+            return {"probe": mod.run_probe(db, app_state.settings, body.auth_mode, actor=actor)}
+        finally:
+            sched = getattr(app_state, "scheduler", None)  # a 429 here stores a cooldown: move or drop the catch-up
+            if sched is not None:
+                sched.reconcile_safely()
 
     return {"job_id": await run_in_threadpool(runner.submit, "chatgpt_probe", job, dedupe=True,
                                               dedupe_key=body.auth_mode)}

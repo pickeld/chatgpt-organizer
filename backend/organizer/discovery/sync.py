@@ -103,18 +103,17 @@ def pending_conversations(db: Database) -> int:
         "AND (analyzed_hash IS NULL OR analyzed_hash != content_hash)") or 0)
 
 
-def _within_min_gap(state: dict[str, Any], settings: Settings, now: float) -> bool:
-    """An automatic live attempt this soon after the last one finished is skipped (with catch-up runs on, a tick
-    right after a catch-up run must not crawl again). Off with the catch-up kill switch."""
+def _within_min_gap(db: Database, settings: Settings, now: float) -> bool:
+    """An automatic live attempt this soon after the last one that sent a request is skipped (with catch-up runs
+    on, a tick right after a catch-up run must not crawl again). Off with the catch-up kill switch."""
+    from ..scheduler import catch_up
+    from . import chatgpt_sync
+
     cfg = settings.organizer.sync
-    last = state.get("last_run")
-    if not cfg.catch_up_enabled or not isinstance(last, dict) or not isinstance(last.get("finished_at"), str):
+    if not cfg.catch_up_enabled:
         return False
-    try:
-        finished = datetime.fromisoformat(last["finished_at"].replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return False
-    return 0 <= now - finished < cfg.catch_up_min_gap_minutes * 60
+    finished = catch_up.last_sent_finished(chatgpt_sync.load_state(db), catch_up.load_row(db))
+    return finished is not None and 0 <= now - finished < cfg.catch_up_min_gap_minutes * 60
 
 
 def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", progress: Progress = None,
@@ -127,7 +126,8 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
 
     `unattended` (default: `actor == "scheduler"`) makes the live step respect a pause after an auth / access /
     schema failure; an operator's run clears it. An unattended live step is also skipped (`min_gap`) within
-    `sync.catch_up_min_gap_minutes` of the last live attempt while catch-up runs are on. `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests).
+    `sync.catch_up_min_gap_minutes` of the last live attempt that sent a request while catch-up runs are on.
+    `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests).
     `job_id` / `job_kind` identify the job for the live step's `running` progress (None for the CLI); `on_stage`
     gets the live and pipeline stages, `events` the live step's significant count-only lines (CLI).
 
@@ -176,7 +176,7 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
 
         automatic = actor == "scheduler" if unattended is None else unattended
         wall = (live_kwargs or {}).get("wall") or time.time
-        if automatic and _within_min_gap(chatgpt_sync.load_state(db), settings, wall()):
+        if automatic and _within_min_gap(db, settings, wall()):
             live = {"summary": None, "skipped": "min_gap", "import": None, "verification": None, "landed": False}
         else:
             live = chatgpt_sync.run_live_sync(
