@@ -21,8 +21,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import math
 import re
+import sqlite3
 import stat
 import threading
 import unicodedata
@@ -46,6 +48,8 @@ from ..discovery.snapshots import SnapshotRow, create_snapshot, snapshot_rows
 from ..models import ParsedConversation, ParsedExport, ParsedMessage, ParsedProject, SharingStatus
 from ..storage.db import Database, dumps, loads, new_id, utcnow
 from ..storage.repo import upsert_project
+
+log = logging.getLogger(__name__)
 
 Progress = Callable[[float, str], None] | None
 
@@ -172,8 +176,11 @@ def _to_iso(value: Any) -> str | None:
 
 def _epoch(value: Any) -> float | None:
     """Best-effort numeric timestamp for ordering."""
-    if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:  # an integer too large for a float
+            return None
     iso = _to_iso(value)
     if iso is None:
         return None
@@ -400,6 +407,10 @@ class ParseStats:
     missing_fields: Counter[str] = field(default_factory=Counter)
     custom_instructions_skipped: int = 0
 
+    def copy(self) -> ParseStats:
+        return ParseStats(Counter(self.content_types), Counter(self.unknown_content_types), Counter(self.skipped),
+                          Counter(self.missing_fields), self.custom_instructions_skipped)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "content_types": dict(sorted(self.content_types.items())),
@@ -476,7 +487,8 @@ def _extract_content(
 
 def _message_attachments(meta: dict[str, Any], asset_names: dict[str, str]) -> list[dict[str, Any]]:
     out = []
-    for a in meta.get("attachments") or []:
+    raw = meta.get("attachments")
+    for a in raw if isinstance(raw, list) else []:
         if not isinstance(a, dict):
             continue
         aid = a.get("id") if isinstance(a.get("id"), str) else None
@@ -1327,6 +1339,23 @@ class _ImportRun:
         self.prev_rows: dict[str, SnapshotRow] = {}
         self.observed_at = now  # provider runs: when the source was read (stored with provider names)
 
+    def mark(self, cid: str | None) -> tuple[Any, ...]:
+        """The in-memory state one object's write may change (`restore` undoes it with its savepoint)."""
+        return (cid, cid in self.status_by_id, self.status_by_id.get(cid or ""), self.snap_rows.get(cid or ""),
+                Counter(self.counts), set(self.projects_seen), len(self.membership_events), self.export_newest)
+
+    def restore(self, mark: tuple[Any, ...]) -> None:
+        cid, had, status, snap, counts, projects, events, newest = mark
+        if cid is not None:
+            self.status_by_id.pop(cid, None)
+            self.snap_rows.pop(cid, None)
+            if had:
+                self.status_by_id[cid] = status
+            if snap is not None:
+                self.snap_rows[cid] = snap
+        self.counts, self.projects_seen, self.export_newest = counts, projects, newest
+        del self.membership_events[events:]
+
     def write_batch(self, batch: list[ParsedConversation]) -> None:
         if not batch:
             return
@@ -1712,6 +1741,14 @@ def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha
             "missing_fields": missing_fields}
 
 
+# What one odd but validated object can raise while it is parsed or written (a lone surrogate, a value of the wrong
+# type, an integer too large to bind): that object is skipped, the rest of its batch commits. Anything else (the
+# database itself: locked, full, read-only) fails the whole batch.
+OBJECT_WRITE_ERRORS: tuple[type[Exception], ...] = (
+    ArithmeticError, LookupError, TypeError, ValueError, AttributeError, RecursionError,
+    sqlite3.IntegrityError, sqlite3.DataError)
+
+
 class ProviderWriter:
     """One live sync run's import: one `imports` row, several committed write batches, one final snapshot.
 
@@ -1723,6 +1760,10 @@ class ProviderWriter:
     membership changes in its own transaction; `finalize()` writes the remaining listed fallback, carries every
     unobserved conversation forward (`observed = 0`, never marked missing unless `complete`) and publishes the one
     snapshot. After a failed batch the in-memory state may not match the database: call `fail()`, never `finalize()`.
+
+    Each detail and each project is written under its own savepoint: one that raises an `OBJECT_WRITE_ERRORS` error
+    is rolled back alone (database and in-memory state) and listed in `rejected` / `rejected_projects` for that
+    flush, so the caller can defer it.
     """
 
     def __init__(self, db: Database, *, run_id: str, actor: str, observed_at: str | None = None):
@@ -1738,6 +1779,25 @@ class ProviderWriter:
         self.stats = ParseStats()
         self.warnings: list[str] = []
         self.previously_present = 0
+        self.rejected: list[str] = []  # conversation ids the last flush could not store
+        self.rejected_projects: list[str] = []  # project ids the last flush could not store
+
+    def _isolated(self, c: Any, cid: str | None, write: Callable[[], Any]) -> tuple[bool, Any]:
+        """(True, result) or, when `write` raised an object error, (False, None) with its effects undone."""
+        mark, stats, warnings = self.run.mark(cid), self.stats.copy(), len(self.warnings)
+        c.execute("SAVEPOINT live_object")
+        try:
+            result = write()
+        except OBJECT_WRITE_ERRORS as e:
+            c.execute("ROLLBACK TO live_object")
+            c.execute("RELEASE live_object")
+            self.run.restore(mark)
+            self.stats = stats
+            del self.warnings[warnings:]
+            log.warning("live sync skipped an object it could not store", extra={"error_type": type(e).__name__})
+            return False, None
+        c.execute("RELEASE live_object")
+        return True, result
 
     def open(self, expected_snapshot_id: str | None) -> None:
         recover_interrupted_imports(self.db)
@@ -1778,13 +1838,22 @@ class ProviderWriter:
             raise RuntimeError("the live import is already closed")
         by_id = {obj.get("conversation_id", obj.get("id")): ev for obj, ev in details}
         accepted = 0
+        rejected: list[str] = []
+        rejected_projects: list[str] = []
         with self.db.tx() as c:
             import_id = self._row(c)
             for project in projects:
-                _apply_provider_project(c, self.run, project, actor=self.actor)
+                ok, _ = self._isolated(c, None, lambda p=project: _apply_provider_project(c, self.run, p,
+                                                                                      actor=self.actor))
+                if not ok:
+                    rejected_projects.append(project.id)
             for obj, _ev in details:
-                if _write_provider_detail(c, self.run, obj, self.stats, self.warnings,
-                                          lambda cid: by_id.get(cid, ProviderEvidence())):
+                cid = obj.get("conversation_id", obj.get("id"))
+                ok, written = self._isolated(c, cid, lambda o=obj: _write_provider_detail(
+                    c, self.run, o, self.stats, self.warnings, lambda i: by_id.get(i, ProviderEvidence())))
+                if not ok:
+                    rejected.append(cid)
+                elif written:
                     accepted += 1
             self._observe(c, listed)
             for ev in self.run.membership_events:
@@ -1796,6 +1865,7 @@ class ProviderWriter:
         self.import_id = import_id
         self.batches += 1
         self.imported += accepted
+        self.rejected, self.rejected_projects = rejected, rejected_projects
         return accepted
 
     def finalize(self, *, listed: Sequence[tuple[str, ProviderEvidence]] = (), warnings: Sequence[str] = (),

@@ -74,6 +74,12 @@ def detail_requests(fake: FakeChatGPT) -> int:
     return fake.count("get_conversation")
 
 
+def _newest_first(fake: FakeChatGPT) -> list[str]:
+    """Versioned conversations in the order a first run fetches them."""
+    return sorted((c for c, v in fake.convs.items() if v.get("update_time")),
+                  key=lambda c: (-fake.convs[c]["update_time"], c))
+
+
 def synthetic(n: int) -> dict[str, dict]:
     base = next(c for c in fixture_conversations() if c.get("update_time") and not c.get("is_archived")
                 and c.get("conversation_template_id") is None and "conversation_template_id" in c)
@@ -150,24 +156,34 @@ def test_staged_bytes_flush_early_and_never_stop_the_run(db, live):
     s = res["summary"]
     assert sum(sizes) > live.live_sync.max_staged_bytes  # the run's total exceeds one batch's limit
     assert s["status"] == "succeeded" and s["conversations_imported"] == 38
-    assert 1 < res["import"]["stats"]["write_batches"] < 38
+    assert 1 < res["import"]["stats"]["write_batches"] <= math.ceil(38 / 2) + 1  # staged bytes reset per batch
 
 
-def test_one_oversize_detail_keeps_the_safe_tail(db, live):
+def test_an_oversize_detail_is_skipped_and_deferred(db, live):
+    live.live_sync.batch_size = 5
     fake = FakeChatGPT()
     limit = 2 * max(len(json.dumps(c).encode()) for c in fake.convs.values()) + 10
     live.live_sync.max_staged_bytes = limit
-
-    def hook(op, req):
-        if op == "get_conversation" and detail_requests(fake) == 4:
-            fake.detail_override[req.url.path.rsplit("/", 1)[1]] = (200, JSON_CT, b" " * (limit + 1))
-
-    fake.on_request = hook
+    big = _newest_first(fake)[3]
+    fake.detail_override[big] = (200, JSON_CT, b" " * (limit + 1))
     res = run(db, live, fake)
     s = res["summary"]
-    assert s["status"] == "partial" and s["issue"]["code"] == "budget_exhausted"
-    assert s["conversations_imported"] == s["details_fetched"] == 3 and s["snapshot_id"]
-    assert db.scalar("SELECT COUNT(*) FROM conversations") == 3
+    assert s["status"] == "partial" and s["issue"]["code"] == "coverage_unverified" and s["snapshot_id"]
+    assert s["conversations_imported"] == s["details_fetched"] == 37 and s["requests"] == len(fake.requests)
+    assert any("over the response size limit" in w for w in res["import"]["warnings"])
+    assert not any("budget" in w for w in res["import"]["warnings"])
+    assert set(chatgpt_sync.load_state(db)["deferred"]["conversations"]) == {big}
+    assert db.scalar("SELECT COUNT(*) FROM conversations WHERE id = ?", (big,)) == 0
+    changed = _newest_first(fake)[-1]
+    fake.convs[changed]["update_time"] += 100_000  # a change ordered before it: a later run gets past it
+    fake.requests.clear()
+    s = run(db, live, fake)["summary"]
+    fetched = [r.url.path.rsplit("/", 1)[1] for r in fake.requests if "/conversation/" in r.url.path]
+    assert fetched[0] == changed and fetched[-1] == big and s["conversations_imported"] >= 1
+    del fake.detail_override[big]
+    s = run(db, live, fake)["summary"]
+    assert s["status"] == "succeeded" and db.scalar("SELECT COUNT(*) FROM conversations WHERE id = ?", (big,)) == 1
+    assert chatgpt_sync.load_state(db)["deferred"]["conversations"] == {}
 
 
 # --------------------------------------------------------------------------- controlled stops
@@ -472,13 +488,8 @@ def test_running_status_heartbeat_and_job_rules(db, live):
 
 
 def test_terminal_writes_clear_only_their_own_marker(db):
-    previous = chatgpt_sync.summary(utcnow(), "succeeded")
-    chatgpt_sync.record_run(db, previous, actor="t")
     _set_marker(db, _marker(updated_at=_iso(time.time())))
     busy = chatgpt_sync.summary(utcnow(), "busy", issue={"code": "busy", "operation": None, "http_status": None})
-    chatgpt_sync.record_run(db, busy, actor="t", contender=True)
-    state = chatgpt_sync.load_state(db)
-    assert state["last_run"] == previous and state["current_run"]["run_id"] == "live_x"
     chatgpt_sync.record_run(db, busy, actor="t", run_id="live_other")
     assert chatgpt_sync.load_state(db)["current_run"]["run_id"] == "live_x"
     done = chatgpt_sync.summary(utcnow(), "succeeded")

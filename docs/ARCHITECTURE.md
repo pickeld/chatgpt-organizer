@@ -136,12 +136,16 @@ All functions take a `Database` first. Async functions are async because they ma
   rows and a `running` imports row (recovered as failed by the next import, run or server start), the previous
   snapshot unchanged and a marker whose heartbeat expires; the next run skips committed comparable bodies. A
   403, an odd shape or a credential echo on one detail or one project listing skips that object (partial run)
-  and retries it last next time; five such failures in a row on fresh objects stop the run. A listing item's
+  and retries it last next time; five such failures in a row on fresh objects stop the run. A detail over the
+  response size limit (`ResponseTooLarge`, not a stop) is skipped and retried last the same way, and so is a
+  validated detail or project whose values cannot be stored: each is written under its own savepoint, and one
+  that raises a data error (`export_importer.OBJECT_WRITE_ERRORS`) is rolled back alone while the rest of its
+  batch commits. A listing item's
   null project is evidence only when the chat's last known project was scanned cleanly without it.
   `run_live_ingest` (`Sync now`: + pipeline),
   `run_probe(db, settings, mode, *, actor) -> ProbeReport` (receipt per mode in `sync_state['chatgpt_probe:<mode>']`),
   `live_sync_status(db, settings) -> LiveSyncStatus` (with `running`: the marker while its heartbeat is at most
-  120 s old and its job, if any, is running; a local read that never recovers or changes anything),
+  its `heartbeat_ttl` old, 120 s or twice the request timeout plus 30 s, and its job, if any, is running; a local read that never recovers or changes anything),
   `outbound_lock(settings)` (one outbound run per data directory across processes, separate from the import
   lock). `discovery.sync.run_sync` calls `run_live_sync` after the inbox (with the import lock released) and
   before its single pipeline pass when `ORGANIZER_LIVE_SYNC_ENABLED` is on.

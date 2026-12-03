@@ -162,3 +162,77 @@ choices the plan left open.
 - **Not done.** The probe job does not set a `probe` stage (optional in §3.8; the frontend has no label for it).
 - **Frontend plan.** [live-sync-frontend.md](live-sync-frontend.md) got a short "superseded by batching" section
   instead of in-place rewrites; the prior backend plan's lock and 429 rules are marked superseded in place.
+
+## After review
+
+Backend review fixes (Claude, 2026-12-03), on top of `eb33bd2`; the review is the crew's
+`review-batching-backend/REVIEW.md` (scratch). No migration: the marker gains an internal `heartbeat_ttl` (an old
+marker without it uses 120 s), and the deferral, summary and state formats are unchanged, so the database of the
+production run already in progress needs nothing.
+
+- **M1, one odd object.** Fixed at three layers. The reader replaces lone UTF-16 surrogates with U+FFFD in every
+  decoded string and key (titles, bodies, project names, instructions). `precise_epoch` and `_epoch` return
+  `None` for integers too large for a float and for times after 9999-12-31, and `_message_attachments` iterates
+  only a list. Behind that, `ProviderWriter.flush` writes each detail and each project under its own savepoint:
+  a data error (`OBJECT_WRITE_ERRORS`: value, type, overflow, Unicode, lookup and recursion errors, SQLite
+  integrity and data errors) rolls back that object alone, database and in-memory run state, and the rest of
+  the batch commits. A detail whose evidence cannot be resolved is skipped the same way before staging. A
+  skipped object is counted (`fetched` still counts the detail), deferred to the end of the queue, gets a warning
+  and makes the run `partial` / `coverage_unverified`. Its listing evidence is still observed but never
+  verifies a plan item. Any other error (`sqlite3.OperationalError`, `RuntimeError`, `OSError`, …) is still a
+  local failure of the whole batch (`import_failed`). Five fresh details in a row that cannot be stored stop the
+  run as `upstream_changed` (a pause), like five 403s.
+- **M2, oversize detail.** The reader raises `ResponseTooLarge` (a `BudgetExhausted`) for the per-response size
+  limit. The run skips and defers that conversation and goes on (it used one request, not the budget), with the
+  warning "over the response size limit". This replaces the plan's "stop" for this case; a listing page over the
+  limit still ends that listing as `budget_exhausted`.
+- **L1.** `_retire_stale_names` and `writer.fail()` are best effort, so the outcome reaches `_finish`. The run's
+  `_Outcome` is created by `run_live_sync` and filled in place, and `_finish` runs inside the same guard. After
+  any unexpected error, a known upstream stop is recorded (`failed` summary with the stop as `issue`, its
+  cooldown and pause, the marker cleared) before `LiveSyncCrashed`. Without a stop only the marker is cleared, as
+  before.
+- **L2.** A 429 retry needs `min(request_timeout, 5 s)` of deadline left after its wait. A retry that still runs
+  out of requests or time re-raises the 429, so the run stays `rate_limited` with its cooldown.
+- **L3.** `_get` never retries a 429 whose operation is not its own (a cached session-exchange failure).
+- **L4.** The final listed fallback is resolved before `anomalies()`.
+- **L5.** `run_probe` rechecks the cooldown under the outbound lock (`CoolingDown`, no request sent). It writes
+  its receipt and a 429 cooldown of `max(now + 15 min, Retry-After, stored)` before releasing the lock.
+- **L6.** Fixed with the TTL, not a ticker: the marker carries `heartbeat_ttl = max(120 s, 2 × request timeout
+  + 30 s)`, bounded to 630 s, which readers use. One request (and a lazy exchange before it) is the longest gap
+  between heartbeats; pace and retry waits still tick every 10 s. Defaults are unchanged (120 s).
+- **L7.** A `LiveSyncBusy` contender only audits `live_sync.run` and returns its `busy` summary; it never touches
+  `last_run`. `record_run(contender=…)` is gone. The pre-lock `not_configured` and cooldown refusals still record
+  `last_run`, as the review marked that a product decision.
+- **L8.** `publish_commit` also writes the job's `message` inside the batch transaction (job runs only), so each
+  commit reaches `job.message` past the 0.5 s throttle.
+- **L9.** `crawl(into=…)` fills the run's `Crawl` in place. A hard stop during the listings keeps the project
+  deferral and `projects_seen`; `conversations_seen` stays the marker's count while the listings are unfinished.
+- **L10.** `BudgetExhausted.limit` (`requests`, `deadline`, `size`) names the limit. The warning reads "request
+  budget used up (…)" or "fetch time limit reached (…)".
+- **L11.** A zone-less HTTP-date `Retry-After` is read as GMT.
+- **L12, docs.** API.md: `import_id` semantics (row written, not batch committed), the heartbeat TTL and the
+  "ahead" rule, the busy-contender rule, `write_batches`, the new `coverage_unverified` causes, the size rule, and
+  what the probe stores. DEPLOY.md: export uploads during the listings, with the real CLI message. ARCHITECTURE.md
+  covers the per-object savepoint and the TTL.
+- **L13, tests.** `tests/test_live_sync_hardening.py` has a regression test for each fix above; each failed on
+  `eb33bd2`. It also covers the gaps the review named: a failed first flush, a finalize-only failure, stale
+  details not counted as imported (also mid-run), the heartbeat and retry message during a long retry wait, and
+  the exact prod-run-1 shape. The byte-flush bound in `test_live_sync_batching.py` is now `≤ ceil(38/2) + 1`, and
+  its oversize test became the two-run M2 test (deferral cleared once the detail reads).
+- **Skipped L13 items:**
+  - The `RunSummary` without `conversations_imported` through both routes: the repro passes on `eb33bd2` and
+    the route code is unchanged.
+  - The seeded snapshot in the abrupt-interruption test: the crash path's snapshot handling is unchanged, and
+    the new crash tests assert the stored state.
+  - The ≥ 0.15 fraction floor: no progress code changed.
+  - A fault in `publish_commit`: it runs inside the batch transaction like any write, and the first-flush test
+    covers the rollback.
+  - The same-worker upload queue API test: no job-runner code changed.
+- **Repros that still fail, as intended:**
+  - `test_empty_account_import_id_without_a_batch` asserts the old API.md wording; the docs changed, not the
+    behavior.
+  - `test_refusal_replaces_active_last_run` (both cases): the product decision above.
+  - `test_exchange_fix_check[False]` asserted the old phantom retries.
+  - `test_wv_crash_after_429` expects a crash that no longer happens; its cooldown assertion holds.
+  - `test_probe_cooldown_race` and `test_probe_cooldown_scope` (the later-run case): the probe now refuses or
+    stores 15 minutes, so the run they expected is skipped.
