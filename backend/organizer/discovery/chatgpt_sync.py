@@ -11,12 +11,16 @@ One run (`run_live_sync`):
    (`export_importer.ProviderWriter`). A snapshot published by another import during the listings rejects the run
    (stale baseline) before any detail request. Details are fetched newest first (unversioned rows oldest-checked
    first, earlier failures last); every `batch_size` validated details (or earlier, before the staged bytes would
-   overflow) are committed in their own transaction, so inventory appears while the run continues. One final
-   transaction carries unobserved rows forward and publishes the run's one snapshot. A controlled stop (budget, or
-   a hard upstream failure after validated details) flushes the staged tail and finalizes a partial snapshot; a
-   hard failure before any validated detail publishes nothing.
+   overflow) are committed in their own transaction, so inventory appears while the run continues; the first
+   usable detail is committed on its own at once. Each committed batch's accepted ids go to a run-scoped preview
+   worker (`live_classify`) that classifies them while fetching continues (provisional results). After the last
+   fetch the reader is closed and one final transaction carries unobserved rows forward and publishes the run's
+   one snapshot. A controlled stop (budget, or a hard upstream failure after validated details) flushes the staged
+   tail and finalizes a partial snapshot; a hard failure before any validated detail publishes nothing.
 4. Verify plan items with fresh evidence only (memberships observed without conflict, observed provider names,
-   nothing marked after the run started), after the import lock is released.
+   nothing marked after the run started), after the import lock is released, and store the run's summary.
+5. Drain the preview worker (bounded; marker and heartbeat kept, stage `verify`), still under the outbound lock.
+   A kill here loses previews only: the snapshot, summary, cooldown and pause are already stored.
 
 `sync_state` row `chatgpt_live` keeps `last_run` (a `RunSummary`), the last successful run and its checkpoint,
 the cooldown (`retry_at`), the pause, `deferred` (ids of conversations / project listings that failed, retried
@@ -27,8 +31,11 @@ receipt per auth mode. Nothing here stores a credential, an email, a title, inst
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
+import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -70,6 +77,7 @@ from ..integrations.export_importer import (
     project_membership,
 )
 from ..storage.db import Database, dumps, loads, new_id, utcnow
+from .live_classify import PreviewWorker
 
 try:
     import fcntl
@@ -98,7 +106,13 @@ MAX_HEARTBEAT_TTL_SECONDS = 2 * 300.0 + HEARTBEAT_MARGIN_SECONDS  # request_time
 PROGRESS_INTERVAL_SECONDS = 1.0  # routine progress writes at most this often (stage changes and commits at once)
 PROGRESS_FIELDS = ("run_id", "job_id", "job_kind", "started_at", "updated_at", "stage", "conversations_seen",
                    "details_total", "details_fetched", "conversations_imported", "batches_committed", "requests",
-                   "import_id")
+                   "import_id", "conversations_classified")
+# Draining the preview worker after the last fetch: heartbeat cadence, poll interval, and how long the import waits
+# for remaining preview batches before dropping the ones not started (then a short grace for the one running).
+DRAIN_HEARTBEAT_SECONDS = 10.0
+DRAIN_POLL_SECONDS = 0.1
+DRAIN_LIMIT_SECONDS = 1800.0
+DRAIN_GRACE_SECONDS = 30.0
 # Share of the live step's job progress per stage (the caller scales the live step into its own bar).
 STAGE_SPANS = {"list": (0.0, 0.15), "fetch": (0.15, 0.9), "import": (0.9, 0.95), "verify": (0.95, 1.0)}
 
@@ -261,11 +275,28 @@ def running_progress(db: Database, state: dict[str, Any], *, now: float) -> dict
         "batches_committed": _count(marker.get("batches_committed")),
         "requests": _count(marker.get("requests")),
         "import_id": import_id if isinstance(import_id, str) else None,
+        "conversations_classified": _count(marker.get("conversations_classified")),
     }
 
 
+def active_live_run_id(db: Database, *, now: float | None = None) -> str | None:
+    """The run id of the live sync in progress (a fresh `current_run` marker), else None."""
+    running = running_progress(db, load_state(db), now=_now() if now is None else now)
+    return None if running is None else running["run_id"]
+
+
+def classification_revision(db: Database) -> str | None:
+    """Opaque token that changes whenever classification publishes results (previews or a full pass, also from
+    the CLI). None before the first result."""
+    row = db.one("SELECT COUNT(*) AS n, MAX(rowid) AS m FROM classification_results")
+    return None if row is None or not row["n"] else f"r{row['m']}.{row['n']}"
+
+
 def live_sync_status(db: Database, settings: Settings, *, env: Any = None, now: float | None = None) -> dict[str, Any]:
-    """`LiveSyncStatus` (docs/API.md). Local state only: never contacts ChatGPT, never shows a credential."""
+    """`LiveSyncStatus` (docs/API.md). Local state only: never contacts ChatGPT, never shows a credential.
+
+    `next_run` and `backlog` are null here; the status routes fill them from the schedule projection.
+    """
     cfg = settings.live_sync
     creds = load_credentials(env)
     state = load_state(db)
@@ -281,6 +312,9 @@ def live_sync_status(db: Database, settings: Settings, *, env: Any = None, now: 
         "last_probe": {m: last_probe(db, m) for m in AUTH_MODES},
         "paused": bool(state.get("paused")),
         "running": running_progress(db, state, now=now),
+        "classification_revision": classification_revision(db),
+        "next_run": None,
+        "backlog": None,
     }
 
 
@@ -403,7 +437,12 @@ class _Progress:
             "run_id": run_id, "job_id": job_id, "job_kind": job_kind, "started_at": started_at,
             "updated_at": _iso(wall()), "stage": "list", "conversations_seen": 0, "details_total": None,
             "details_fetched": 0, "conversations_imported": 0, "batches_committed": 0, "requests": 0,
-            "import_id": None, "heartbeat_ttl": ttl}
+            "import_id": None, "conversations_classified": 0, "heartbeat_ttl": ttl}
+        self.worker: PreviewWorker | None = None  # the run's preview worker (completions are read on this thread)
+        self.classified: set[str] = set()
+        self.preview_failures: Counter[str] = Counter()
+        self.preview_dropped = 0
+        self.draining = False  # the summary is stored; only the remaining preview batches are left
         self.seen: set[str] = set()
         self.attempts = 0  # logical finished detail attempts (read, 404 or skipped object; a 429 retry is not one)
         self.reader: ChatGPTReader | None = None
@@ -424,11 +463,15 @@ class _Progress:
 
     def _message(self, marker: dict[str, Any] | None = None) -> str:
         m = marker or self.marker
+        if self.draining:
+            return (f"Finishing live classification: {m['conversations_classified']} of "
+                    f"{m['conversations_imported']} imported classified")
         if m["stage"] == "list":
             return f"Listing ChatGPT conversations: {m['conversations_seen']} seen"
         if m["stage"] == "fetch":
+            classified = f"; {m['conversations_classified']} classified" if m["conversations_classified"] else ""
             return (f"{m['details_fetched']} of {m['details_total']} details fetched; "
-                    f"{m['conversations_imported']} imported")
+                    f"{m['conversations_imported']} imported{classified}")
         if m["stage"] == "import":
             return f"Finishing the import: {m['conversations_imported']} imported"
         return "Verifying plan items"
@@ -457,7 +500,38 @@ class _Progress:
             except Exception:  # noqa: BLE001
                 log.debug("live sync event callback failed", exc_info=True)
 
+    def absorb(self) -> bool:
+        """Read finished preview batches (their results are committed) into the marker. True when it changed."""
+        if self.worker is None:
+            return False
+        changed = False
+        for done in self.worker.completions():
+            if done.error is not None:
+                self.preview_failures[done.error] += 1
+            elif done.skipped:
+                self.preview_dropped += 1
+            new = set(done.classified) - self.classified
+            if new:
+                self.classified |= new
+                changed = True
+        if changed:
+            self.marker["conversations_classified"] = len(self.classified)
+        return changed
+
+    def preview_warnings(self) -> list[str]:
+        out: list[str] = []
+        failed = sum(self.preview_failures.values())
+        if failed:
+            out.append(f"live classification preview failed for {failed} batch(es) "
+                       f"({', '.join(sorted(self.preview_failures))}); the full pass after the import classifies them")
+        if self.preview_dropped:
+            out.append(f"{self.preview_dropped} live classification preview batch(es) were not run or not waited "
+                       "for (the live sync stopped waiting); the full pass after the import classifies them")
+        return out
+
     def tick(self, *, force: bool = False, message: str | None = None) -> None:
+        if self.absorb():
+            force = True  # a preview batch published results: show its count now
         if self.reader is not None:
             self.marker["requests"] = self.reader.requests
         now = self.clock()
@@ -963,6 +1037,7 @@ class _Outcome:
     result: ImportResult | None = None  # the finalized import (one snapshot)
     write_error: Exception | None = None  # a local batch / finalize failure
     anomalies: list[str] = field(default_factory=list)
+    retry_floor: float | None = None  # the cooldown captured at a terminal 429 (already persisted)
 
 
 def _fail_writer(writer: ProviderWriter, error: Exception) -> None:
@@ -992,14 +1067,22 @@ async def _live_run(db: Database, reader: ChatGPTReader, settings: Settings, pro
             writer = ProviderWriter(db, run_id=run_id, actor=actor, observed_at=started)
             writer.open(baseline)
             out.writer = writer
+            if db.path != ":memory:":  # a shared in-memory connection cannot serve a second thread
+                prog.worker = PreviewWorker(db, settings, live_run_id=run_id,
+                                            max_batches=settings.live_sync.max_requests_per_run)
             try:
                 await _details(db, reader, settings, prog, cr, writer, out, deferred)
-            except _WriteFailed as wf:
+            except _WriteFailed as wf:  # the worker keeps the committed batches; the caller drains it
                 log.error("live sync import failed", extra={"error_type": type(wf.error).__name__})
+                _capture_cooldown(db, out, prog.wall)
                 _fail_writer(writer, wf.error)
                 out.write_error = wf.error
             except Exception as e:
+                _abandon_worker(prog)
                 _fail_writer(writer, e)
+                raise
+            except BaseException:
+                _abandon_worker(prog)
                 raise
     except ImportBusy:
         if out.writer is not None:
@@ -1024,16 +1107,32 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
     buffer: list[tuple[dict[str, Any], ProviderEvidence]] = []
     staged = 0
     unstored_streak = 0  # fresh details in a row the writer rejected (no detail of their batches was stored)
+    # Before the first accepted detail each usable detail is flushed on its own. Those single flushes stand in for
+    # one ordinary batch, judged once `batch_size` details are in it (details, rejected, fresh rejected), so they
+    # never reach OBJECT_FAILURE_LIMIT sooner than whole batches would.
+    head = [0, 0, 0]
+
+    def judge(n: int, rejected: int, fresh: int) -> None:
+        nonlocal unstored_streak
+        unstored_streak = unstored_streak + fresh if rejected == n else 0
+        if unstored_streak >= OBJECT_FAILURE_LIMIT and out.stop is None:
+            out.stop = SchemaError("get_conversation")  # systematic: every detail has a value we cannot store
+
+    def settle_head() -> None:
+        if head[0]:
+            judge(*head)
+            head[:] = [0, 0, 0]
 
     def flush() -> None:
-        nonlocal first, buffer, staged, unstored_streak
+        nonlocal first, buffer, staged
         details = buffer
+        heading = writer.imported == 0
         listed = [(cid, ev.resolve(cid)) for cid in never_selected] if first else []
         projects = list(ev.projects.values()) if first else []
         if not details and not listed and not projects:
             return
         try:
-            writer.flush(details=details, listed=listed, projects=projects, publish=prog.publish_commit)
+            accepted = writer.flush(details=details, listed=listed, projects=projects, publish=prog.publish_commit)
         except Exception as e:
             raise _WriteFailed(e) from None
         first, buffer, staged = False, [], 0
@@ -1044,11 +1143,17 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
             cr.projects_unstored.add(pid)
             ev.names.pop(pid, None)
         fresh = sum(1 for cid in writer.rejected if cid not in deferred_convs)
-        unstored_streak = unstored_streak + fresh if len(writer.rejected) == len(details) else 0
-        if unstored_streak >= OBJECT_FAILURE_LIMIT and out.stop is None:
-            out.stop = SchemaError("get_conversation")  # systematic: every detail has a value we cannot store
+        if heading and details and not accepted:
+            head[0], head[1], head[2] = head[0] + len(details), head[1] + len(writer.rejected), head[2] + fresh
+            if head[0] >= cfg.batch_size:
+                settle_head()
+        else:
+            head[:] = [0, 0, 0]  # an accepted detail: the batch it stands in for was not all rejected
+            judge(len(details), len(writer.rejected), fresh)
         assert writer.import_id is not None
         prog.committed(writer.import_id, writer.imported, writer.batches)
+        if accepted and prog.worker is not None:  # after the commit, never inside its transaction
+            prog.worker.submit(accepted, writer.import_id)
 
     streak = 0
     for cid in queue:
@@ -1100,12 +1205,17 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
         buffer.append((obj, evidence))
         staged += size
         prog.attempt(fetched=True)
-        if len(buffer) >= cfg.batch_size:
+        # Until the writer has accepted one detail, every usable detail is committed at once, so the first chat
+        # is published (and previewed) without waiting for a whole batch.
+        if len(buffer) >= cfg.batch_size or writer.imported == 0:
             flush()
     cr.requests = reader.requests
+    _capture_cooldown(db, out, prog.wall)
     if out.stop is not None and not buffer and writer.batches == 0:
         return  # a hard stop before anything validated: publish nothing (not even listing metadata)
+    settle_head()  # the run ended inside the batch the single flushes stood in for: its tail
     flush()
+    await reader.aclose()  # no request after the last fetch
     prog.stage("import")
     # Selected conversations no batch wrote (unfetched, 404, skipped, unstorable): their listing evidence only, never
     # a detail that echoed the credential (carried forward instead). Resolved before the anomalies are counted.
@@ -1117,6 +1227,97 @@ async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog
                                      complete=ev.complete(out.anomalies) and out.stop is None)
     except Exception as e:
         raise _WriteFailed(e) from None
+
+
+def _capture_cooldown(db: Database, out: _Outcome, wall: Callable[[], float]) -> None:
+    """Fix the cooldown at the terminal 429 itself and persist it now (never shortening a stored one): the local
+    work that follows (the final import, the preview drain) must not push it later."""
+    if out.stop is None or out.stop.code != "rate_limited" or out.retry_floor is not None:
+        return
+    floor, _ = _stop_effects(out.stop, wall)
+    assert floor is not None
+    out.retry_floor = floor
+
+    def cool(state: dict[str, Any]) -> None:
+        state["retry_at"] = _iso(max(floor, _parse_iso(state.get("retry_at")) or 0.0))
+
+    try:
+        _update_state(db, cool)
+    except Exception as e:  # noqa: BLE001 - the terminal summary records the same cooldown again
+        log.error("live sync could not store its cooldown early", extra={"error_type": type(e).__name__})
+
+
+async def _drain(prog: _Progress) -> None:
+    """Close the preview queue and wait for the worker, keeping the heartbeat and the classified count current.
+
+    After DRAIN_LIMIT_SECONDS the batches not started are dropped; DRAIN_GRACE_SECONDS later the run goes on
+    without the batch still running (the pipeline guard keeps it apart from the ordinary pass), and counts it and
+    any other batch it never heard back from as dropped.
+    """
+    worker = prog.worker
+    if worker is None:
+        return
+    worker.close()
+    start = last = time.monotonic()
+    cancelled_at: float | None = None
+    gave_up = False
+    while not worker.join(0):
+        await asyncio.sleep(DRAIN_POLL_SECONDS)
+        now = time.monotonic()
+        if prog.absorb() or now - last >= DRAIN_HEARTBEAT_SECONDS:
+            prog.tick(force=True)
+            last = now
+        if cancelled_at is None and now - start >= DRAIN_LIMIT_SECONDS:
+            log.warning("live preview drain is taking too long; dropping the batches not started")
+            worker.cancel()
+            cancelled_at = now
+        elif cancelled_at is not None and now - cancelled_at >= DRAIN_GRACE_SECONDS:
+            log.warning("live preview worker is still busy; finishing the run without it")
+            gave_up = True
+            break
+    prog.absorb()
+    if gave_up:
+        prog.preview_dropped += max(0, worker.submitted - worker.collected)
+    prog.tick(force=True)
+    prog.worker = None
+
+
+def _settle_previews(db: Database, out: dict[str, Any], prog: _Progress, run_id: str) -> None:
+    """After the run's summary, cooldown and pause are stored: wait for the preview worker (bounded), add its
+    warnings to the import result, then clear the run's marker. A kill here loses previews only."""
+    if prog.worker is None:
+        return
+    prog.draining = True
+    try:
+        try:
+            if prog.marker.get("stage") != "verify":  # every drain reports `verify`, also when nothing landed
+                prog.stage("verify")
+            prog.event("live sync: finishing the live classification previews")
+            _run_async(_drain(prog))
+        except Exception as e:  # noqa: BLE001 - the run is recorded; the full pass classifies what is left
+            log.error("live preview drain failed", extra={"error_type": type(e).__name__})
+            _abandon_worker(prog)
+        except BaseException:  # Ctrl-C or exit during a CLI drain: drop the queue, then clear the marker below
+            _abandon_worker(prog)
+            raise
+        warnings = prog.preview_warnings()
+        if warnings and out["import"] is not None:
+            out["import"]["warnings"] = [*out["import"]["warnings"], *warnings]
+    finally:
+        try:
+            _clear_marker(db, run_id)
+        except Exception as e:  # noqa: BLE001 - a stale marker expires with its heartbeat
+            log.error("live sync could not clear its progress marker", extra={"error_type": type(e).__name__})
+
+
+def _abandon_worker(prog: _Progress) -> None:
+    """After an unexpected error: drop queued batches and let the running one finish on its own."""
+    worker = prog.worker
+    if worker is None:
+        return
+    prog.worker = None
+    worker.cancel()
+    worker.join(1.0)
 
 
 # --------------------------------------------------------------------------- one run
@@ -1170,6 +1371,12 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
         return out
     started = utcnow()
     if retry_at is not None:
+        if active_live_run_id(db, now=wall()) is not None:
+            # The run that set the cooldown is still finishing (its preview drain): it is busy, not this attempt's
+            # summary to replace.
+            out["summary"] = summary(started, "busy", issue=_issue("busy"))
+            db.audit(actor, "live_sync.run", "sync", STATE_ID, dict(out["summary"]))
+            return out
         out["summary"] = summary(started, "failed", issue=_issue("rate_limited"))
         record_run(db, out["summary"], actor=actor)
         return out
@@ -1223,9 +1430,14 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
                 _finish(db, out, res, prog, actor=actor, started=started, run_id=run_id,
                         requests=counter.requests, wall=wall)
             except Exception as e:
+                _abandon_worker(prog)
                 _record_crash(db, res, actor=actor, started=started, run_id=run_id, requests=counter.requests,
                               wall=wall)
                 raise _contained("live sync", e) from None
+            except BaseException:
+                _abandon_worker(prog)
+                raise
+            _settle_previews(db, out, prog, run_id)  # still under the outbound lock
     except LiveSyncBusy:
         # The lock holder is alive and writes its own summary: a contender never replaces `last_run`.
         out["summary"] = summary(started, "busy", issue=_issue("busy"))
@@ -1234,11 +1446,15 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
     return out
 
 
-def _stop_effects(stop: LiveSyncError | None, wall: Callable[[], float]) -> tuple[float | None, str | None]:
-    """(cooldown until, pause code) a hard upstream stop leaves behind: at least 15 minutes after a 429."""
+def _stop_effects(stop: LiveSyncError | None, wall: Callable[[], float],
+                  floor: float | None = None) -> tuple[float | None, str | None]:
+    """(cooldown until, pause code) a hard upstream stop leaves behind: at least 15 minutes after a 429, counted
+    from the 429 itself when `floor` (captured then) is given."""
     if stop is None:
         return None, None
-    retry_at = max(wall() + DEFAULT_COOLDOWN_SECONDS, stop.retry_at or 0.0) if stop.code == "rate_limited" else None
+    retry_at = None
+    if stop.code == "rate_limited":
+        retry_at = floor if floor is not None else max(wall() + DEFAULT_COOLDOWN_SECONDS, stop.retry_at or 0.0)
     return retry_at, stop.code if stop.code in PAUSE_CODES else None
 
 
@@ -1250,7 +1466,7 @@ def _record_crash(db: Database, res: _Outcome, *, actor: str, started: str, run_
         if res.stop is None:
             _clear_marker(db, run_id)
             return
-        retry_at, pause_code = _stop_effects(res.stop, wall)
+        retry_at, pause_code = _stop_effects(res.stop, wall, res.retry_floor)
         import_id = res.writer.import_id if res.writer is not None else None
         record_run(db, summary(started, "failed", requests=requests, import_id=import_id, issue=res.stop.issue()),
                    actor=actor, retry_at=retry_at, pause_code=pause_code, run_id=run_id)
@@ -1274,9 +1490,10 @@ def _finish(db: Database, out: dict[str, Any], res: _Outcome, prog: _Progress, *
     if stop is not None:
         log.warning("live sync stopped", extra={"code": stop.code, "operation": stop.operation,
                                                 "http_status": stop.http_status})
-    retry_at, pause_code = _stop_effects(stop, wall)
+    retry_at, pause_code = _stop_effects(stop, wall, res.retry_floor)
+    # With preview batches still to drain, the marker stays (heartbeat, classified count) until they are done.
     terminal = {"actor": actor, "retry_at": retry_at, "pause_code": pause_code, "deferral": deferral,
-                "run_id": run_id}
+                "run_id": None if prog.worker is not None else run_id}
     if res.busy:
         out["summary"] = summary(started, "busy", **counts, issue=_issue("busy"))
         record_run(db, out["summary"], **terminal)

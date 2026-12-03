@@ -315,17 +315,22 @@ def _project_names(db: Database) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- latest results
 
+# A result row `r` from a live sync preview run (classification.results.provisional_sql: a primary-key lookup).
+_PROVISIONAL = ("(r.run_id IS NOT NULL AND COALESCE((SELECT pr.provisional FROM classification_runs pr "
+                "WHERE pr.id = r.run_id), 0) = 1)")
+
 # One row per conversation: its latest classification result. SQLite returns the bare columns of the row
 # holding MAX(created_at) within each group.
 _LATEST = (
-    "latest AS (SELECT r.*, MAX(r.created_at) AS _mx FROM classification_results r "
-    "WHERE r.is_latest = 1 GROUP BY r.conversation_id)"
+    "latest AS (SELECT r.*, MAX(r.created_at) AS _mx, " + _PROVISIONAL + " AS _provisional "
+    "FROM classification_results r WHERE r.is_latest = 1 GROUP BY r.conversation_id)"
 )
 
 _CONV_SELECT = (
     "SELECT c.id, c.title, c.current_project_id, cp.current_name AS current_project_name, c.language, "
     "c.created_at, c.updated_at, c.message_count, c.summary, l.decision, l.target_project_id, "
-    "tp.current_name AS target_project_name, l.confidence, l.raw_score, l.verification_status "
+    "tp.current_name AS target_project_name, l.confidence, l.raw_score, l.verification_status, "
+    "l._provisional AS provisional "
     "FROM conversations c "
     "LEFT JOIN projects cp ON cp.id = c.current_project_id "
     "LEFT JOIN latest l ON l.conversation_id = c.id "
@@ -349,6 +354,7 @@ def _conv_row(r: sqlite3.Row) -> dict[str, Any]:
         "confidence": r["confidence"],
         "raw_score": r["raw_score"],
         "verification_status": r["verification_status"],
+        "provisional": bool(r["provisional"]),
         "deep_link": conversation_link(r["id"]),
     }
 
@@ -386,6 +392,7 @@ def _result_dict(r: sqlite3.Row, names: dict[str, str]) -> dict[str, Any]:
         "calibrator_id": r["calibrator_id"],
         "content_hash": r["content_hash"],
         "created_at": r["created_at"],
+        "provisional": bool(r["_provisional"]),
     }
 
 
@@ -561,6 +568,7 @@ def get_status(db: Database, settings: Settings, scheduler: dict[str, Any] | Non
             "enabled": False,
             "interval_minutes": settings.organizer.sync.interval_minutes,
             "next_run": None,
+            "next_run_reason": None,
             "last_run": last_job_run(db, "sync"),
         }
     return {
@@ -580,7 +588,8 @@ def live_sync_status(db: Database, settings: Settings) -> dict[str, Any]:
     """`LiveSyncStatus` (docs/API.md): local state only, never a credential."""
     fallback = {"enabled": settings.live_sync.enabled, "configured": False, "auth_mode": settings.live_sync.auth_mode,
                 "probe_modes": [], "last_run": None, "retry_at": None,
-                "last_probe": {"bearer_only": None, "session_context": None}, "paused": False, "running": None}
+                "last_probe": {"bearer_only": None, "session_context": None}, "paused": False, "running": None,
+                "classification_revision": None, "next_run": None, "backlog": None}
     try:
         return as_dict(lazy("discovery.chatgpt_sync").live_sync_status(db, settings))
     except Unavailable:
@@ -864,8 +873,8 @@ def conversation_detail(db: Database, conv_id: str) -> dict[str, Any]:
         "content_hash": extra["content_hash"],
     }
     names = _project_names(db)
-    results = db.query("SELECT * FROM classification_results WHERE conversation_id = ? "
-                       "ORDER BY created_at DESC, is_latest DESC LIMIT 50", (conv_id,))
+    results = db.query(f"SELECT r.*, {_PROVISIONAL} AS _provisional FROM classification_results r "  # noqa: S608
+                       "WHERE r.conversation_id = ? ORDER BY r.created_at DESC, r.is_latest DESC LIMIT 50", (conv_id,))
     history = [_result_dict(x, names) for x in results]
     latest = next((h for h, x in zip(history, results, strict=True) if x["is_latest"]), None)
     return {"conversation": detail, "messages": _messages(db, conv_id), "result": latest, "history": history}
@@ -1050,9 +1059,14 @@ def list_overlaps(db: Database, *, project_id: str | None = None) -> list[dict[s
 
 
 def _review_where() -> str:
+    """Open REVIEW results: no accept / choose / no_match on this result, on a result with the same content (a
+    replaced preview, a re-run), or (decisions without a result) since this result was created."""
     return (
         "l.decision = 'REVIEW' AND c.missing_in_source = 0 AND NOT EXISTS (SELECT 1 FROM review_decisions d "
-        "WHERE d.conversation_id = c.id AND d.action != 'skip' AND (d.result_id = l.id OR d.created_at >= l.created_at))"
+        "WHERE d.conversation_id = c.id AND d.action != 'skip' AND (d.result_id = l.id "
+        "OR (d.result_id IS NULL AND d.created_at >= l.created_at) "
+        "OR EXISTS (SELECT 1 FROM classification_results r2 WHERE r2.id = d.result_id "
+        "AND r2.content_hash = l.content_hash)))"
     )
 
 
@@ -1076,7 +1090,9 @@ def review_queue(db: Database, *, limit: int = 50, offset: int = 0, preview: boo
     names = _project_names(db)
     items = []
     for r in rows:
-        res = db.one(f"WITH {_LATEST} SELECT * FROM latest WHERE conversation_id = ?", (r["id"],))  # noqa: S608
+        res = db.one(f"SELECT r.*, {_PROVISIONAL} AS _provisional FROM classification_results r "  # noqa: S608
+                     "WHERE r.conversation_id = ? AND r.is_latest = 1 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1",
+                     (r["id"],))
         assert res is not None
         items.append({
             "conversation": {**_conv_row(r), "summary": r["summary"]},
@@ -1087,7 +1103,8 @@ def review_queue(db: Database, *, limit: int = 50, offset: int = 0, preview: boo
 
 
 def submit_review(db: Database, conversation_id: str, action: str, *, project_id: str | None = None,
-                  note: str | None = None, reviewer: str) -> dict[str, Any]:
+                  note: str | None = None, reviewer: str, result_id: str | None = None) -> dict[str, Any]:
+    """Record a review decision. With `result_id`, `Conflict` (409) when that result is no longer current."""
     if action not in REVIEW_ACTIONS:
         raise Invalid(f"action must be one of {sorted(REVIEW_ACTIONS)}")
     if db.one("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
@@ -1097,8 +1114,11 @@ def submit_review(db: Database, conversation_id: str, action: str, *, project_id
             raise Invalid("action 'choose' needs project_id")
         _require_project(db, project_id)
     labels = lazy("evaluation.labels")
-    res = as_dict(labels.submit_review(db, conversation_id, action, project_id=project_id, reviewer=reviewer,
-                                       note=note))
+    try:
+        res = as_dict(labels.submit_review(db, conversation_id, action, project_id=project_id, reviewer=reviewer,
+                                           note=note, result_id=result_id))
+    except labels.StaleResult as e:
+        raise Conflict(str(e), result_id=result_id) from None
     nxt = next((i["conversation_id"] for i in review_queue(db, limit=2)["items"]
                 if i["conversation_id"] != conversation_id), None)
     return {"ok": True, "label_id": res.get("label_id"), "next_conversation_id": nxt}
@@ -1478,16 +1498,27 @@ def run_evaluation(db: Database, settings: Settings, *, dataset: str = "default"
 # --------------------------------------------------------------------------- misc helpers for CLI / MCP
 
 
-def classify_one(db: Database, settings: Settings, conversation_id: str) -> dict[str, Any] | None:
-    """Classify a single conversation now (read-only with respect to the account) and return its result."""
+CLASSIFY_ONE_GUARD_TIMEOUT = 30.0  # seconds `classify_one` waits for a running pipeline pass, then answers 409
+
+
+def classify_one(db: Database, settings: Settings, conversation_id: str, *,
+                 guard_timeout: float = CLASSIFY_ONE_GUARD_TIMEOUT) -> dict[str, Any] | None:
+    """Classify a single conversation now (read-only with respect to the account) and return its result.
+
+    Raises `Conflict` when another pipeline pass (a full pass or a live sync preview batch) still holds the guard
+    after `guard_timeout` seconds, so an MCP client gets an answer instead of waiting out the whole pass."""
     if db.one("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
         raise NotFound(f"conversation {conversation_id} not found")
-    from .pipeline import call_maybe_async
+    from .pipeline import PipelineBusy, call_maybe_async, pipeline_guard
 
     cls = lazy("classification.pipeline")
     from .llm.factory import make_embedder, make_llm
 
-    call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
-                     conversation_ids=[conversation_id], only_changed=False)
+    try:
+        with pipeline_guard(db, timeout=guard_timeout):  # never interleaved with a preview batch or another pass
+            call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
+                             conversation_ids=[conversation_id], only_changed=False)
+    except PipelineBusy:
+        raise Conflict("a classification pass is running; try again when it finishes") from None
     return conversation_detail(db, conversation_id)["result"]
 

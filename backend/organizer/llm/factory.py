@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
-from ..config import Settings
+from ..config import EmbeddingsCfg, Settings
 from .base import Embedder, LLMClient
 from .embeddings import FastEmbedEmbedder, HashingEmbedder
 from .openai_compat import OpenAICompatEmbedder, OpenAICompatLLM
@@ -13,6 +14,7 @@ from .tracing import Tracer
 
 log = logging.getLogger(__name__)
 _embedder_cache: dict[str, Embedder] = {}
+_embedder_lock = threading.Lock()  # one build per key: two first callers must not load a local model twice
 
 
 def make_tracer(s: Settings) -> Tracer:
@@ -62,6 +64,15 @@ def make_embedder(s: Settings) -> Embedder:
     key = f"{c.provider}:{c.model}:{c.dimensions}:{c.base_url}:{bool(c.api_key)}"
     if key in _embedder_cache:
         return _embedder_cache[key]
+    with _embedder_lock:
+        if key in _embedder_cache:
+            return _embedder_cache[key]
+        emb = _build_embedder(s, c)
+        _embedder_cache[key] = emb
+    return emb
+
+
+def _build_embedder(s: Settings, c: EmbeddingsCfg) -> Embedder:
     emb: Embedder
     remote_ok = bool(c.base_url and c.model) and (
         c.provider == "ollama" or bool(c.api_key and c.api_key.get_secret_value())
@@ -86,5 +97,4 @@ def make_embedder(s: Settings) -> Embedder:
         )
     else:
         emb = HashingEmbedder()
-    _embedder_cache[key] = emb
     return emb

@@ -120,8 +120,12 @@ def next_review_item(db: Database, *, exclude: str | None = None) -> str | None:
     return row[0] if row is not None else None
 
 
+class StaleResult(Exception):
+    """The result the reviewer saw (``result_id``) is no longer the conversation's current result."""
+
+
 def submit_review(db: Database, conversation_id: str, action: str, *, project_id: str | None = None,
-                  reviewer: str, note: str | None = None) -> dict[str, Any]:
+                  reviewer: str, note: str | None = None, result_id: str | None = None) -> dict[str, Any]:
     """Record a reviewer's decision; accept/choose/no_match also become a calibration label.
 
     - ``accept``: the latest result's target is right (NO_MATCH when the result says NO_MATCH);
@@ -129,7 +133,9 @@ def submit_review(db: Database, conversation_id: str, action: str, *, project_id
     - ``no_match``: no project fits;
     - ``skip``: no label; the item leaves the queue until the conversation is classified again.
 
-    Returns ``{"ok": True, "label_id": str | None, "next_conversation_id": str | None}``.
+    ``result_id`` (optional) is the result the reviewer decided on: when it is no longer the latest one (a full
+    pass replaced a preview, say), ``StaleResult`` is raised and nothing is written. The check and the write share
+    one transaction. Returns ``{"ok": True, "label_id": str | None, "next_conversation_id": str | None}``.
     """
     if action not in ACTIONS:
         raise ValueError(f"unknown review action {action!r}; expected one of {', '.join(ACTIONS)}")
@@ -137,25 +143,28 @@ def submit_review(db: Database, conversation_id: str, action: str, *, project_id
         raise ValueError("reviewer is required")
     if db.scalar("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
         raise LookupError(f"conversation {conversation_id} not found")
-    latest = latest_row(db, conversation_id)
-    label: str | None
-    if action == "accept":
-        if latest is None:
-            raise ValueError("nothing to accept: the conversation has no classification result")
-        if any(r.startswith(ERROR_NOTE) for r in loads(latest["decision_reasons"], []) or []):
-            raise ValueError("nothing to accept: classification of this conversation failed; choose instead")
-        label = latest["target_project_id"]
-    elif action == "choose":
+    if action == "choose":
         if not project_id or project_id == NO_MATCH:
             raise ValueError("choose needs a project_id (use no_match for 'no project')")
         if db.scalar("SELECT 1 FROM projects WHERE id = ?", (project_id,)) is None:
             raise ValueError(f"unknown project {project_id}")
-        label = project_id
-    else:
-        label = None
     note_clean = note.strip()[:2000] if note and note.strip() else None
     decision_id = new_id("rev")
     with db.tx() as c:
+        latest = latest_row(db, conversation_id)
+        if result_id is not None and (latest is None or latest["id"] != result_id):
+            raise StaleResult("the suggestion changed since it was shown; reload the review item")
+        label: str | None
+        if action == "accept":
+            if latest is None:
+                raise ValueError("nothing to accept: the conversation has no classification result")
+            if any(r.startswith(ERROR_NOTE) for r in loads(latest["decision_reasons"], []) or []):
+                raise ValueError("nothing to accept: classification of this conversation failed; choose instead")
+            label = latest["target_project_id"]
+        elif action == "choose":
+            label = project_id
+        else:
+            label = None
         c.execute(
             "INSERT INTO review_decisions (id, conversation_id, result_id, action, chosen_project_id, reviewer, "
             "note, created_at) VALUES (?,?,?,?,?,?,?,?)",

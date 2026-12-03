@@ -42,4 +42,4 @@ def review(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
 def review_submit(conversation_id: str, body: ReviewIn, actor: str = Depends(get_actor),
                   db: Database = Depends(get_db)) -> dict[str, Any]:
     return services.submit_review(db, conversation_id, body.action, project_id=body.project_id, note=body.note,
-                                  reviewer=actor)
+                                  reviewer=actor, result_id=body.result_id)

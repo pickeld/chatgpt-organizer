@@ -16,6 +16,36 @@ ERROR_NOTE = NOTE + "classification failed"
 
 MEMBERSHIP_UNKNOWN_NOTE = NOTE + "current project membership is unknown in the source"
 
+# Live sync previews: a classification run with `provisional = 1` (its stats say `provisional: true` and its
+# fingerprint carries this prefix, so the next ordinary pass re-classifies). Its results are shown, badged, but never
+# feed planning, evaluation or calibration.
+PROVISIONAL_PREFIX = "provisional:"
+PROVISIONAL_RUNS_SQL = "SELECT id FROM classification_runs WHERE provisional = 1"
+
+
+def provisional_sql(alias: str = "r") -> str:
+    """SQL condition: the result row `alias` comes from a provisional run (a primary-key lookup of its run)."""
+    return (f"({alias}.run_id IS NOT NULL AND "  # noqa: S608 - `alias` is a column alias of ours
+            f"COALESCE((SELECT pr.provisional FROM classification_runs pr WHERE pr.id = {alias}.run_id), 0) = 1)")
+
+
+def not_provisional(alias: str = "r") -> str:
+    """SQL condition: the result row `alias` does not come from a provisional run."""
+    return f"(NOT {provisional_sql(alias)})"
+
+
+def provisional_runs(db: Database) -> set[str]:
+    return {r[0] for r in db.query(PROVISIONAL_RUNS_SQL)}
+
+
+def stale_preview_sql(conv: str = "c.id") -> str:
+    """SQL condition with one parameter (a live run id to spare, or NULL): the latest result of conversation `conv`
+    is a preview of another live run. Its import did not land (a failure, a crash, a redeploy), so no full pass
+    replaced it; the run still in progress keeps its own previews."""
+    return ("EXISTS (SELECT 1 FROM classification_results lr JOIN classification_runs pr ON pr.id = lr.run_id "  # noqa: S608
+            f"WHERE lr.conversation_id = {conv} AND lr.is_latest = 1 AND pr.provisional = 1 "
+            "AND COALESCE(json_extract(pr.stats, '$.live_run_id'), '') != COALESCE(?, ''))")
+
 
 def runner_up_probability(confidence: float, runner_calibrated: float | None) -> float | None:
     """Calibrated probability that the runner-up is the right project, on a sound basis.

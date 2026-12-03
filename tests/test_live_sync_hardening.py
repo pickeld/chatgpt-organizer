@@ -254,7 +254,7 @@ def test_a_failing_writer_fail_keeps_the_cooldown(db, live, monkeypatch):
 
     def flaky(*a, **k):
         calls["n"] += 1
-        if calls["n"] == 6:  # the first detail of the tail flush
+        if calls["n"] == 7:  # the first detail of the tail flush (the first chat alone, then 5)
             raise sqlite3.OperationalError("database is locked")
         return real(*a, **k)
 
@@ -265,7 +265,7 @@ def test_a_failing_writer_fail_keeps_the_cooldown(db, live, monkeypatch):
     monkeypatch.setattr(export_importer.ProviderWriter, "fail", fail_boom)
     s = run(db, live, fake)["summary"]
     state = _state(db)
-    assert s["status"] == "failed" and s["issue"]["code"] == "import_failed" and s["conversations_imported"] == 5
+    assert s["status"] == "failed" and s["issue"]["code"] == "import_failed" and s["conversations_imported"] == 6
     assert state["retry_at"] == _iso(WALL + 900) and state["last_run"] == s and "current_run" not in state
 
 
@@ -619,7 +619,7 @@ def test_each_committed_batch_reaches_the_job_message(db, live, monkeypatch):
     out = chatgpt_sync.run_live_sync(db, live, actor="t", progress=ctx.progress, on_stage=ctx.set_stage,
                                      events=on_event, job_id="job_b", job_kind="chatgpt_sync",
                                      **kw(FakeChatGPT(), clock=clock))
-    assert out["summary"]["status"] == "succeeded" and len(seen) == math.ceil(38 / 5)
+    assert out["summary"]["status"] == "succeeded" and len(seen) == 1 + math.ceil(37 / 5)
     assert all(f"; {k} imported" in (m or "") for k, m in seen), seen
 
 
@@ -633,7 +633,7 @@ def test_a_failed_first_flush_leaves_no_row_and_no_data(db, live, monkeypatch):
 
     def flaky(*a, **k):
         calls["n"] += 1
-        if calls["n"] == 2:
+        if calls["n"] == 1:  # the first flush carries the first chat alone
             raise RuntimeError("disk on fire")
         return real(*a, **k)
 
@@ -678,7 +678,8 @@ def test_stale_details_are_fetched_but_not_counted_as_imported(db, live):
     fake.on_request = hook
     res = run(db, live, fake)
     s = res["summary"]
-    assert mid["batches_committed"] == 1 and mid["conversations_imported"] == 0 and mid["details_fetched"] == 2
+    # Nothing accepted yet, so each stale detail is flushed on its own: the next one can still become the first.
+    assert mid["batches_committed"] == 2 and mid["conversations_imported"] == 0 and mid["details_fetched"] == 2
     assert res["import"]["stats"]["conversations_stale"] == 3
     assert s["conversations_imported"] == s["details_fetched"] - 3
 

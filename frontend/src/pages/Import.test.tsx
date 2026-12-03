@@ -61,15 +61,29 @@ describe("Import page: live sync", () => {
   });
 
   it("polls a sync job, then refreshes the live sync state and the import history", async () => {
-    const { user, status, imports } = await setup("never_run");
-    expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Never run");
+    // Deterministic: the job's end is read by a refetch the test triggers, not by whichever 1 s poll tick comes first.
+    const api = createMockApi({ latencyMs: 0, jobDurationMs: 30, liveSync: "never_run" });
+    const status = vi.spyOn(api, "liveSyncStatus");
+    const imports = vi.spyOn(api, "listImports");
+    const user = userEvent.setup();
+    const { queryClient } = renderWithProviders(<ImportPage />, { api, route: "/import" });
+    expect(await screen.findByTestId("live-sync-badge")).toHaveTextContent("Never run");
     await waitFor(() => expect(imports).toHaveBeenCalledTimes(1));
     await user.click(syncButton());
     expect(await screen.findByTestId("live-sync-job")).toHaveTextContent("Live sync");
-    await waitFor(() => expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Partial"), POLL);
+    await act(() => new Promise((r) => setTimeout(r, 60))); // past the 30 ms job
+    // The status first: a read from mid-run would keep the job's own poll paused (the status carries the live step).
+    // Then let its (setTimeout 0) notification render, so the job query is enabled again before it is refetched.
+    await act(() => queryClient.refetchQueries({ queryKey: qk.liveSync }));
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    await act(() => queryClient.refetchQueries({ queryKey: qk.jobs }));
+    expect(await screen.findByText("Finished", { exact: false, selector: "[data-testid=live-sync-job] span" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Partial"));
     expect(status.mock.calls.length).toBeGreaterThan(1);
-    await waitFor(() => expect(imports).toHaveBeenCalledTimes(2));
+    // The run's import row exists only in a history read after the job landed it, so its presence proves the
+    // refresh. (Comparing call counts around the refetch raced the 1 s job poll on a cold, slow start.)
     expect(await screen.findByText("ChatGPT live sync", { selector: "td bdi" })).toBeInTheDocument();
+    expect(imports.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("Partial inventory")).toBeInTheDocument();
   });
 
@@ -168,7 +182,7 @@ describe("Import page: live sync progress", () => {
     expect(line).toHaveTextContent("Listing conversations");
     // The interval comes from /api/status (the mock's sync.interval_minutes), not a hard-coded "hourly".
     await waitFor(() => expect(line).toHaveTextContent("Started by the schedule (every 60 min)"));
-    expect(line).toHaveTextContent(/appear in Organizer as each batch is imported; analysis runs once, after the last batch/);
+    expect(line).toHaveTextContent(/appear in Organizer as each batch is imported, with a provisional classification soon after/);
     const bar = within(line).getByRole("progressbar");
     expect(bar).toHaveAttribute("data-state", "indeterminate");
     expect(bar).not.toHaveAttribute("aria-valuenow");
@@ -187,8 +201,9 @@ describe("Import page: live sync progress", () => {
     expect(announcer).toHaveTextContent("Scheduled sync: listing conversations.");
     expect(line.querySelector("[aria-live]")).toBeNull();
 
-    await reread(2300); // live fraction 0.5: 3 of 8 fetched, first batch committed
-    await waitFor(() => expect(screen.getByTestId("live-sync-counts")).toHaveTextContent("3 of 8 details fetched · 3 imported"));
+    await reread(2300); // live fraction 0.5: 3 of 8 fetched, first batch committed and previewed
+    await waitFor(() => expect(screen.getByTestId("live-sync-counts")).toHaveTextContent("3 of 8 details fetched · 3 imported · 3 classified"));
+    expect(screen.queryByTestId("live-sync-next-run")).not.toBeInTheDocument(); // the checkpoint's backlog is stale mid-run
     const fetching = within(screen.getByTestId("live-sync-run")).getByRole("progressbar");
     expect(fetching).toHaveAttribute("data-state", "loading");
     expect(fetching).toHaveAttribute("aria-valuenow", "37.5");
@@ -317,6 +332,61 @@ describe("Import page: live sync outcomes and older servers", () => {
     const lastRun = await screen.findByTestId("live-sync-last-run");
     expect(within(lastRun).getByText("Imported").nextSibling).toHaveTextContent("—");
     expect(screen.getByText("Partial inventory")).toBeInTheDocument();
+  });
+
+  // "14:05" today, "4 Dec, 14:05" when the run falls on another day.
+  const clock = /(?:\d{1,2} [A-Z][a-z]{2}, )?\d{2}:\d{2}/.source;
+
+  it("names the catch-up run after a rate-limited partial stop, next to the cooldown it waits for", async () => {
+    await setup("rate_limited_partial");
+    const next = screen.getByTestId("live-sync-next-run");
+    expect(next).toHaveTextContent(new RegExp(`^Catch-up run at ${clock} · 42 left$`));
+    expect(next).toHaveAttribute("title", expect.stringMatching(/2026|\d{4}/));
+    expect(screen.getByTestId("live-sync-issue")).toHaveTextContent(/ChatGPT asked for a cooldown\. Retry after/);
+  });
+
+  it("tells an unknown backlog from a known empty one", async () => {
+    await setup("rate_limited"); // the listing failed: the backlog is unknown
+    expect(screen.getByTestId("live-sync-next-run")).toHaveTextContent(new RegExp(`^Catch-up run at ${clock} · backlog unknown$`));
+  });
+
+  it("shows the next scheduled run with nothing left after a run that read everything", async () => {
+    await setup("succeeded");
+    expect(screen.getByTestId("live-sync-next-run")).toHaveTextContent(new RegExp(`^Next scheduled run at ${clock} · nothing left$`));
+  });
+
+  it("keeps the pause text and shows a known backlog when no automatic run is due", async () => {
+    const api = createMockApi({ latencyMs: 0, liveSync: "rate_limited_partial" });
+    const real = await api.liveSyncStatus();
+    vi.spyOn(api, "liveSyncStatus").mockResolvedValue({ ...real, retry_at: null, paused: true, next_run: null, backlog: 42 });
+    renderWithProviders(<ImportPage />, { api, route: "/import" });
+    expect(await screen.findByTestId("live-sync-paused")).toHaveTextContent(/Scheduled runs are paused/);
+    expect(screen.getByTestId("live-sync-next-run")).toHaveTextContent("42 conversations left to read.");
+  });
+
+  it("shows no backlog while live sync is off", async () => {
+    const api = createMockApi({ latencyMs: 0, liveSync: "rate_limited_partial" });
+    const real = await api.liveSyncStatus();
+    vi.spyOn(api, "liveSyncStatus").mockResolvedValue({ ...real, enabled: false, retry_at: null, next_run: null, backlog: 42 });
+    renderWithProviders(<ImportPage />, { api, route: "/import" });
+    expect(await screen.findByTestId("live-sync-badge")).toHaveTextContent("Off");
+    expect(screen.queryByTestId("live-sync-next-run")).not.toBeInTheDocument();
+  });
+
+  it("shows no classified count, next run or backlog, and the old batch note, for older servers", async () => {
+    const api = createMockApi({ latencyMs: 0, liveSync: "running_cli" });
+    const real = api.liveSyncStatus.bind(api);
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => {
+      const { next_run: _n, backlog: _b, classification_revision: _r, running, ...older } = await real();
+      if (!running) return older;
+      const { conversations_classified: _c, ...olderRun } = running;
+      return { ...older, running: olderRun };
+    });
+    renderWithProviders(<ImportPage />, { api, route: "/import" });
+    const line = await screen.findByTestId("live-sync-run");
+    expect(line).toHaveTextContent(/analysis runs once, after the last batch/);
+    expect(line).not.toHaveTextContent(/classified|provisional/);
+    expect(screen.queryByTestId("live-sync-next-run")).not.toBeInTheDocument();
   });
 
   it("falls back to the job line when the server sends no `running`", async () => {

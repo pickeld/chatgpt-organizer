@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from ..discovery.hashing import ROLE_WEIGHTS
 from ..llm.redaction import redact_secrets
 from ..storage.db import Database, dumps
-from . import cache
 from .normalize import Msg, active_messages, compact_code_blocks, sentences
 
 TARGET_CHARS = 1500
@@ -110,8 +109,7 @@ def compute_chunks(db: Database, conv_id: str, *, target_chars: int = TARGET_CHA
 def build_chunks(db: Database, conv_id: str) -> int:
     """(Re)build the stored chunks of one conversation. Returns the number of chunks it now has.
 
-    Unchanged chunks are not rewritten. Embeddings of chunks that disappear or change are deleted, so the
-    embedding stage recomputes exactly what is stale.
+    Unchanged chunks are not rewritten. Chunks are not embedded, so there are no chunk vectors to invalidate.
     """
     wanted = compute_chunks(db, conv_id)
     existing = {
@@ -123,15 +121,6 @@ def build_chunks(db: Database, conv_id: str) -> int:
         return len(wanted)
 
     with db.tx() as conn:
-        # Vectors of chunks that changed or no longer exist (also those orphaned when the conversation row
-        # was replaced and its chunks cascaded away). Chunk ids are '<conv_id>:<seq>', so a range scan works.
-        vec_rows = conn.execute(
-            "SELECT owner_id, content_hash FROM embeddings WHERE owner_type = 'chunk' AND owner_id > ? "
-            "AND owner_id < ?", (f"{conv_id}:", f"{conv_id};")).fetchall()
-        stale = sorted({r[0] for r in vec_rows
-                        if r[0] not in wanted_ids or wanted_ids[r[0]].content_hash != r[1]})
-        for cid in stale:
-            conn.execute("DELETE FROM embeddings WHERE owner_type = 'chunk' AND owner_id = ?", (cid,))
         conn.execute("DELETE FROM chunks WHERE conversation_id = ?", (conv_id,))
         conn.executemany(
             "INSERT INTO chunks (id, conversation_id, seq, text, message_ids, weight, content_hash) "
@@ -139,6 +128,4 @@ def build_chunks(db: Database, conv_id: str) -> int:
             [(cid, conv_id, c.seq, c.text, dumps(c.message_ids), c.weight, c.content_hash)
              for cid, c in wanted_ids.items()],
         )
-    if stale:
-        cache.bump(db, "chunk")
     return len(wanted)

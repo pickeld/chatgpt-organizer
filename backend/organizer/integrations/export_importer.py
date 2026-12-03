@@ -1679,12 +1679,13 @@ class ProviderEvidence:
 
 
 def _write_provider_detail(c: Any, run: _ImportRun, obj: dict[str, Any], stats: ParseStats, warnings: list[str],
-                           evidence: Callable[[str], ProviderEvidence]) -> bool:
-    """Parse and write one validated provider detail. True when the writer accepted it (not skipped, not stale)."""
+                           evidence: Callable[[str], ProviderEvidence]) -> str | None:
+    """Parse and write one validated provider detail. Its conversation id when the writer accepted it (not skipped,
+    not stale), else None."""
     conv = parse_conversation(obj, stats=stats)
     if conv is None:
         warnings.append("a conversation without a usable id was skipped")
-        return False
+        return None
     ev = evidence(conv.id)
     if ev.membership[0]:
         conv.project_id, conv.membership_known = ev.membership[1], True
@@ -1699,7 +1700,7 @@ def _write_provider_detail(c: Any, run: _ImportRun, obj: dict[str, Any], stats: 
     if ev.live_meta is not None:
         conv.metadata["live"] = ev.live_meta
     run._write_one(c, conv, observed=not ev.unverifiable)
-    return run.status_by_id.get(conv.id) != "stale"
+    return None if run.status_by_id.get(conv.id) == "stale" else conv.id
 
 
 def _batch_evidence(batch: ProviderBatch) -> Callable[[str], ProviderEvidence]:
@@ -1828,16 +1829,18 @@ class ProviderWriter:
 
     def flush(self, *, details: Sequence[tuple[dict[str, Any], ProviderEvidence]] = (),
               listed: Sequence[tuple[str, ProviderEvidence]] = (), projects: Sequence[ProviderProject] = (),
-              publish: Callable[[str, int, int], None] | None = None) -> int:
-        """Commit one write batch; returns how many details the writer accepted, once committed.
+              publish: Callable[[str, int, int], None] | None = None) -> list[str]:
+        """Commit one write batch; returns the ids of the details the writer accepted, once committed.
 
+        Accepted means written: not rejected, not skipped as unusable and not older than the stored copy. The
+        list is returned only after the transaction commits (a failed batch raises instead).
         `publish(import_id, imported_total, batches_total)` runs inside the batch transaction (progress counters
         commit atomically with the data).
         """
         if self.closed:
             raise RuntimeError("the live import is already closed")
         by_id = {obj.get("conversation_id", obj.get("id")): ev for obj, ev in details}
-        accepted = 0
+        accepted: list[str] = []
         rejected: list[str] = []
         rejected_projects: list[str] = []
         with self.db.tx() as c:
@@ -1853,18 +1856,18 @@ class ProviderWriter:
                     c, self.run, o, self.stats, self.warnings, lambda i: by_id.get(i, ProviderEvidence())))
                 if not ok:
                     rejected.append(cid)
-                elif written:
-                    accepted += 1
+                elif written is not None and written not in accepted:
+                    accepted.append(written)
             self._observe(c, listed)
             for ev in self.run.membership_events:
                 self.db.audit(self.actor, "conversation.membership_changed_in_source", "conversation",
                               ev["conversation_id"], {"from": ev["from"], "to": ev["to"], "import_id": import_id})
             self.run.membership_events.clear()
             if publish is not None:
-                publish(import_id, self.imported + accepted, self.batches + 1)
+                publish(import_id, self.imported + len(accepted), self.batches + 1)
         self.import_id = import_id
         self.batches += 1
-        self.imported += accepted
+        self.imported += len(accepted)
         self.rejected, self.rejected_projects = rejected, rejected_projects
         return accepted
 

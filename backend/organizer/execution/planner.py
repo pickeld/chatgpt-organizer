@@ -18,8 +18,8 @@ plan items. It never changes account state and never calls a model. What goes in
   idempotency key and come first, with status ``unknown``, so the next apply reconciles them against fresh state
   before any retry instead of stranding them in a superseded plan.
 
-Skipped: conversations missing from the source (``missing_in_source``), conversations already in the target
-project, items whose idempotency key was already verified, marked applied or successfully executed in an earlier
+Skipped: provisional results (live sync previews, until the full pass replaces them), conversations missing from
+the source (``missing_in_source``), conversations already in the target project, items whose idempotency key was already verified, marked applied or successfully executed in an earlier
 plan, and everything beyond ``execution.max_operations_per_batch`` (counted in ``summary.overflow``; they come back
 in the next plan). Older ``organize`` plans that are still ``ready`` / ``partially_applied`` (or ``applying`` with an
 expired lease) are superseded, and their pending items too. Rollback plans (``plans.kind = 'rollback'``) are left
@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..classification.results import provisional_runs
 from ..config import Settings
 from ..models import Decision
 from ..storage.db import Database, dumps, loads, new_id, utcnow
@@ -238,7 +239,11 @@ def _move_candidates(db: Database, settings: Settings, projects: dict[str, Any],
     convs = {r["id"]: r for r in db.query(
         "SELECT id, current_project_id, content_hash, membership_known, missing_in_source FROM conversations")}
     out: list[_Candidate] = []
+    provisional = provisional_runs(db)
     for row in db.query("SELECT * FROM classification_results WHERE is_latest = 1"):
+        if row["run_id"] in provisional:
+            skip("provisional")  # a live sync preview: shown, never planned; the full pass replaces it
+            continue
         conv = convs.get(row["conversation_id"])
         if conv is None:
             skip("conversation_missing")

@@ -149,6 +149,47 @@ def build_keyword_model(db: Database, corpus: dict[str, tuple[str, list[Msg]]] |
     return KeywordModel(conversation_bag(t, m) for t, m in corpus.values())
 
 
+def _stored_bag(db: Database, cid: str, title: str | None) -> TermBag:
+    msgs: list[Msg] = []
+    for r in db.query(
+        "SELECT id, role, content_type, text, position, weight FROM messages WHERE conversation_id = ? "
+        "AND on_active_branch = 1 ORDER BY position IS NULL, position, created_at, rowid", (cid,)
+    ):
+        text = clean_text(r["text"])
+        if not is_noise(r["role"], r["content_type"], text):
+            msgs.append(Msg(r["id"], r["role"], text, r["position"], float(r["weight"]), r["content_type"]))
+    return conversation_bag(clean_text(title or "", keep_newlines=False), msgs)
+
+
+def stream_keyword_model(db: Database, *, included: set[str] | None = None) -> KeywordModel:
+    """The same document frequencies as `build_keyword_model`, accumulated one conversation at a time.
+
+    Live sync previews build it once per run; only one conversation's messages are in memory at a time. `included`
+    receives the ids it covers (see `extend_keyword_model`).
+    """
+    model = KeywordModel()
+    for row in db.query("SELECT id, title FROM conversations ORDER BY id"):
+        model.add(_stored_bag(db, row["id"], row["title"]))
+        if included is not None:
+            included.add(row["id"])
+    return model
+
+
+def extend_keyword_model(db: Database, model: KeywordModel, conversation_ids: Sequence[str],
+                         included: set[str]) -> int:
+    """Add the conversations of `conversation_ids` that `model` does not cover yet (a live sync's later batches).
+    Returns how many were added."""
+    added = 0
+    for cid in dict.fromkeys(conversation_ids):
+        if cid in included:
+            continue
+        title = db.scalar("SELECT title FROM conversations WHERE id = ?", (cid,))
+        model.add(_stored_bag(db, cid, title))
+        included.add(cid)
+        added += 1
+    return added
+
+
 def _clean_list(items: Sequence[str], max_items: int, max_len: int = 80) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -329,8 +370,13 @@ async def analyze_conversation(
     *,
     keywords: KeywordModel | None = None,
     write: bool = True,
+    store_heuristic: bool = True,
 ) -> ConversationAnalysis:
-    """Analyse one conversation and (by default) store the result. Raises KeyError for an unknown id."""
+    """Analyse one conversation and (by default) store the result. Raises KeyError for an unknown id.
+
+    `store_heuristic=False` stores an LLM analysis only: a heuristic one is returned but not stored (its keyword
+    model covers too few conversations to be kept as the current analysis).
+    """
     row = db.one("SELECT id, title, content_hash FROM conversations WHERE id = ?", (conv_id,))
     if row is None:
         raise KeyError(conv_id)
@@ -360,7 +406,7 @@ async def analyze_conversation(
             log.warning("LLM analysis of %s failed (%s); using heuristic", conv_id, type(e).__name__)
             notes = ["llm failed; heuristic fallback"]
 
-    if write:
+    if write and (store_heuristic or method == "llm"):
         _store(db, conv_id, row["content_hash"], result, method=method,
                model_version=getattr(llm, "model_version", None) if method == "llm" else None, notes=notes)
     return result
@@ -394,28 +440,40 @@ async def analyze_all(
     only_changed: bool = True,
     progress: Progress = None,
     concurrency: int = 4,
+    conversation_ids: Sequence[str] | None = None,
+    keywords: KeywordModel | None = None,
+    store_heuristic: bool = True,
 ) -> int:
     """Analyse every conversation whose analysis is missing or stale (all with `only_changed=False`).
 
     Returns how many conversations were analysed. Heuristic mode runs sequentially; LLM mode runs up to
-    `concurrency` conversations at once.
+    `concurrency` conversations at once. `conversation_ids` limits the run to those conversations; `keywords`
+    reuses a keyword model instead of building one over the whole corpus; `store_heuristic` see
+    `analyze_conversation`.
     """
     where = "" if not only_changed else " WHERE analyzed_hash IS NULL OR analyzed_hash != content_hash"
     ids = [r[0] for r in db.query(f"SELECT id FROM conversations{where} ORDER BY id")]  # noqa: S608
+    if conversation_ids is not None:
+        scope = set(conversation_ids)
+        ids = [i for i in ids if i in scope]
+    if llm is None and not store_heuristic:  # a heuristic analysis that is not stored would be thrown away
+        if progress:
+            progress(1.0, "heuristic analysis left to the full pass")
+        return 0
     if progress:
         progress(0.0, f"analysing {len(ids)} conversations ({'llm' if llm else 'heuristic'})")
     if not ids:
         if progress:
             progress(1.0, "nothing to analyse")
         return 0
-    keywords = build_keyword_model(db)
+    keywords = keywords if keywords is not None else build_keyword_model(db)
     done = 0
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def one(cid: str) -> None:
         nonlocal done
         async with sem:
-            await analyze_conversation(db, llm, cid, keywords=keywords)
+            await analyze_conversation(db, llm, cid, keywords=keywords, store_heuristic=store_heuristic)
         done += 1
         if progress:
             progress(done / len(ids), f"analysed {done}/{len(ids)}")

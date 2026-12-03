@@ -4,7 +4,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { useConversations, useProjects } from "@/api/queries";
 import { type ConversationQuery, type ConversationSort, DECISIONS, type Decision, LANGUAGES, type Language } from "@/api/types";
-import { DecisionBadge, LanguageBadge } from "@/components/badges";
+import { DecisionBadge, LanguageBadge, ProvisionalBadge } from "@/components/badges";
 import { ConfidenceBar } from "@/components/ConfidenceBar";
 import { PageHeader } from "@/components/PageHeader";
 import { Pagination } from "@/components/Pagination";
@@ -202,7 +202,10 @@ export default function ConversationsPage() {
                     )}
                   </TableCell>
                   <TableCell>
-                    <DecisionBadge decision={c.decision} />
+                    <span className="flex flex-wrap items-center gap-1">
+                      <ProvisionalBadge provisional={c.provisional} />
+                      <DecisionBadge decision={c.decision} />
+                    </span>
                   </TableCell>
                   <TableCell className="hidden sm:table-cell">
                     <ConfidenceBar value={c.confidence ?? c.raw_score} basis={c.confidence !== null ? "calibrated" : "raw"} />

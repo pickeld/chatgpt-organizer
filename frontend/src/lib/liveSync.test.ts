@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import { parseRetryAfter } from "../api/errors";
 import type { LiveSyncProgress, LiveSyncStatus, RunSummary } from "../api/types";
+import { fmtClock } from "./format";
 import {
+  BATCH_NOTE,
   COOKIE_FILE_VAR,
+  LIVE_CLASSIFY_NOTE,
   TOKEN_FILE_VAR,
+  backlogText,
+  batchNote,
+  classifiesLive,
   credentialVarsFor,
   detailsText,
   issueHint,
@@ -16,6 +22,7 @@ import {
   liveRunLabel,
   liveSyncBadge,
   liveSyncPollMs,
+  nextRunText,
   syncBlockedReason,
 } from "./liveSync";
 
@@ -156,6 +163,77 @@ describe("live run progress", () => {
   it("no longer claims nothing changed when a batch fails to import", () => {
     expect(issueHint({ code: "import_failed" })).not.toMatch(/nothing changed/);
     expect(issueHint({ code: "import_failed" })).toMatch(/Batches imported before it were kept/);
+  });
+});
+
+describe("live classification", () => {
+  const run: LiveSyncProgress = {
+    run_id: "live_1", job_id: null, job_kind: null, started_at: "2026-12-03T10:00:00Z", updated_at: "2026-12-03T10:03:00Z", stage: "fetch",
+    conversations_seen: 1840, details_total: 2500, details_fetched: 1063, conversations_imported: 1050, batches_committed: 21, requests: 1084, import_id: "imp_1",
+  };
+
+  it("puts the classified count after fetched and imported, a known 0 included, and nothing from older servers", () => {
+    expect(liveProgressText({ ...run, conversations_classified: 1000 })).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported · 1,000 classified");
+    expect(liveProgressText({ ...run, conversations_classified: 0 })).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported · 0 classified");
+    expect(liveProgressText(run)).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported");
+    const listing = { ...run, stage: "list" as const, details_total: null, conversations_classified: 0 };
+    expect(liveProgressText(listing)).toBe("Listing conversations · 1,840 conversations listed");
+  });
+
+  it("tells a known empty backlog from an unknown one, and says nothing for older servers", () => {
+    expect(backlogText(42)).toBe("42 left");
+    expect(backlogText(1234)).toBe("1,234 left");
+    expect(backlogText(0)).toBe("nothing left");
+    expect(backlogText(null)).toBe("backlog unknown");
+    expect(backlogText(undefined)).toBeNull();
+  });
+
+  const on = { enabled: true, configured: true };
+  // Local noon, so the same-day check holds in any time zone.
+  const now = new Date(2026, 11, 3, 12, 0).getTime();
+
+  it("names a catch-up run with its time and backlog", () => {
+    const at = new Date(2026, 11, 3, 14, 5).toISOString();
+    const clock = fmtClock(at, now);
+    expect(clock).toBe("14:05");
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" }, backlog: 42 }, now)).toBe(`Catch-up run at ${clock} · 42 left`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" }, backlog: null }, now)).toBe(`Catch-up run at ${clock} · backlog unknown`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" } }, now)).toBe(`Catch-up run at ${clock}`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "interval" }, backlog: 0 }, now)).toBe(`Next scheduled run at ${clock} · nothing left`);
+  });
+
+  it("adds the day when the run is not today, and says due now once its time has passed", () => {
+    const tomorrow = new Date(2026, 11, 4, 9, 0).toISOString();
+    expect(fmtClock(tomorrow, now)).toBe("4 Dec, 09:00");
+    expect(nextRunText({ ...on, next_run: { at: tomorrow, reason: "interval" }, backlog: 0 }, now)).toBe("Next scheduled run at 4 Dec, 09:00 · nothing left");
+    const past = new Date(now - 60_000).toISOString();
+    expect(nextRunText({ ...on, next_run: { at: past, reason: "catch_up" }, backlog: 42 }, now)).toBe("Catch-up run due now · 42 left");
+    expect(nextRunText({ ...on, next_run: { at: new Date(now).toISOString(), reason: "interval" } }, now)).toBe("Next scheduled run due now");
+  });
+
+  it("shows a known backlog with no run due, and nothing when there is nothing to say", () => {
+    expect(nextRunText({ ...on, next_run: null, backlog: 42 })).toBe("42 conversations left to read.");
+    expect(nextRunText({ ...on, next_run: null, backlog: 1 })).toBe("1 conversation left to read.");
+    expect(nextRunText({ ...on, next_run: null, backlog: 0 })).toBeNull();
+    expect(nextRunText({ ...on, next_run: null, backlog: null })).toBeNull();
+    expect(nextRunText(on)).toBeNull(); // an older server
+  });
+
+  it("shows no run and no backlog while live sync is off or not configured", () => {
+    const due = { next_run: { at: new Date(now + 3600_000).toISOString(), reason: "interval" as const }, backlog: 42 };
+    expect(nextRunText({ ...due, enabled: false, configured: true }, now)).toBeNull();
+    expect(nextRunText({ ...due, enabled: true, configured: false }, now)).toBeNull();
+    expect(nextRunText({ next_run: null, backlog: 42, enabled: false, configured: false }, now)).toBeNull();
+  });
+
+  it("explains per-batch classification only to servers that do it", () => {
+    expect(classifiesLive({ classification_revision: "r1" })).toBe(true);
+    expect(classifiesLive({ classification_revision: null })).toBe(true); // a new server before any result
+    expect(classifiesLive({ running: { ...run, conversations_classified: 0 } })).toBe(true);
+    expect(classifiesLive({ running: run })).toBe(false);
+    expect(classifiesLive(undefined)).toBe(false);
+    expect(batchNote(true)).toBe(LIVE_CLASSIFY_NOTE);
+    expect(batchNote(false)).toBe(BATCH_NOTE);
   });
 });
 

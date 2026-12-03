@@ -23,6 +23,7 @@ retried on the next run).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -52,6 +53,7 @@ from .results import (
     ERROR_NOTE,
     MEMBERSHIP_UNKNOWN_NOTE,
     NOTE,
+    PROVISIONAL_PREFIX,
     latest_row,
     result_from_row,
     runner_up_probability,
@@ -129,23 +131,28 @@ def config_fingerprint(db: Database, settings: Settings, llm: LLMClient | None, 
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _select(db: Database, settings: Settings, conversation_ids: list[str] | None) -> list[str]:
+def _select(db: Database, settings: Settings, conversation_ids: list[str] | None, *,
+            scan_rules: bool = False) -> list[str]:
+    """Conversations to classify. Explicit ids are taken as they are, unless `scan_rules` applies the configured
+    scan rules to them too (live previews select exactly what the ordinary pass would)."""
+    cc = settings.organizer.conversations
+
+    def wanted_by_rules(r: Any) -> bool:
+        if r["current_project_id"] is None:
+            return cc.scan_unassigned
+        return cc.scan_existing_projects and cc.reclassify_existing
+
     if conversation_ids is not None:
         wanted = list(dict.fromkeys(conversation_ids))
         found = set()
         for batch in _data.chunked(wanted):
-            found |= {r[0] for r in db.query(
-                f"SELECT id FROM conversations WHERE id IN ({','.join('?' * len(batch))})", batch)}  # noqa: S608
+            for r in db.query(f"SELECT id, current_project_id, missing_in_source FROM conversations "  # noqa: S608
+                              f"WHERE id IN ({','.join('?' * len(batch))})", batch):
+                if not scan_rules or (not r["missing_in_source"] and wanted_by_rules(r)):
+                    found.add(r["id"])
         return [c for c in wanted if c in found]
-    cc = settings.organizer.conversations
-    out = []
-    for r in db.query("SELECT id, current_project_id FROM conversations WHERE missing_in_source = 0 ORDER BY id"):
-        if r["current_project_id"] is None and not cc.scan_unassigned:
-            continue
-        if r["current_project_id"] is not None and not (cc.scan_existing_projects and cc.reclassify_existing):
-            continue
-        out.append(r["id"])
-    return out
+    return [r["id"] for r in db.query("SELECT id, current_project_id FROM conversations WHERE missing_in_source = 0 "
+                                      "ORDER BY id") if wanted_by_rules(r)]
 
 
 def _already_applied(db: Database, conv_id: str, target: str | None) -> bool:
@@ -180,6 +187,17 @@ def _same_membership(row: Any, live: Any) -> bool:
     """
     stored_unknown = any(r.startswith(MEMBERSHIP_UNKNOWN_NOTE) for r in loads(row["decision_reasons"], []) or [])
     return row["current_project_id"] == live["current_project_id"] and stored_unknown == (not live["membership_known"])
+
+
+def _current(db: Database, conv_id: str, row: Any) -> bool:
+    """The latest result `row` is current for the conversation (same content and membership, not an error): a live
+    sync preview never replaces it."""
+    if row is None:
+        return False
+    live = db.one("SELECT content_hash, current_project_id, membership_known FROM conversations WHERE id = ?",
+                  (conv_id,))
+    return (live is not None and row["content_hash"] == live["content_hash"] and _same_membership(row, live)
+            and not any(r.startswith(ERROR_NOTE) for r in loads(row["decision_reasons"], []) or []))
 
 
 def _policy_state(db: Database, conv: _data.ConversationView, result: ClassificationResult,
@@ -407,11 +425,18 @@ async def classify_conversations(
     only_changed: bool = True,
     progress: Progress = None,
     weights: Mapping[str, float] | None = None,
+    provisional: Mapping[str, Any] | None = None,
 ) -> str:
     """Classify conversations and store one result each; returns the classification run id.
 
     Async because it calls the LLM (bounded by ``llm.max_concurrency``). Use `run_classification` from
     synchronous code. With ``llm=None`` it runs in deterministic heuristic mode.
+
+    ``provisional`` (``{"live_run_id", "import_id"}``) makes this a live sync preview of ``conversation_ids``: the
+    heuristic scorer, uncalibrated (the policy engine still decides, and cannot auto-move), provisional retrieval,
+    the configured scan rules, no refresh of other results, and nothing written for a conversation whose latest
+    result is already current. The run's stats say ``provisional`` and carry a ``provisional:`` fingerprint from
+    the start, so the ordinary pass replaces every preview; the batch's results are published in one transaction.
     """
     from ..evaluation.gate import release_gate_status  # local: evaluation imports classification modules
 
@@ -419,38 +444,58 @@ async def classify_conversations(
         if progress is not None:
             progress(max(0.0, min(1.0, frac)), msg)
 
+    if provisional is not None:
+        llm = None
     w_table = validate_weights(weights or {})
     model_version = _model_version(settings, llm, embedder)
     run_id = new_id("crun")
     snapshot = db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    initial: dict[str, Any] = {}
+    if provisional is not None:
+        initial = {"provisional": True, "live_run_id": provisional.get("live_run_id"),
+                   "import_id": provisional.get("import_id"),
+                   "fingerprint": PROVISIONAL_PREFIX + config_fingerprint(db, settings, None, embedder, w_table)}
     with db.tx() as c:
-        c.execute("INSERT INTO classification_runs (id, started_at, status, snapshot_id, model_version, stats) "
-                  "VALUES (?,?,?,?,?,?)", (run_id, utcnow(), "running", snapshot, model_version, dumps({})))
+        c.execute("INSERT INTO classification_runs (id, started_at, status, snapshot_id, model_version, stats, "
+                  "provisional) VALUES (?,?,?,?,?,?,?)", (run_id, utcnow(), "running", snapshot, model_version,
+                                                          dumps(initial), int(provisional is not None)))
     stats: dict[str, Any] = {
         "selected": 0, "classified": 0, "refreshed": 0, "unchanged": 0, "errors": 0,
         "llm_rejected": 0, "evidence_missing": 0, "mode": "llm" if llm is not None else "heuristic",
-        "decisions": Counter(), "verification": Counter(),
+        "decisions": Counter(), "verification": Counter(), **initial,
     }
+    if provisional is not None:
+        stats["current"] = 0
     try:
         scoring_fp = scoring_fingerprint(model_version, w_table, settings.organizer.classification)
-        gate_open = bool(release_gate_status(db, settings, scoring_fingerprint=scoring_fp)["open"])
-        calibrator = load_active(db) if gate_open else None
+        if provisional is None:
+            gate_open = bool(release_gate_status(db, settings, scoring_fingerprint=scoring_fp)["open"])
+            calibrator = load_active(db) if gate_open else None
+        else:
+            gate_open, calibrator = False, None
         env = _RunEnv(db, settings, llm, w_table, gate_open and calibrator is not None, calibrator,
                       model_version, stats)
-        fingerprint = config_fingerprint(db, settings, llm, embedder, w_table)
+        fingerprint = (initial["fingerprint"] if provisional is not None
+                       else config_fingerprint(db, settings, llm, embedder, w_table))
         stats.update(gate_open=env.gate_open, calibrator_id=calibrator.id if calibrator else None,
                      fingerprint=fingerprint, scoring_fingerprint=scoring_fp)
 
-        ids = _select(db, settings, conversation_ids)
+        ids = _select(db, settings, conversation_ids, scan_rules=provisional is not None)
         stats["selected"] = len(ids)
         run_fp: dict[str, str | None] = {}
         todo: list[str] = []
         refresh: list[Any] = []
         for cid in ids:
-            row = latest_row(db, cid) if only_changed else None
+            row = latest_row(db, cid) if only_changed or provisional is not None else None
             live = db.one("SELECT content_hash, current_project_id, membership_known FROM conversations WHERE id = ?",
                           (cid,))
             conv_hash = live["content_hash"] if live is not None else None
+            if provisional is not None:
+                if _current(db, cid, row):
+                    stats["current"] += 1  # never replace a current result just to show a preview
+                else:
+                    todo.append(cid)
+                continue
             if row is not None and row["content_hash"] == conv_hash and row["run_id"] and _same_membership(row, live):
                 if row["run_id"] not in run_fp:
                     st = loads(db.scalar("SELECT stats FROM classification_runs WHERE id = ?", (row["run_id"],)),
@@ -472,7 +517,7 @@ async def classify_conversations(
 
         if todo:
             report(0.05, f"building retrieval context for {len(todo)} conversation(s)")
-            ctx = RetrievalContext(db, embedder)
+            ctx = RetrievalContext(db, embedder, provisional=provisional is not None)
             ctx.prefetch(todo)
             k = settings.organizer.classification.top_k_candidates
             work: list[_Work] = []
@@ -503,7 +548,8 @@ async def classify_conversations(
 
             await asyncio.gather(*(run_one(w) for w in pending))
 
-            for i, w in enumerate(work):
+            built: list[tuple[_Work, ClassificationResult]] = []
+            for w in work:
                 try:
                     result = (_error_result(w.conv, w.error, model_version) if w.error is not None
                               else _build_result(env, w))
@@ -511,14 +557,22 @@ async def classify_conversations(
                     _log_failure("building the result", w.conv.id, e)
                     w.error = type(e).__name__
                     result = _error_result(w.conv, w.error, model_version)
-                write_result(db, run_id, result)
-                if w.error is not None:
-                    stats["errors"] += 1
-                else:
-                    stats["classified"] += 1
-                stats["decisions"][result.decision.value] += 1
-                stats["verification"][result.verification_status.value] += 1
-                report(0.9 + 0.1 * (i + 1) / len(work), "storing results")
+                built.append((w, result))
+            # A preview batch becomes visible at once (one transaction); the ordinary pass stores result by result.
+            with db.tx() if provisional is not None else contextlib.nullcontext():
+                for i, (w, result) in enumerate(built):
+                    if provisional is not None and _current(db, w.conv.id, latest_row(db, w.conv.id)):
+                        stats["current"] += 1  # a current result landed meanwhile (classify_one, another pass)
+                        continue
+                    write_result(db, run_id, result)
+                    if w.error is not None:
+                        stats["errors"] += 1
+                    else:
+                        stats["classified"] += 1
+                    stats["decisions"][result.decision.value] += 1
+                    stats["verification"][result.verification_status.value] += 1
+                    if provisional is None:
+                        report(0.9 + 0.1 * (i + 1) / len(built), "storing results")
 
         final = {**stats, "decisions": dict(stats["decisions"]), "verification": dict(stats["verification"])}
         with db.tx() as c:

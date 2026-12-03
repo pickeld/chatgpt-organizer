@@ -5,8 +5,8 @@ brute-force cosine similarity with numpy over a matrix cached per (owner_type, m
 this package invalidates the cache. That is plenty for a personal history (tens of thousands of vectors);
 Qdrant or pgvector can replace this class behind the same methods when needed.
 
-`embed_conversations` maintains one vector per conversation (title + analysis + user-weighted text) plus
-one vector per chunk, recomputing only what changed.
+`embed_conversations` maintains one vector per conversation (title + analysis + user-weighted text),
+recomputing only what changed. Chunks are not embedded: nothing reads chunk vectors.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ import numpy as np
 from ..llm.base import Embedder, l2_normalise
 from ..storage.db import Database, loads, utcnow
 from . import cache
-from .chunker import build_chunks
 from .normalize import active_messages, clean_text, render_text
 
 log = logging.getLogger(__name__)
@@ -107,7 +106,7 @@ class VectorStore:
         """Drop cached matrices (this instance) and tell other instances in this process."""
         for key in [k for k in self._cache if owner_type is None or k[0] == owner_type]:
             del self._cache[key]
-        for ot in [owner_type] if owner_type else ["conversation", "chunk", "project"]:
+        for ot in [owner_type] if owner_type else ["conversation", "project"]:
             cache.bump(self.db, ot)
 
     # -- reads -------------------------------------------------------------
@@ -250,7 +249,7 @@ def _embed_in_batches(embedder: Embedder, texts: list[str], batch_size: int,
 
 def ensure_conversation_vectors(db: Database, embedder: Embedder, ids: Sequence[str], *,
                                 batch_size: int = DEFAULT_BATCH) -> dict[str, np.ndarray]:
-    """Vectors for `ids`, embedding (and storing) only those missing or stale. Chunks are not touched."""
+    """Vectors for `ids`, embedding (and storing) only those missing or stale."""
     store = VectorStore(db)
     rows = _conversation_rows(db, ids)
     current = store.hashes("conversation", model=embedder.model_id)
@@ -264,11 +263,11 @@ def ensure_conversation_vectors(db: Database, embedder: Embedder, ids: Sequence[
 
 def embed_conversations(db: Database, embedder: Embedder, *, only_changed: bool = True, progress: Progress = None,
                         batch_size: int = DEFAULT_BATCH, conversation_ids: Sequence[str] | None = None) -> int:
-    """Embed conversations (one document vector each) and their chunks. Returns conversations embedded.
+    """Embed conversations (one document vector each). Returns conversations embedded.
 
     With `only_changed`, a conversation is re-embedded only when its document hash (content hash +
-    current analysis + document format) differs from the stored vector's, and a chunk only when its
-    content hash differs. Orphaned vectors (deleted conversations / chunks) are removed.
+    current analysis + document format) differs from the stored vector's. A full-scope run removes the
+    vectors of deleted conversations.
     """
     store = VectorStore(db)
     model = embedder.model_id
@@ -281,54 +280,36 @@ def embed_conversations(db: Database, embedder: Embedder, *, only_changed: bool 
             progress(min(1.0, max(0.0, frac)), msg)
 
     report(0.0, f"embedding {len(todo)} of {len(rows)} conversations")
-    for n, r in enumerate(todo):
-        build_chunks(db, r["id"])
-        if n % 50 == 0:
-            report(0.1 * n / max(1, len(todo)), f"chunked {n}/{len(todo)} conversations")
-
-    # Chunk vectors that are missing or stale (any conversation in scope, so interrupted runs heal).
-    scope = {r["id"] for r in rows}
-    chunk_rows = db.query(
-        "SELECT c.id, c.conversation_id, c.text, c.content_hash, e.content_hash AS vec_hash FROM chunks c "
-        "LEFT JOIN embeddings e ON e.owner_type = 'chunk' AND e.owner_id = c.id AND e.model = ? "
-        "ORDER BY c.conversation_id, c.seq",
-        (model,),
-    )
-    todo_ids = {r["id"] for r in todo}
-    chunk_todo = [
-        c for c in chunk_rows
-        if c["conversation_id"] in scope
-        and (c["vec_hash"] != c["content_hash"] or (not only_changed and c["conversation_id"] in todo_ids))
-    ]
-
-    total = max(1, len(todo) + len(chunk_todo))
+    total = max(1, len(todo))
     if todo:
         docs = [conversation_document(db, r) for r in todo]
         vecs = _embed_in_batches(embedder, docs, batch_size,
-                                 lambda done: report(0.1 + 0.9 * done / total, f"embedded {done} conversations"))
+                                 lambda done: report(done / total, f"embedded {done} conversations"))
         store.upsert_many("conversation", [(r["id"], vecs[n], document_hash(r)) for n, r in enumerate(todo)],
-                          model=model)
-    if chunk_todo:
-        vecs = _embed_in_batches(
-            embedder, [c["text"] for c in chunk_todo], batch_size,
-            lambda done: report(0.1 + 0.9 * (len(todo) + done) / total, f"embedded {done} chunks"))
-        store.upsert_many("chunk", [(c["id"], vecs[n], c["content_hash"]) for n, c in enumerate(chunk_todo)],
                           model=model)
 
     if conversation_ids is None:
         _remove_orphans(db, store)
-    report(1.0, f"embedded {len(todo)} conversations, {len(chunk_todo)} chunks")
+        _purge_chunk_data(db)
+    report(1.0, f"embedded {len(todo)} conversations")
     return len(todo)
+
+
+def _purge_chunk_data(db: Database) -> None:
+    """Migration 0005's deletes again, when chunk data came back: an older image that still builds chunks may have
+    run on this database after 0005. Two primary-key probes when there is nothing to delete."""
+    if db.scalar("SELECT 1 FROM embeddings WHERE owner_type = 'chunk' LIMIT 1") is None and \
+            db.scalar("SELECT 1 FROM chunks LIMIT 1") is None:
+        return
+    with db.tx() as conn:
+        conn.execute("DELETE FROM embeddings WHERE owner_type = 'chunk'")
+        conn.execute("DELETE FROM chunks")
+    cache.bump(db, "chunk")
 
 
 def _remove_orphans(db: Database, store: VectorStore) -> None:
     conv = [r[0] for r in db.query(
         "SELECT e.owner_id FROM embeddings e LEFT JOIN conversations c ON c.id = e.owner_id "
         "WHERE e.owner_type = 'conversation' AND c.id IS NULL")]
-    chunk = [r[0] for r in db.query(
-        "SELECT e.owner_id FROM embeddings e LEFT JOIN chunks c ON c.id = e.owner_id "
-        "WHERE e.owner_type = 'chunk' AND c.id IS NULL")]
     if conv:
         store.delete("conversation", conv)
-    if chunk:
-        store.delete("chunk", chunk)

@@ -431,7 +431,7 @@ def review(ctx: typer.Context) -> None:
         console.print(f"current: {conv['current_project_name'] or '(none)'}   "
                       f"suggested: [bold]{res['target_project_name'] or 'NO_MATCH'}[/bold]   "
                       f"confidence: {res['calibrated_confidence'] or res['raw_score'] or 0:.2f} "
-                      f"({res['confidence_basis']})")
+                      f"({res['confidence_basis']})" + ("  (provisional)" if res.get("provisional") else ""))
         for m in item["preview"]:
             console.print(f"  [dim]user:[/dim] {m['text']}", markup=False, highlight=False)
         cands = [c for c in res["candidates"] if isinstance(c, dict)][:5]
@@ -457,7 +457,12 @@ def review(ctx: typer.Context) -> None:
         else:
             err.print("unknown key")
             continue
-        services.submit_review(st.db, conv["id"], action, project_id=project_id, reviewer=ACTOR)
+        try:
+            services.submit_review(st.db, conv["id"], action, project_id=project_id, reviewer=ACTOR,
+                                   result_id=res["id"])
+        except services.Conflict:
+            skipped.discard(conv["id"])
+            err.print("The suggestion changed since it was shown (a newer classification); showing it again.")
 
 
 # --------------------------------------------------------------------------- status & serving

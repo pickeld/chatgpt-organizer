@@ -52,17 +52,21 @@ def scoring_fingerprint(model_version: str, weights: Mapping[str, float], cfg: A
 
 
 def run_scoring_fingerprint(db: Database, run_id: str | None) -> str | None:
-    """The scoring fingerprint a classification run recorded (None for unknown runs or older runs)."""
+    """The scoring fingerprint a classification run recorded (None for unknown runs, older runs and live sync
+    previews: uncalibrated heuristic scores never become calibration samples)."""
     if not run_id:
         return None
     stats = loads(db.scalar("SELECT stats FROM classification_runs WHERE id = ?", (run_id,)), {}) or {}
-    fp = stats.get("scoring_fingerprint") if isinstance(stats, dict) else None
+    if not isinstance(stats, dict) or stats.get("provisional"):
+        return None
+    fp = stats.get("scoring_fingerprint")
     return fp if isinstance(fp, str) and fp else None
 
 
 def current_scoring_fingerprint(db: Database) -> str | None:
-    """Fingerprint of the latest succeeded classification run: the scale today's stored results are on."""
+    """Fingerprint of the latest succeeded ordinary classification run: the scale today's stored results are on."""
     for r in db.query("SELECT id FROM classification_runs WHERE status = 'succeeded' "
+                      "AND provisional = 0 "
                       "ORDER BY started_at DESC, rowid DESC LIMIT 1"):
         return run_scoring_fingerprint(db, r["id"])
     return None

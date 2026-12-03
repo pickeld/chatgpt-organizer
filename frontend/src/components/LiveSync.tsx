@@ -31,7 +31,8 @@ import { fmtCount, fmtDateTime, fmtRelative } from "@/lib/format";
 import { stageLabel } from "@/lib/labels";
 import {
   authModeLabel,
-  BATCH_NOTE,
+  batchNote,
+  classifiesLive,
   coolingDown,
   detailsText,
   DISABLED_HINT,
@@ -48,6 +49,7 @@ import {
   liveRunLabel,
   liveStageLabel,
   liveSyncBadge,
+  nextRunText,
   operationLabel,
   probeReasonLabel,
   retryText,
@@ -162,7 +164,7 @@ function StartedBy({ run }: { run: LiveSyncProgress }) {
 }
 
 /** The live read/import step in progress, from the status (so it also shows runs this card did not start). */
-function RunLine({ run, own }: { run: LiveSyncProgress; own: boolean }) {
+function RunLine({ run, own, note }: { run: LiveSyncProgress; own: boolean; note: string }) {
   const label = own ? "Live sync" : liveRunLabel(run);
   const fraction = liveProgressFraction(run);
   const stage = liveStageLabel(run.stage);
@@ -184,7 +186,7 @@ function RunLine({ run, own }: { run: LiveSyncProgress; own: boolean }) {
       {counts && <p className="tabular text-xs text-muted-foreground" data-testid="live-sync-counts">{counts}</p>}
       <p className="text-xs text-muted-foreground">
         {!own && <StartedBy run={run} />}
-        {BATCH_NOTE}
+        {note}
       </p>
     </div>
   );
@@ -389,13 +391,16 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
   const busyNote = running ? RUNNING_NOTE_ID : undefined;
   const syncNote = blocked ? "sync-blocked" : cooling ? COOLDOWN_NOTE_ID : busyNote;
   const probeNote = !probeMode ? "probe-blocked" : cooling ? COOLDOWN_NOTE_ID : busyNote;
+  const note = batchNote(classifiesLive(status));
+  // A run in progress makes the checkpoint's backlog stale, and its own line says what it is doing.
+  const nextRun = running ? null : nextRunText(status);
 
   const onSync = () =>
     startSync.mutate(undefined, {
       onSuccess: ({ job_id }) => {
         setSyncJobId(job_id);
         setEndedRun(null);
-        toast.info("Live sync started", { description: `Reading from ChatGPT. ${BATCH_NOTE}` });
+        toast.info("Live sync started", { description: `Reading from ChatGPT. ${note}` });
       },
       onError: (e) => startErrorToast(e, "Live sync"),
     });
@@ -488,8 +493,13 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
             {PAUSED_HINT}
           </p>
         )}
+        {nextRun && (
+          <p data-testid="live-sync-next-run" className="tabular text-sm text-muted-foreground" title={status.next_run ? fmtDateTime(status.next_run.at) : undefined}>
+            {nextRun}
+          </p>
+        )}
         {/* Our own job's line replaces the run line once the job is seen ended, even if the status still says running. */}
-        {running && !(ownRun && syncJob.data && !syncJobActive) && <RunLine run={running} own={ownRun} />}
+        {running && !(ownRun && syncJob.data && !syncJobActive) && <RunLine run={running} own={ownRun} note={note} />}
         {/* While the run line covers our own job's live step, its job line would only repeat it. */}
         {syncJob.data && !(ownRun && syncJobActive) && <JobLine job={syncJob.data} label="Live sync" />}
         {syncJob.isError && <ErrorState error={syncJob.error} onRetry={() => void syncJob.refetch()} />}
