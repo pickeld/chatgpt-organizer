@@ -53,10 +53,16 @@ export interface WriteAdapterStatus {
   reason: string | null;
 }
 
+/** Why an automatic run is due: the regular interval, or a one-shot catch-up after a run that left work over. */
+export type NextRunReason = "interval" | "catch_up";
+
 export interface SchedulerStatus {
   enabled: boolean;
   interval_minutes: number | null;
+  /** The earliest armed scheduler job; during a cooldown it can come before the next live attempt. */
   next_run: string | null;
+  /** Optional: older servers omit it. */
+  next_run_reason?: NextRunReason | null;
   last_run: { at: string | null; status: string | null } | null;
 }
 
@@ -170,9 +176,20 @@ export interface LiveSyncProgress {
   conversations_imported: number;
   /** Increments once per committed write batch. */
   batches_committed: number;
+  /**
+   * Distinct accepted conversations given a provisional classification in this run, from 0 (optional: older
+   * servers omit it and classify only after the last batch).
+   */
+  conversations_classified?: number;
   requests: number;
   /** `null` until the first batch commits. */
   import_id: string | null;
+}
+
+/** The next eligible automatic live attempt (not an inbox-only tick). */
+export interface LiveSyncNextRun {
+  at: string;
+  reason: NextRunReason;
 }
 
 export interface ProbeRow {
@@ -207,6 +224,12 @@ export interface LiveSyncStatus {
   paused?: boolean;
   /** The live run in progress, or `null` when none is (optional: older servers omit it). */
   running?: LiveSyncProgress | null;
+  /** `null`: no automatic live start (paused, off, not configured). Optional: older servers omit it. */
+  next_run?: LiveSyncNextRun | null;
+  /** Selected details not yet attempted, from the latest checkpoint; `null` is unknown, `0` a known empty backlog. Optional. */
+  backlog?: number | null;
+  /** Opaque token that changes whenever classification publishes results, CLI runs included. Optional. */
+  classification_revision?: string | null;
 }
 
 /** `GET /api/jobs/{id}` result of a `chatgpt_sync` job. */
@@ -419,6 +442,8 @@ export interface ConvRow {
   raw_score: number | null;
   verification_status: VerificationStatus | null;
   deep_link: string | null;
+  /** The latest result is a live sync preview the final pass will replace. Absent (older servers) means `false`. */
+  provisional?: boolean;
 }
 
 export interface ConvDetail extends ConvRow {
@@ -482,6 +507,8 @@ export interface ClassificationResult {
   calibrator_id: string | null;
   content_hash: string;
   created_at?: string | null;
+  /** A live sync preview; a superseded one in history keeps the flag. Absent (older servers) means `false`. */
+  provisional?: boolean;
 }
 
 export interface ConversationDetailResponse {
@@ -522,6 +549,8 @@ export interface ReviewRequest {
   action: ReviewAction;
   project_id?: string;
   note?: string;
+  /** The result the reviewer saw. The server answers 409 when it is no longer current, so a replacement is never decided blind. */
+  result_id?: string;
 }
 
 export interface ReviewResponse {

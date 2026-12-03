@@ -1,4 +1,4 @@
-import { CircleCheck, CircleDashed, CircleHelp, CircleX, Globe2, Lock, Users } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleHelp, CircleX, Globe2, Hourglass, Lock, Users } from "lucide-react";
 
 import type { Decision, Language, SharingStatus, VerificationStatus } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +13,25 @@ export function DecisionBadge({ decision, className }: { decision: Decision | nu
     <Tooltip content={meta.description}>
       <Badge variant={meta.variant} className={className} data-decision={decision}>
         {meta.label}
+      </Badge>
+    </Tooltip>
+  );
+}
+
+export const PROVISIONAL_HINT =
+  "Classified while a live sync was still reading. The final analysis after the sync replaces it and may change it; no plan item comes from it.";
+
+/**
+ * Marks a live sync preview. Nothing for final, legacy or unclassified results (an absent flag is `false`). Theme
+ * colour tokens and logical spacing only, so it reads the same in light, dark and right-to-left layouts.
+ */
+export function ProvisionalBadge({ provisional, className }: { provisional: boolean | null | undefined; className?: string }) {
+  if (!provisional) return null;
+  return (
+    <Tooltip content={PROVISIONAL_HINT}>
+      <Badge variant="info" className={cn("shrink-0 border-dashed", className)} data-testid="provisional-badge">
+        <Hourglass aria-hidden="true" />
+        Provisional
       </Badge>
     </Tooltip>
   );

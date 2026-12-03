@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { useSearch } from "@/api/queries";
-import { DecisionBadge } from "@/components/badges";
+import { DecisionBadge, ProvisionalBadge } from "@/components/badges";
 import { Text } from "@/components/Text";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useDebounced } from "@/hooks/useDebounced";
@@ -88,6 +88,7 @@ export function SearchCommand() {
                           <Text value={r.current_project_name} fallback="Unassigned" />
                         </span>
                       </div>
+                      <ProvisionalBadge provisional={r.provisional} />
                       <DecisionBadge decision={r.decision} />
                     </Command.Item>
                   ))}

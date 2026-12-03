@@ -2,7 +2,7 @@ import { AlertTriangle, ArrowRight, Info, Quote } from "lucide-react";
 
 import type { Candidate, ClassificationResult, Evidence, Msg } from "@/api/types";
 import { NO_MATCH } from "@/api/types";
-import { DecisionBadge, VerificationBadge } from "@/components/badges";
+import { DecisionBadge, PROVISIONAL_HINT, ProvisionalBadge, VerificationBadge } from "@/components/badges";
 import { ConfidenceBar } from "@/components/ConfidenceBar";
 import { ProjectName } from "@/components/ProjectName";
 import { Text } from "@/components/Text";
@@ -34,11 +34,17 @@ export function ClassificationSummary({ result }: { result: ClassificationResult
         ) : (
           <Badge variant="info">already here</Badge>
         )}
-        <span className="ml-auto flex items-center gap-1.5">
+        <span className="ms-auto flex flex-wrap items-center gap-1.5">
+          <ProvisionalBadge provisional={result.provisional} />
           <DecisionBadge decision={result.decision} />
           <VerificationBadge status={result.verification_status} />
         </span>
       </div>
+      {result.provisional && (
+        <p className="text-xs text-muted-foreground" data-testid="provisional-note">
+          {PROVISIONAL_HINT}
+        </p>
+      )}
 
       <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
         <div className="col-span-2 space-y-1">

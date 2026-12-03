@@ -191,7 +191,7 @@ describe("mock API", () => {
         expect(imports).toHaveLength(importsBefore + 1);
         expect(imports[0]).toMatchObject({ id: first?.import_id, source_name: "ChatGPT live sync", status: "running", snapshot_id: null });
         const newest = (await api.listConversations({ limit: 3 })).items;
-        expect(newest.every((c) => c.title?.includes("(follow-up") && c.decision === null)).toBe(true); // analysed only at the end
+        expect(newest.every((c) => c.title?.includes("(follow-up") && c.decision === null)).toBe(true); // previews follow the commit
         const job = await api.getJob(job_id);
         expect(job).toMatchObject({ status: "running", stage: "fetch", message: "3 of 8 details fetched; 3 imported" });
         expect(job.result).toBeNull();
@@ -220,6 +220,73 @@ describe("mock API", () => {
         expect((await api.listConversations({ limit: 3 })).items.every((c) => c.decision !== null)).toBe(true);
       });
 
+      // Previews land 0.275 s after each commit: the first batch's at 3.715 s, the second's at 5.056 s; the tail
+      // brings only changed conversations, which keep their final result.
+      it("publishes provisional previews after each batch commits, then supersedes them when the pipeline completes", async () => {
+        const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
+        const rev0 = (await api.liveSyncStatus()).classification_revision;
+        expect(rev0).toEqual(expect.any(String));
+        const { job_id } = await api.startLiveSync();
+
+        at(3500); // first batch committed, its previews not yet
+        expect((await api.liveSyncStatus())).toMatchObject({ classification_revision: rev0, running: { batches_committed: 1, conversations_classified: 0 } });
+
+        at(3800);
+        const live1 = await api.liveSyncStatus();
+        expect(live1.running).toMatchObject({ batches_committed: 1, conversations_classified: 3 });
+        expect(live1.classification_revision).not.toBe(rev0);
+        const fresh = (await api.listConversations({ limit: 3 })).items;
+        expect(fresh.every((c) => c.title?.includes("(follow-up") && c.decision !== null && c.provisional === true)).toBe(true);
+        const older = (await api.listConversations({ limit: 100 })).items.filter((c) => !c.title?.includes("(follow-up"));
+        expect(older.every((c) => c.provisional === false)).toBe(true);
+        const detail = await api.getConversation(fresh[0]!.id);
+        expect(detail.result).toMatchObject({ provisional: true, id: expect.stringMatching(/^prv-/) });
+        expect(detail.conversation.provisional).toBe(true);
+        expect(await api.listConversations({ limit: 3 })).toEqual({ total: expect.any(Number), items: fresh }); // idempotent at the same time
+
+        at(5000); // second batch committed at 4.78 s, previews at 5.056 s
+        expect((await api.liveSyncStatus()).running).toMatchObject({ batches_committed: 2, conversations_classified: 3 });
+        at(5800);
+        const live2 = await api.liveSyncStatus();
+        expect(live2.running).toMatchObject({ batches_committed: 3, conversations_classified: 5 });
+        expect(live2.classification_revision).not.toBe(live1.classification_revision);
+
+        at(7000); // the live step is over; previews stay until the job's pipeline finishes
+        const ended = await api.liveSyncStatus();
+        expect(ended.running).toBeNull();
+        expect(ended.classification_revision).toBe(live2.classification_revision);
+        const followUps = (await api.listConversations({ q: "(follow-up", limit: 100 })).items;
+        expect(followUps).toHaveLength(5);
+        expect(followUps.every((c) => c.provisional)).toBe(true);
+
+        at(10_001);
+        expect((await api.getJob(job_id)).status).toBe("succeeded");
+        const final = await api.liveSyncStatus();
+        expect(final.classification_revision).not.toBe(ended.classification_revision);
+        expect((await api.listConversations({ limit: 100 })).items.some((c) => c.provisional)).toBe(false);
+        const after = await api.getConversation(fresh[0]!.id);
+        expect(after.result).toMatchObject({ provisional: false, id: expect.stringMatching(/^res-/) });
+        expect(after.history.map((h) => h.provisional)).toEqual([false, true]); // the superseded preview keeps its flag
+        expect(after.history[1]?.id).toBe(detail.result?.id);
+      });
+
+      it("refuses a review naming a replaced suggestion (409) and keeps the conversation open for the current one", async () => {
+        const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
+        await api.startLiveSync();
+        at(3800);
+        await api.liveSyncStatus(); // status and job reads advance the run, list reads do not
+        const [first] = (await api.listConversations({ limit: 1 })).items;
+        const preview = (await api.getConversation(first!.id)).result;
+        expect(preview?.provisional).toBe(true);
+        at(10_001);
+        await api.listJobs(); // the job ends, and its pipeline replaces the preview
+        const current = (await api.getConversation(first!.id)).result;
+        expect(current?.id).not.toBe(preview?.id);
+        await expect(api.submitReview(first!.id, { action: "accept", result_id: preview!.id as string })).rejects.toMatchObject({ status: 409 });
+        const ok = await api.submitReview(first!.id, { action: "accept", result_id: current!.id as string });
+        expect(ok.label_id).not.toBeNull();
+      });
+
       it("catches up a late read batch by batch", async () => {
         const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
         const before = (await api.stats()).conversations_total;
@@ -238,10 +305,17 @@ describe("mock API", () => {
         at(3000);
         expect((await api.liveSyncStatus()).running).toMatchObject({ run_id: first?.run_id, stage: "fetch", batches_committed: 1 });
         expect((await api.stats()).conversations_total).toBe(before + 3);
+        at(4000); // the first batch's previews (at 3.44 s)
+        expect((await api.liveSyncStatus()).running).toMatchObject({ conversations_classified: 3 });
+        expect((await api.listConversations({ limit: 3 })).items.every((c) => c.provisional)).toBe(true);
+        const revision = (await api.liveSyncStatus()).classification_revision;
         at(10_000);
         const live = await api.liveSyncStatus();
         expect(live.running).toBeNull();
         expect(live.last_run).toMatchObject({ status: "partial", conversations_imported: 8, started_at: first?.started_at });
+        // The CLI's final pass replaced the previews; only the revision tells a browser, as there is no job to poll.
+        expect(live.classification_revision).not.toBe(revision);
+        expect((await api.listConversations({ limit: 100 })).items.some((c) => c.provisional)).toBe(false);
       });
 
       it("shows an already-running scheduled sync as a `sync` job, finished by status polling alone", async () => {
@@ -313,6 +387,27 @@ describe("mock API", () => {
       expect(live.last_run).toMatchObject({ status: "partial", issue: { code: "rate_limited" }, conversations_imported: 4 });
       expect((await api.listImports())[0]).toMatchObject({ id: live.last_run?.import_id, status: "succeeded" });
       await expect(api.startLiveSync()).rejects.toMatchObject({ status: 429 });
+    });
+
+    it("schedules a catch-up after the cooldown of a stop that left work over, earlier than the next tick", async () => {
+      const api = createMockApi({ liveSync: "rate_limited_partial" });
+      const live = await api.liveSyncStatus();
+      expect(live.backlog).toBe(42);
+      expect(live.next_run).toEqual({ at: new Date(Date.parse(live.retry_at as string) + 90_000).toISOString(), reason: "catch_up" });
+      const { scheduler } = await api.status();
+      expect(scheduler).toMatchObject({ next_run: live.next_run?.at, next_run_reason: "catch_up" });
+      // A failed listing leaves the backlog unknown, not zero.
+      expect(await createMockApi({ liveSync: "rate_limited" }).liveSyncStatus()).toMatchObject({ backlog: null, next_run: { reason: "catch_up" } });
+    });
+
+    it("reports the interval tick and a known or unknown backlog otherwise, and no automatic run while off", async () => {
+      const succeeded = await createMockApi({ liveSync: "succeeded" }).status();
+      expect(succeeded.live_sync).toMatchObject({ backlog: 0, next_run: { at: succeeded.scheduler.next_run, reason: "interval" } });
+      expect(succeeded.scheduler.next_run_reason).toBe("interval");
+      expect(await createMockApi({ liveSync: "never_run" }).liveSyncStatus()).toMatchObject({ backlog: null, next_run: { reason: "interval" } });
+      const off = await createMockApi({ liveSync: "off_configured" }).status();
+      expect(off.live_sync).toMatchObject({ next_run: null, backlog: null });
+      expect(off.scheduler.next_run_reason).toBe("interval"); // the inbox tick still runs
     });
 
     it("answers 429 with Retry-After on both POSTs during a cooldown", async () => {

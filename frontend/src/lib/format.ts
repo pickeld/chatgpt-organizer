@@ -35,6 +35,16 @@ export function fmtDate(iso: string | null | undefined): string {
   return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" }).format(d);
 }
 
+const sameLocalDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+
+/** "14:05" today, "4 Dec, 14:05" on another day; local time. The full date goes in a title next to it. */
+export function fmtClock(iso: string | null | undefined, now: number = Date.now()): string {
+  const d = parseDate(iso);
+  if (!d) return UNKNOWN;
+  const day = sameLocalDay(d, new Date(now)) ? {} : ({ day: "numeric", month: "short" } as const);
+  return new Intl.DateTimeFormat("en-GB", { ...day, hour: "2-digit", minute: "2-digit" }).format(d);
+}
+
 const UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
   ["year", 365 * 24 * 3600],
   ["month", 30 * 24 * 3600],

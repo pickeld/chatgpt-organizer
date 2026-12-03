@@ -128,7 +128,10 @@ export function StatusPanel({ status }: { status: Status }) {
         </p>
       </Row>
       <Row icon={<CalendarClock />} title="Scheduler" badge={<Badge variant={scheduler.enabled ? "secondary" : "outline"}>{scheduler.enabled ? `Every ${scheduler.interval_minutes ?? "—"} min` : "Off"}</Badge>}>
-        <p>Next run {scheduler.enabled ? fmtRelative(scheduler.next_run) : "—"}</p>
+        <p title={scheduler.enabled && scheduler.next_run ? fmtDateTime(scheduler.next_run) : undefined}>
+          Next run {scheduler.enabled ? fmtRelative(scheduler.next_run) : "—"}
+          {scheduler.enabled && scheduler.next_run && scheduler.next_run_reason === "catch_up" ? " (catch-up)" : ""}
+        </p>
         <p>
           Last run {fmtRelative(scheduler.last_run?.at)}
           {scheduler.last_run?.status ? ` · ${scheduler.last_run.status}` : ""}

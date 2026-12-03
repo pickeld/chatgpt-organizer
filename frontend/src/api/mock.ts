@@ -29,6 +29,7 @@ import type {
   ImportRow,
   Job,
   LiveSyncIssue,
+  LiveSyncNextRun,
   LiveSyncProgress,
   LiveSyncStage,
   LiveSyncStatus,
@@ -161,6 +162,12 @@ const LIVE_SPAN: Record<string, readonly [number, number]> = { chatgpt_sync: [0.
 const LIST_END = 0.2;
 const FETCH_END = 0.85;
 const IMPORT_END = 0.93;
+/** How long after its commit a batch's provisional previews land, as a fraction of the live step (the helper thread's lag). */
+const PREVIEW_LAG = 0.05;
+/** Selected details left over after the seeded rate-limited partial run. */
+const SEEDED_BACKLOG = 42;
+/** A catch-up runs this long after the cooldown ends (the real scheduler adds 30–120 s of jitter). */
+const CATCH_UP_JITTER_MS = 90_000;
 
 interface MockConversation {
   seed: SeedConversation;
@@ -168,6 +175,8 @@ interface MockConversation {
   createdAt: string;
   updatedAt: string;
   result: ClassificationResult | null;
+  /** Earlier results, newest first; a superseded preview keeps its provisional flag. */
+  history: ClassificationResult[];
   reviewed: boolean;
 }
 
@@ -206,6 +215,12 @@ interface MockLiveRun {
   requests: number;
   committed: number;
   batches: number;
+  /** Committed count after each batch, in order, for the previews that follow each commit. */
+  batchEnds: number[];
+  /** Batches whose previews have landed. */
+  previewed: number;
+  /** Distinct conversations given a provisional result in this run. */
+  classified: number;
   importId: string | null;
   ended: boolean;
   /** A hard stop at the end of the listing (no detail read, nothing imported). */
@@ -320,6 +335,23 @@ export function createMockApi(options: MockOptions = {}): Api {
       calibrator_id: null,
       content_hash: `sha256:${Math.floor(hashString(c.id) * 1e12).toString(16)}`,
       created_at: iso(c.daysAgo * DAY - 3600_000),
+      provisional: false,
+    };
+  }
+
+  /** A live sync preview: heuristic, unverified, a little less sure than the final pass, under its own result id. */
+  function buildPreview(c: SeedConversation, currentId: string | null): ClassificationResult | null {
+    const r = buildResult(c, currentId);
+    if (!r) return null;
+    return {
+      ...r,
+      id: `prv-${c.id.slice(-6)}`,
+      raw_score: r.raw_score === null ? null : round2(r.raw_score * 0.92),
+      verification_status: "SKIPPED",
+      verifier_notes: "provisional preview: verification runs in the final pass",
+      model_version: "heuristic-v1",
+      created_at: new Date().toISOString(),
+      provisional: true,
     };
   }
 
@@ -332,9 +364,12 @@ export function createMockApi(options: MockOptions = {}): Api {
       createdAt: iso((c.daysAgo + 2) * DAY),
       updatedAt: iso(c.daysAgo * DAY),
       result: buildResult(c, pid),
+      history: [],
       reviewed: false,
     });
   }
+  /** Changes whenever classification publishes results (previews or a final pass); the status carries it. */
+  let classificationRevision = 1;
 
   const nameProposals = new Map<string, NameRow>();
   for (const n of SEED_NAME_PROPOSALS) {
@@ -483,6 +518,19 @@ export function createMockApi(options: MockOptions = {}): Api {
       bearer_only: enabledScenario && scenario !== "never_run" ? probeReport("bearer_only", iso(26 * 3600_000), probeVariant) : null,
       session_context: null,
     },
+    // Unknown before any listing and after a failed one; the seeded partial stop left work over; other landed runs read everything.
+    backlog: scenario === "rate_limited_partial" ? SEEDED_BACKLOG : seeded?.import_id ? 0 : null,
+  };
+  /** The next hourly tick. */
+  const intervalAt = new Date(now + 37 * 60_000).toISOString();
+  /** A one-shot catch-up armed after a stop that left work over (here: the seeded 429s), due after the cooldown. */
+  let catchUpAt: string | null = liveSync.retry_at ? new Date(Date.parse(liveSync.retry_at) + CATCH_UP_JITTER_MS).toISOString() : null;
+  /** The next automatic live attempt: none while off, unconfigured or paused; a pending catch-up when it comes first. */
+  const nextLiveRun = (): LiveSyncNextRun | null => {
+    if (!liveSync.enabled || !liveSync.configured || liveSync.paused) return null;
+    const catchUp = catchUpAt ? Date.parse(catchUpAt) : NaN;
+    if (catchUp > Date.now() && catchUp < Date.parse(intervalAt)) return { at: catchUpAt as string, reason: "catch_up" };
+    return { at: intervalAt, reason: "interval" };
   };
 
   /** The run that holds the (simulated) outbound lock; its progress is `running` in the status. */
@@ -504,7 +552,13 @@ export function createMockApi(options: MockOptions = {}): Api {
   };
   const liveSyncView = (): LiveSyncStatus => {
     settleLiveRun();
-    return structuredClone({ ...liveSync, retry_at: coolingDown() ? liveSync.retry_at : null, running: currentRun ? runProgress(currentRun) : null });
+    return structuredClone({
+      ...liveSync,
+      retry_at: coolingDown() ? liveSync.retry_at : null,
+      running: currentRun ? runProgress(currentRun) : null,
+      next_run: nextLiveRun(),
+      classification_revision: `rev-${classificationRevision}`,
+    });
   };
   const activeJob = (kind: string) =>
     jobs.find((j) => {
@@ -523,7 +577,7 @@ export function createMockApi(options: MockOptions = {}): Api {
       title: `${template.title} (follow-up ${freshSeq})`,
       daysAgo: 0,
     };
-    return { seed, projectId: keyToId(seed.project), createdAt: "", updatedAt: "", result: null, reviewed: false };
+    return { seed, projectId: keyToId(seed.project), createdAt: "", updatedAt: "", result: null, history: [], reviewed: false };
   }
 
   /** Start a live run now (or `agoMs` back), for a job (its live step sits inside it) or for the CLI (no job). */
@@ -555,6 +609,9 @@ export function createMockApi(options: MockOptions = {}): Api {
       requests: 0,
       committed: 0,
       batches: 0,
+      batchEnds: [],
+      previewed: 0,
+      classified: 0,
       importId: null,
       ended: false,
       stop,
@@ -577,6 +634,29 @@ export function createMockApi(options: MockOptions = {}): Api {
     }
     run.committed += n;
     run.batches += 1;
+    run.batchEnds.push(run.committed);
+  }
+
+  /** When batch `i`'s previews land: a fixed lag after the point its last detail was fetched, however late the read. */
+  const previewAt = (run: MockLiveRun, i: number) =>
+    LIST_END + ((run.batchEnds[i] ?? run.queue.length) / Math.max(1, run.queue.length)) * (FETCH_END - LIST_END) + PREVIEW_LAG;
+
+  /**
+   * Publish one committed batch's provisional results together. Only new conversations get one: a changed one with
+   * the same content keeps its current final result.
+   */
+  function previewBatch(run: MockLiveRun, i: number) {
+    const start = i === 0 ? 0 : (run.batchEnds[i - 1] ?? 0);
+    let published = 0;
+    for (const d of run.queue.slice(start, run.batchEnds[i])) {
+      const c = d.fresh ? conversations.get(d.id) : undefined;
+      if (!c || (c.result && !c.result.provisional)) continue;
+      c.result = buildPreview(c.seed, c.projectId);
+      published += 1;
+    }
+    run.classified += published;
+    run.previewed = i + 1;
+    if (published) classificationRevision += 1;
   }
 
   function liveSummary(run: MockLiveRun, at: string, status: RunSummary["status"], issue: LiveSyncIssue | null, snapshotId: string | null): RunSummary {
@@ -622,6 +702,9 @@ export function createMockApi(options: MockOptions = {}): Api {
       };
     }
     if (run.importId) log("system", "import.completed", "import", run.importId, { conversations_new: fresh, source: "provider" });
+    // Every selected detail was read: nothing is left for a catch-up.
+    liveSync.backlog = 0;
+    catchUpAt = null;
     endLiveRun(run, liveSummary(run, at, complete ? "succeeded" : "partial", complete ? null : coverageGap, snapshotId));
     // The CLI runs its local analysis right after; a job runs it as its pipeline stages.
     if (!run.job) analyseFresh(run);
@@ -641,11 +724,17 @@ export function createMockApi(options: MockOptions = {}): Api {
     log("system", `${j.kind}.failed`, "job", j.id, {});
   }
 
+  /** The final pass: new conversations get their final result, which supersedes any preview (kept in history). */
   function analyseFresh(run: MockLiveRun) {
+    let published = 0;
     for (const d of run.queue) {
       const c = d.fresh ? conversations.get(d.id) : undefined;
-      if (c && !c.result) c.result = buildResult(c.seed, c.projectId);
+      if (!c || (c.result && !c.result.provisional)) continue;
+      if (c.result) c.history.unshift(c.result);
+      c.result = buildResult(c.seed, c.projectId);
+      published += 1;
     }
+    if (published) classificationRevision += 1;
   }
 
   /**
@@ -670,6 +759,8 @@ export function createMockApi(options: MockOptions = {}): Api {
     run.requests = (f < LIST_END ? Math.floor((f / LIST_END) * run.listRequests) : run.listRequests) + run.fetched;
     const target = f >= FETCH_END ? total : Math.floor(run.fetched / MOCK_BATCH_SIZE) * MOCK_BATCH_SIZE;
     while (run.committed < target) commitBatch(run, Math.min(MOCK_BATCH_SIZE, target - run.committed), at);
+    // The helper drains before finalize, so every committed batch has its previews by the end of the live step.
+    while (run.previewed < run.batchEnds.length && (f >= 1 || f >= previewAt(run, run.previewed))) previewBatch(run, run.previewed);
     if (f >= 1) finalizeLiveRun(run, at);
   }
 
@@ -695,6 +786,7 @@ export function createMockApi(options: MockOptions = {}): Api {
       details_fetched: run.fetched,
       conversations_imported: run.committed,
       batches_committed: run.batches,
+      conversations_classified: run.classified,
       requests: run.requests,
       import_id: run.importId,
     };
@@ -1020,6 +1112,7 @@ export function createMockApi(options: MockOptions = {}): Api {
       raw_score: r?.raw_score ?? null,
       verification_status: r?.verification_status ?? null,
       deep_link: `https://chatgpt.com/c/${c.seed.id}`,
+      provisional: r?.provisional ?? false,
     };
   }
 
@@ -1048,9 +1141,8 @@ export function createMockApi(options: MockOptions = {}): Api {
     }));
   }
 
-  function resultView(c: MockConversation): ClassificationResult | null {
-    if (!c.result) return null;
-    const r = c.result;
+  function resultView(c: MockConversation, r: ClassificationResult | null = c.result): ClassificationResult | null {
+    if (!r) return null;
     return {
       ...r,
       current_project_id: c.projectId,
@@ -1258,40 +1350,46 @@ export function createMockApi(options: MockOptions = {}): Api {
     },
     me: () => delay(() => ({ user: "admin" })),
     status: () =>
-      delay((): Status => ({
-        version: "0.1.0",
-        mode,
-        llm: {
-          provider: "openai_compatible",
-          model: "openai/gpt-4.1-mini",
-          verifier_model: "google/gemini-3.5-flash-lite",
-          configured: llmConfigured,
-          sends_data_off_host: llmConfigured,
-          redaction: true,
-          tracing: false,
-        },
-        embeddings: { model_id: llmConfigured ? "openai/text-embedding-3-large" : "hashing:512", local: !llmConfigured },
-        calibration_gate: { open: false, reasons: gateReasons() },
-        write_adapter: {
-          name: "manual",
-          enabled: mode === "live",
-          kill_switch: mode !== "live",
-          capabilities: { read: true, move_conversation: mode === "live", rename_project: false },
-          reason: mode === "live" ? null : "no authorized write adapter; dry-run manifest only",
-        },
-        scheduler: {
-          enabled: true,
-          interval_minutes: Number(settingsState.sync.interval_minutes),
-          next_run: new Date(now + 37 * 60_000).toISOString(),
-          last_run: scheduledJob
-            ? { at: scheduledJob.created_at, status: jobView(scheduledJob).status }
-            : { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
-        },
-        last_import: imports[0]
-          ? { id: imports[0].id, imported_at: imports[0].imported_at, source_name: imports[0].source_name, status: imports[0].status }
-          : null,
-        live_sync: liveSyncView(),
-      })),
+      delay((): Status => {
+        const live = liveSyncView();
+        const catchUp = live.next_run?.reason === "catch_up" ? live.next_run.at : null;
+        return {
+          version: "0.1.0",
+          mode,
+          llm: {
+            provider: "openai_compatible",
+            model: "openai/gpt-4.1-mini",
+            verifier_model: "google/gemini-3.5-flash-lite",
+            configured: llmConfigured,
+            sends_data_off_host: llmConfigured,
+            redaction: true,
+            tracing: false,
+          },
+          embeddings: { model_id: llmConfigured ? "openai/text-embedding-3-large" : "hashing:512", local: !llmConfigured },
+          calibration_gate: { open: false, reasons: gateReasons() },
+          write_adapter: {
+            name: "manual",
+            enabled: mode === "live",
+            kill_switch: mode !== "live",
+            capabilities: { read: true, move_conversation: mode === "live", rename_project: false },
+            reason: mode === "live" ? null : "no authorized write adapter; dry-run manifest only",
+          },
+          scheduler: {
+            enabled: true,
+            interval_minutes: Number(settingsState.sync.interval_minutes),
+            // The earlier armed job: a catch-up before the next tick.
+            next_run: catchUp ?? intervalAt,
+            next_run_reason: catchUp ? "catch_up" : "interval",
+            last_run: scheduledJob
+              ? { at: scheduledJob.created_at, status: jobView(scheduledJob).status }
+              : { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
+          },
+          last_import: imports[0]
+            ? { id: imports[0].id, imported_at: imports[0].imported_at, source_name: imports[0].source_name, status: imports[0].status }
+            : null,
+          live_sync: live,
+        };
+      }),
     stats: () => delay(() => clone(stats())),
 
     uploadImport: (file, opts = {}) =>
@@ -1493,7 +1591,8 @@ export function createMockApi(options: MockOptions = {}): Api {
         const c = conversations.get(id);
         if (!c) throw new ApiError(404, "Conversation not found");
         const r = resultView(c);
-        return clone({ conversation: convDetail(c), messages: messages(c), result: r, history: r ? [r] : [] });
+        const history = r ? [r, ...c.history.map((h) => resultView(c, h) as ClassificationResult)] : [];
+        return clone({ conversation: convDetail(c), messages: messages(c), result: r, history });
       }),
     search: (q, limit = 20) =>
       delay(() => {
@@ -1544,6 +1643,7 @@ export function createMockApi(options: MockOptions = {}): Api {
       delay(() => {
         const c = conversations.get(conversationId);
         if (!c || !c.result) throw new ApiError(404, "Conversation not in the review queue");
+        if (req.result_id && req.result_id !== c.result.id) throw new ApiError(409, "The suggestion was replaced; reload the review queue");
         if (req.action === "choose") {
           const ok = req.project_id && (req.project_id === NO_MATCH || projects.has(req.project_id));
           if (!ok) throw new ApiError(422, "project_id must be an existing project");

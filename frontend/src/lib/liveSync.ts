@@ -1,7 +1,7 @@
 /** Display metadata for the read-only ChatGPT live sync (labels, hints, badge state, configuration). */
 import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncProgress, LiveSyncStage, LiveSyncStatus, ProbeOperation, RunSummary } from "@/api/types";
 import type { BadgeProps } from "@/components/ui/badge";
-import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
+import { fmtClock, fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
 
 type Variant = NonNullable<BadgeProps["variant"]>;
 
@@ -176,6 +176,16 @@ export function liveSyncBadge(s: LiveSyncStatus, now: number = Date.now()): { la
 // ------------------------------------------------------------------ the run in progress
 
 export const BATCH_NOTE = "Conversations appear in Organizer as each batch is imported; analysis runs once, after the last batch.";
+/** For servers that classify each committed batch (they report `conversations_classified` or a classification revision). */
+export const LIVE_CLASSIFY_NOTE =
+  "Conversations appear in Organizer as each batch is imported, with a provisional classification soon after; the final analysis replaces it after the last batch.";
+
+/** Whether the server classifies batches during the run; older servers omit both fields. */
+export function classifiesLive(s: Pick<LiveSyncStatus, "classification_revision" | "running"> | undefined): boolean {
+  return s?.classification_revision !== undefined || typeof s?.running?.conversations_classified === "number";
+}
+
+export const batchNote = (live: boolean) => (live ? LIVE_CLASSIFY_NOTE : BATCH_NOTE);
 
 /** Status poll interval: fast while a run is active, slower while one could start (scheduler, CLI), slow otherwise. */
 export function liveSyncPollMs(s: Pick<LiveSyncStatus, "enabled" | "configured" | "running"> | undefined): number {
@@ -221,12 +231,41 @@ export function detailsText(r: Pick<LiveSyncProgress, "details_total" | "details
   return `${fmtCount(r.details_fetched)} of ${fmtCount(total)} ${plural(total, "detail", "details")} fetched`;
 }
 
-/** The counts after the stage label, e.g. "63 of 250 details fetched · 50 imported". */
+/** The counts after the stage label, e.g. "63 of 250 details fetched · 50 imported · 12 classified" (no classified count from older servers). */
 export function liveCountsText(r: LiveSyncProgress): string {
   if (r.stage === "list" && r.details_total === null) {
     return r.conversations_seen > 0 ? `${fmtCount(r.conversations_seen)} ${plural(r.conversations_seen, "conversation", "conversations")} listed` : "";
   }
-  return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported`;
+  const classified = typeof r.conversations_classified === "number" ? ` · ${fmtCount(r.conversations_classified)} classified` : "";
+  return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported${classified}`;
+}
+
+/** "42 left", "nothing left", "backlog unknown"; `undefined` (an older server) says nothing. */
+export function backlogText(backlog: number | null | undefined): string | null {
+  if (backlog === undefined) return null;
+  if (backlog === null || !Number.isFinite(backlog)) return "backlog unknown";
+  if (backlog <= 0) return "nothing left";
+  return `${fmtCount(backlog)} left`;
+}
+
+/**
+ * The next automatic live attempt with the backlog, e.g. "Catch-up run at 14:05 · 42 left", "Next scheduled run at
+ * 4 Dec, 09:00 · nothing left" (another day) or "Catch-up run due now" (its time has passed). With no attempt due, a
+ * known backlog still shows ("42 conversations left to read"); `null` when there is nothing to say (live sync off or
+ * not configured, older servers, or no run and no known backlog).
+ */
+export function nextRunText(s: Pick<LiveSyncStatus, "enabled" | "configured" | "next_run" | "backlog">, now: number = Date.now()): string | null {
+  if (!s.enabled || !s.configured) return null;
+  const next = s.next_run;
+  const left = backlogText(s.backlog);
+  if (next) {
+    const at = Date.parse(next.at);
+    const when = `${next.reason === "catch_up" ? "Catch-up run" : "Next scheduled run"} ${at <= now ? "due now" : `at ${fmtClock(next.at, now)}`}`;
+    return left ? `${when} · ${left}` : when;
+  }
+  const n = s.backlog;
+  if (typeof n === "number" && n > 0) return `${fmtCount(n)} ${plural(n, "conversation", "conversations")} left to read.`;
+  return null;
 }
 
 /** One-line summary, e.g. "Reading from ChatGPT · 63 of 250 details fetched · 50 imported". */
