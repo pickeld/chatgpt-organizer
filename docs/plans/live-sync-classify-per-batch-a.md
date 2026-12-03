@@ -322,13 +322,76 @@ Piece A (branch `feat/live-classify-a`). Where the plan left a choice open, or t
 - **No preview kill switch.** Adding one would mean config and Compose changes, which B owns. If one is wanted,
   it should be a B follow-up (see Open risks).
 
+### After review (review A, 2026-12-03)
+
+The bullets above on the keyword model, provisional retrieval anchors and the bounded drain describe the first
+version; these changes replace them where they differ.
+
+- **M1, previews whose import did not land.** `discovery.sync.pending_conversations` also counts conversations
+  whose latest result is a preview of a live run other than the one in progress (a fresh `current_run` marker).
+  After an `import_failed` run the same tick's pipeline replaces its previews; after a crash or redeploy the next
+  tick does, even when its live step is skipped or lands nothing. The change in `sync.py` is the query only
+  (`classification.results.stale_preview_sql`, `chatgpt_sync.active_live_run_id`). Known limit: a preview of a
+  chat the scan rules no longer select (the rules changed after the crash) is never replaced, so it keeps the
+  pipeline running each tick until the chat changes; not handled.
+- **M2, first-detail flushes.** The single-detail flushes before the first accepted detail are judged together
+  as the one `batch_size` batch they stand in for (details, rejected, fresh rejected), and the tail settles a
+  partial one. Five unstorable newest details out of 38 now import 33 with no pause, as on `main`; an all-bad
+  run with batch size 5 still stops after 5 requests. Chosen over "leave head mode after 4 rejected heads", which
+  stopped an all-bad run later than `main` (9 requests instead of 5).
+- **M4, the drain after the summary (preferred fix).** `finalize` runs right after the tail flush, the import
+  lock is released, verification and the terminal summary (cooldown, pause, checkpoint, deferral) are stored,
+  and only then is the worker drained, still under the outbound lock. The `current_run` marker is kept through
+  the drain (stage `verify`, heartbeat, `conversations_classified` updated at once when a batch finishes, job
+  message `Finishing live classification: K of N imported classified`) and cleared afterwards; preview warnings
+  are appended to the import result. A kill during the drain loses previews only. The stage stays `verify`
+  rather than a new value, so C's contract is unchanged; C may want a label for it. `DRAIN_LIMIT_SECONDS` stays
+  1800: with the snapshot safe, a long drain only delays the final pass, which would do the same analysis and
+  embedding work (reused by hash). Export uploads are no longer blocked by the drain.
+- **M3, provisional lookups.** Migration 0006 adds `classification_runs.provisional` (backfilled from stats, a
+  partial index), an index on `classification_results(run_id)` (also L6) and a partial index on latest results.
+  Every reader looks the flag up by the run's primary key. The partial latest index also removes a
+  pre-existing scan of every superseded result. A growth test bounds SQLite VM steps for Review (200), the
+  conversation list and detail at 40 and 4,000 runs (they stay flat; the old SQL grew 35×). The Review page reads
+  each item's result directly instead of re-running the latest-results CTE.
+- **M5, in-project previews.** For a project that contains the chat, provisional retrieval is now leave-one-out
+  from the other members' stored data: document and intent vectors (centroid, mean intent, nearest members),
+  titles and analysis terms (lexical document, entities, member titles), dropping profile terms and entities
+  only this chat supports. All projects get member kNN from stored vectors, and the anchors now cover every
+  feature (the lexical query of a member is its title and analysis terms, without message text). On the fixture
+  with named projects, the own project is the top candidate for 11 of 19 in-project chats, the same as the
+  ordinary pass (before: 2). A test asserts that the chat's own stored data changes none of its own project's
+  vector or title features. It needs the members' cached intent vectors, which any earlier pass or preview batch
+  stores; a database profiled but never classified gets 6 of 19.
+- **M6, keyword model.** The worker adds each batch's conversations to the model before analysing it. While the
+  model covers fewer than `LIVE_KEYWORD_MIN_DOCS` (50) conversations, a heuristic analysis is used for the
+  preview but not stored, so the final pass analyses that chat on the whole corpus (an LLM analysis is stored as
+  before). On a first sync this is the first chat, and its preview document vector is computed again by the
+  final pass.
+- **M7.** A test of the Review queue's same-content rule through the API and `review_open`.
+- **L1.** When the drain gives up, every batch not heard back from (`submitted - collected`) is reported dropped.
+- **L2.** `services.classify_one` takes the pipeline guard, and a preview re-checks inside its write transaction
+  that no current result landed meanwhile.
+- **L3.** A non-scheduled run that meets the cooldown while a fresh marker exists returns `busy` (audited, not
+  stored as `last_run`).
+- **L4.** `organizer review` sends `result_id`, shows `(provisional)`, and shows a replaced item again on a
+  conflict.
+- **L5.** A full-scope `embed_conversations` deletes chunk rows and chunk vectors when any exist (an older image
+  ran after 0005); two primary-key probes otherwise.
+- **L8.** A batch finishing during the drain forces a marker write.
+- **L9.** `docs/API.md` says previews analyse and embed with the configured analyzer and embedder.
+- **L10.** Tests for the unexpected-error path (`_abandon_worker`), a preview after a stale first detail, an export
+  upload during the drain (now accepted, not `ImportBusy`), and a full queue.
+- **L11.** `make_embedder` builds each embedder once under a lock (double-checked).
+
 ### Open risks
 
 - On 2 CPUs with 3 GiB, measure time to first classification, drain time, peak RSS and swap. The worker's
   embedding competes with nothing on the reader thread (it mostly sleeps between paced requests), but it
   competes with any concurrent request work.
-- The import lock can be held through the drain, at most about 30.5 minutes. An export upload in that window
-  gets `ImportBusy`.
-- After an unexpected error, the batch that was running finishes on its daemon thread after the import lock is
-  released. The pipeline guard serializes it with the final pass.
+- The outbound lock is held through the drain (at most about 30.5 minutes): another live sync or a connection
+  check in that window is `busy`.
+- After an unexpected error, or when the drain gives up, the batch that was running finishes on its daemon thread
+  after the run returns. The pipeline guard serializes it with the final pass, and its write re-checks currency.
 - `stream_keyword_model` reads the whole corpus once per run on the worker thread.
+- Provisional retrieval reads every member's stored vectors per batch (about 8 KiB per member with e5-large).

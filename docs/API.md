@@ -131,26 +131,33 @@ Refetch inventory when `running.batches_committed` grows.
 
 **Previews: classification during the run.** Each committed batch's accepted conversations are analysed,
 embedded and classified on a helper thread while fetching continues, so their results appear in conversation
-lists, search, project rows, detail and Review mid-run with `provisional: true`. Previews use the heuristic
-scorer against the published baseline (stored profiles and project vectors, project names, aliases and
-instructions; on a first sync, the known metadata only, and `NO_MATCH` stays possible). They are uncalibrated
-(`calibrated_confidence` null, never `AUTO_MOVE`), still go through the policy engine, and never feed plans,
-evaluation or calibration. A conversation whose latest result is already current (same content and membership)
-gets no preview. The ordinary pass after the import replaces every preview, also when nothing changed, with a
-final result (`provisional: false`); a preview stays in `history` with its flag. A run that is interrupted can
-leave previews as the latest result until a full pass succeeds. After the last fetch the run waits for the
-remaining preview batches (stage still `fetch`, heartbeat ticking) before it publishes its snapshot; it stops
-waiting after 30 minutes (batches not started are dropped). A preview that fails (or cannot start because
-another pipeline run holds the pipeline guard for 60 s) adds a warning to the import, never `import_failed`.
-Refetch analysis data when `classification_revision` changes, and when the run ends.
+lists, search, project rows, detail and Review mid-run with `provisional: true`. Analysis and embedding use the
+configured analyzer and embedder, the same ones as the final pass, so with an LLM analyzer configured the
+batch's content goes to it during the sync (the data the final pass would send, sent earlier); the final pass
+reuses what previews store. Only the scoring differs: previews use the heuristic scorer against the published
+baseline (stored profiles and project vectors, project names, aliases and instructions, and each member's stored
+vectors, title and analysis terms; a chat already in a project is scored against the other members only; on a
+first sync, the known metadata and the chats committed so far, and `NO_MATCH` stays possible). They are
+uncalibrated (`calibrated_confidence` null, never `AUTO_MOVE`), still go through the policy engine, and never
+feed plans, evaluation or calibration. A conversation whose latest result is already current (same content and
+membership) gets no preview. The ordinary pass after the import replaces every preview, also when nothing
+changed, with a final result (`provisional: false`); a preview stays in `history` with its flag. A run whose
+import does not land (a failure, a crash, a redeploy) leaves its previews as the latest result until the next
+sync's pipeline pass, which runs for them even when that sync imports nothing. After the last fetch the run
+publishes its snapshot and stores its summary, then waits for the remaining preview batches (`running.stage`
+`verify`, heartbeat ticking, `conversations_classified` rising); it stops waiting after 30 minutes (batches not
+started are dropped). A preview that fails, cannot start because another pipeline run holds the pipeline guard
+for 60 s, or is dropped adds a warning to the import result, never `import_failed`. Refetch analysis data when
+`classification_revision` changes, and when the run ends.
 
 **Live progress (`running`).** `LiveSyncStatus.running` describes the active live run, whoever started it (Sync
 now, the scheduler, or `organizer sync` on the host), from local state only: reading it never contacts ChatGPT.
 It is `null` when no run is active, when its heartbeat (`updated_at`) is invalid or more than the run's heartbeat
 TTL old or ahead of the server clock (a run that died), or when its job is no longer `running`. The TTL is 120 s;
 a run configured with a request timeout above 45 s uses twice that timeout plus 30 s (at most 630 s), since one
-request can take that long without a heartbeat. It covers listing, details, the final import and
-verification, not the pipeline that follows (follow the job for that). Ids in it are Organizer ids only.
+request can take that long without a heartbeat. It covers listing, details, the final import, verification and
+the wait for the remaining preview batches, not the pipeline that follows (follow the job for that). Ids in it
+are Organizer ids only.
 
 ```jsonc
 // AuthMode
@@ -242,7 +249,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   unexpected shape: skipped and retried last next time), a chat's detail is over the response size limit or has
   a value that cannot be stored, or a project name cannot be stored (skipped, kept as it was, retried last next
   time), or project evidence conflicted), `budget_exhausted` (the request or time budget ran out, or a listing
-  page was over the size limit: a subset was imported), `busy` (another live sync, probe or import),
+  page was over the size limit: a subset was imported), `busy` (another live sync, probe or import, also a
+  Sync now during the cooldown while the run that set it still finishes its previews),
   `import_failed`, `pipeline_failed` (the import landed, processing failed), `not_configured`,
   `credential_echo` (**new**: a chat or project contains the configured ChatGPT credential; it was skipped and
   not stored, the rest imported (`partial`). The owner should remove it from that chat and rotate the
@@ -352,7 +360,8 @@ and (except skip) become calibration labels; a decision stays valid while the co
 Send the `result_id` of the item you showed (also after an undo delay): if a newer result replaced it (a preview
 superseded by the full pass), the server answers `409` and writes nothing, so the client refreshes instead of
 accepting or skipping a suggestion the user never saw. The check runs in the transaction that writes the
-decision. Callers that omit `result_id` keep the old behaviour.
+decision. Callers that omit `result_id` keep the old behaviour. `organizer review` sends it, marks provisional
+suggestions `(provisional)` and shows a replaced item again.
 
 ## Plans, operations, audit
 

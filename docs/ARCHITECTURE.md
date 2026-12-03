@@ -128,21 +128,33 @@ All functions take a `Database` first. Async functions are async because they ma
      open across a network call, pace delay, retry wait or inference. After each commit the accepted ids go to
      the run's preview worker (below; listing-only batches enqueue nothing). A controlled stop (budget, or a hard
      upstream stop after validated details) flushes the tail and finalizes a partial snapshot; a hard stop
-     before any validated detail publishes nothing; a local write failure drains only the batches already
-     committed, marks the row failed and publishes no snapshot. A terminal 429 fixes and stores its cooldown at
-     once. After the last fetch the reader is closed and the worker drained and joined before `finalize`: the
-     stage stays `fetch` and the heartbeat is written about every 10 s. The import lock can therefore last
-     through the remaining local preview work (bounded: after 30 minutes batches not started are dropped).
+     before any validated detail publishes nothing; a local write failure marks the row failed and publishes no
+     snapshot (the worker keeps only the batches already committed). A terminal 429 fixes and stores its
+     cooldown at once. After the last fetch the reader is closed and `finalize` publishes the snapshot right
+     away; the import lock never waits for preview work. The single-detail flushes before the first accepted
+     detail are judged together as the one `batch_size` batch they stand in for, so unstorable newest details
+     reach the five-in-a-row stop no sooner than whole batches would.
   3. The import lock is released; fresh-only verification against the one snapshot (fresh non-conflicting
-     memberships, observed provider names, the run's start as `observed_at`), then the terminal summary. The
-     outbound lock is held until the summary is published.
+     memberships, observed provider names, the run's start as `observed_at`), then the terminal summary,
+     cooldown, pause, checkpoint and deferral. Only then is the preview worker drained and joined, still under
+     the outbound lock: the `current_run` marker stays (stage `verify`, heartbeat about every 10 s and at once
+     when a batch finishes, the job message `Finishing live classification: K of N imported classified`) and
+     is cleared afterwards; late preview warnings go to the import result. A kill during the drain loses
+     previews only. The drain is bounded: after 30 minutes batches not started are dropped, 30 s later the run
+     goes on without the batch still running, and every batch not heard back from is reported as dropped. A
+     non-scheduled run that meets the cooldown while a fresh marker exists is `busy` (not stored as
+     `last_run`).
   **Preview worker** (`discovery.live_classify.PreviewWorker`, one per run, started after `ProviderWriter.open`):
   one helper thread with its own SQLite connection and event loop, reusing the process's cached embedder; its
   queue holds ids and run metadata only, bounded by the run's request cap. It processes batches in order with
-  `pipeline.run_live_batch`. Completions (ids that got a preview, or an error type) return to the reader loop,
-  which alone folds them into `current_run.conversations_classified` (after the results committed); the worker
-  never calls `on_stage` or touches job progress. A failed or guard-starved batch is a sanitized import warning,
-  never `import_failed`. An in-memory database gets no worker (one shared connection).
+  `pipeline.run_live_batch`. Its keyword model is built once from everything committed when the first batch
+  starts, then each batch's conversations are added before it is analysed. Completions (ids that got a preview,
+  or an error type) return to the run's thread, which alone folds them into
+  `current_run.conversations_classified` (after the results committed); the worker never calls `on_stage` or
+  touches job progress. A failed or guard-starved batch is a sanitized import warning, never `import_failed`.
+  An in-memory database gets no worker (one shared connection). `discovery.sync.pending_conversations` also
+  counts conversations whose latest result is a preview of a live run other than the one in progress (a fresh
+  marker), so the next tick's pipeline replaces previews whose import never landed.
   `sync_state['chatgpt_live']` keeps run summaries, cooldown (never shortened; at least 15 minutes after a
   terminal 429), pause, deferred failed ids and `current_run` (count-only progress, written with
   `PROGRESS_FIELDS`; committed counters inside each batch transaction), each change one read-modify-write
@@ -177,11 +189,13 @@ All functions take a `Database` first. Async functions are async because they ma
   `get_many(owner_type, ids, *, model) -> dict[str, np.ndarray]`, `search(owner_type, query_vec, *, model, k, ids=None) -> list[tuple[str, float]]`
 - `indexing.vector_store.embed_conversations(db, embedder, *, only_changed=True, progress=None,
   conversation_ids=None) -> int` (one document vector per conversation: title, current analysis, user-weighted
-  text; no chunk vectors. Migration 0005 deleted the stored chunk vectors of every model and the chunk rows; it
-  deletes rows only and does not erase copies in the WAL, free pages or backups)
+  text; no chunk vectors. Migration 0005 deleted the stored chunk vectors of every model and the chunk rows; a
+  full-scope run deletes them again if an older image wrote some since. This deletes rows only and does not
+  erase copies in the WAL, free pages or backups)
 - `intelligence.conversation_analyzer.analyze_all(db, llm|None, *, only_changed=True, progress=None,
-  conversation_ids=None, keywords=None) -> int` (`conversation_ids` scopes the run; `keywords` reuses a
-  `KeywordModel`, e.g. one from `stream_keyword_model(db)`, built a conversation at a time)
+  conversation_ids=None, keywords=None, store_heuristic=True) -> int` (`conversation_ids` scopes the run;
+  `keywords` reuses a `KeywordModel`, e.g. one from `stream_keyword_model(db)`, built a conversation at a time
+  and grown with `extend_keyword_model`; `store_heuristic=False` stores LLM analyses only)
 - `intelligence.project_profiler.build_profiles(db, llm|None, embedder, *, snapshot_id=None, progress=None) -> list[ProjectProfile]`
   (writes `projects.semantic_profile`, bumps `profile_version`, stores `project_profiles`, project centroid vectors
   with `owner_type='project'`)
@@ -199,21 +213,24 @@ All functions take a `Database` first. Async functions are async because they ma
   result_id=None) -> dict` (`StaleResult` when `result_id` is no longer the latest result; the check and the
   write share one transaction)
 
-**Provisional results (live sync previews).** A preview run writes `stats.provisional = true`, `live_run_id`,
-`import_id` and `fingerprint = "provisional:" + <config fingerprint>` when its `classification_runs` row is
-inserted, before any of its results is visible, and keeps them in the terminal stats. It selects the batch ids
-under the configured scan rules, skips conversations whose latest result is already current (same content and
-membership, not an error), scores with the heuristic scorer against a provisional `RetrievalContext` (stored
-profiles and project vectors of the published baseline plus project names, aliases and instructions; no member
-messages, no corpus anchors beyond stored member vectors; a project that contains the chat, now, in the latest
-snapshot or in its profile, is scored on its static metadata only), stays uncalibrated (gate closed for the run;
-the policy engine still decides) and publishes the batch's results in one transaction. No `NOTE` reason marks
-them (refreshes would carry it forward). The namespaced fingerprint makes the next ordinary `only_changed` pass
+**Provisional results (live sync previews).** A preview run writes `classification_runs.provisional = 1`
+(migration 0006, backfilled from stats) and `stats.provisional = true`, `live_run_id`, `import_id` and
+`fingerprint = "provisional:" + <config fingerprint>` when its row is inserted, before any of its results is
+visible, and keeps them in the terminal stats. It selects the batch ids under the configured scan rules, skips
+conversations whose latest result is already current (same content and membership, not an error; checked again
+inside the write transaction), scores with the heuristic scorer against a provisional `RetrievalContext` (stored
+profiles and project vectors of the published baseline, project names, aliases and instructions, and per member
+its stored document and intent vectors, title and analysis terms; no member messages. A project that contains the
+chat, now, in the latest snapshot or in its profile, is scored leave-one-out from the other members' stored data,
+or on its static metadata when there is no other member), stays uncalibrated (gate closed for the run; the policy
+engine still decides) and publishes the batch's results in one transaction. No `NOTE` reason marks them
+(refreshes would carry it forward). The namespaced fingerprint makes the next ordinary `only_changed` pass
 re-classify every preview. Previews are excluded from planner inputs (skip reason `provisional`), evaluation
 samples and scoring-fingerprint selection (`run_scoring_fingerprint` is None for them, and
-`current_scoring_fingerprint` ignores their runs); `classification.results.not_provisional(alias)` and
-`provisional_runs(db)` find them. Human review decisions keep the existing same-content rule, so a decision on a
-preview survives its replacement by a final result with unchanged content.
+`current_scoring_fingerprint` ignores their runs); `classification.results.provisional_sql(alias)` /
+`not_provisional(alias)` (a primary-key lookup of the result's run) and `provisional_runs(db)` find them. Human
+review decisions keep the existing same-content rule, so a decision on a preview survives its replacement by a
+final result with unchanged content.
 - `evaluation.labels.import_labels(db, path, *, dataset="default") -> dict`
 - `evaluation.runner.run_evaluation(db, settings, *, dataset="default", progress=None) -> str` (evaluation run id)
 - `evaluation.gate.release_gate_status(db, settings) -> {"open": bool, "reasons": [str]}`
@@ -237,11 +254,14 @@ preview survives its replacement by a final result with unchanged content.
 - `pipeline.run_live_batch(db, settings, conversation_ids, *, live_run_id, import_id, keywords=None,
   guard_timeout=None) -> {run_id, classified, analyzed, embedded, seconds}`: analyze → embed → classify on the
   batch ids only (never profile, name or overlap), reusing current analyses and vectors by hash; analysis uses the
-  configured analyzer, so the final pass reuses what it stores. Raises `PipelineBusy` when the guard is not free
-  within `LIVE_BATCH_GUARD_TIMEOUT` (60 s).
+  configured analyzer and embedding the configured embedder, so the final pass reuses what it stores (a heuristic
+  analysis is stored only once the keyword model covers `LIVE_KEYWORD_MIN_DOCS`, 50, conversations; before that
+  the final pass analyses those chats again). Raises `PipelineBusy` when the guard is not free within
+  `LIVE_BATCH_GUARD_TIMEOUT` (60 s).
 - `pipeline.pipeline_guard(db, *, timeout=None)`: one pipeline pass per database, across threads (a condition)
-  and processes (`flock` on `<db>.pipeline-lock`); re-entrant per thread. Lock order: no pipeline path takes the
-  import lock while holding the guard (the live sync holds the import lock while its worker waits for the guard).
+  and processes (`flock` on `<db>.pipeline-lock`); re-entrant per thread. `run_pipeline`, `run_live_batch` and
+  `services.classify_one` (MCP) take it. Lock order: no pipeline path takes the import lock while holding the
+  guard.
 - `api.app.create_app(settings) -> FastAPI`; `cli.main()`; `mcp.server.build_server(settings)`.
 
 ## Write adapters
