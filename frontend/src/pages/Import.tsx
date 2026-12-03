@@ -22,6 +22,7 @@ import { isJobActive, qk, useImports, useJob, useProjects, useSubmitMetadata } f
 import type { Job, ProjectMetadataEntry, ProjectRow, SharingStatus } from "@/api/types";
 import { SharingBadge } from "@/components/badges";
 import { JobStatusIcon } from "@/components/JobProgress";
+import { LiveSyncSection } from "@/components/LiveSync";
 import { PageHeader, Section } from "@/components/PageHeader";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/states";
 import { Text } from "@/components/Text";
@@ -94,7 +95,10 @@ function ExportInstructions({ onNext }: { onNext: () => void }) {
     <Card>
       <CardHeader>
         <CardTitle>1 · Get your ChatGPT export</CardTitle>
-        <CardDescription>The official export is the read path: nothing logs into your account.</CardDescription>
+        <CardDescription>
+          The official export needs no account credential: uploading it never logs into your account. Live sync (below) is optional and is the
+          only path that uses a ChatGPT credential, which the server owner provisions.
+        </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
         <ol className="grid gap-3 md:grid-cols-3">
@@ -620,6 +624,7 @@ export default function ImportPage() {
       )}
       {step === 3 && <JobStep jobId={jobId} onDone={() => setStep(4)} />}
       {step === 4 && <NameProjectsStep />}
+      <LiveSyncSection />
       <ImportHistory />
     </div>
   );

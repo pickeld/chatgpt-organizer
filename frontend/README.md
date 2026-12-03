@@ -17,7 +17,9 @@ npm run typecheck && npm run lint && npm test
 ```
 
 `ORGANIZER_BACKEND_URL` overrides the proxy target. In mock mode any username/password signs in (except the
-password `wrong`, which shows the 401 error state).
+password `wrong`, which shows the 401 error state), and `?mock_live_sync=<state>` previews a live sync state:
+`off`, `off_configured`, `never_run`, `succeeded`, `partial` (default), `token_expired`, `blocked_cloudflare` or
+`rate_limited`.
 
 ## Layout
 

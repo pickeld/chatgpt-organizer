@@ -1,0 +1,409 @@
+import { CheckCircle2, CircleDashed, CloudDownload, Loader2, PlugZap, RefreshCw, ShieldCheck, TriangleAlert, XCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+
+import { errorMessage, isApiError, parseRetryAfter } from "@/api/errors";
+import { isJobActive, liveSyncRunOf, useLiveSyncJob, useLiveSyncStatus, useStartLiveSync, useStartLiveSyncProbe } from "@/api/queries";
+import { AUTH_MODES, type AuthMode, type Job, type LiveSyncStatus, PROBE_OPERATIONS, type ProbeReport, type ProbeRow, type RunSummary } from "@/api/types";
+import { JobStatusIcon } from "@/components/JobProgress";
+import { Section } from "@/components/PageHeader";
+import { ErrorState } from "@/components/states";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { fmtCount, fmtDateTime, fmtRelative } from "@/lib/format";
+import { stageLabel } from "@/lib/labels";
+import {
+  authModeLabel,
+  coolingDown,
+  DISABLED_HINT,
+  PAUSED_HINT,
+  ISSUE_META,
+  issueHint,
+  issueLabel,
+  liveSyncBadge,
+  operationLabel,
+  probeReasonLabel,
+  retryText,
+  syncBlockedReason,
+} from "@/lib/liveSync";
+import { cn } from "@/lib/utils";
+
+const COOLDOWN_NOTE_ID = "live-sync-cooldown";
+
+export function LiveSyncBadge({ status }: { status: LiveSyncStatus }) {
+  const b = liveSyncBadge(status);
+  return (
+    <Badge variant={b.variant} data-testid="live-sync-badge">
+      {b.label}
+    </Badge>
+  );
+}
+
+function startErrorToast(e: unknown, what: string) {
+  if (isApiError(e) && e.status === 429) {
+    const at = parseRetryAfter(e.retryAfter);
+    toast.warning("ChatGPT asked for a cooldown", { description: at ? `Retry after ${retryText(at)}.` : errorMessage(e) });
+  } else if (isApiError(e) && e.status === 409) {
+    toast.error(`${what} is not available`, { description: errorMessage(e) });
+  } else {
+    toast.error(`Could not start ${what.toLowerCase()}`, { description: errorMessage(e) });
+  }
+}
+
+function syncDoneToast(job: Job) {
+  if (job.status === "failed") {
+    toast.error("Live sync failed", { description: job.error ?? "See the live sync card for the reason." });
+    return;
+  }
+  const run = liveSyncRunOf(job);
+  const counts = run ? `${fmtCount(run.conversations_seen)} conversations seen, ${fmtCount(run.details_fetched)} read in full.` : undefined;
+  if (!run || run.status === "succeeded") toast.success("Live sync finished", { description: counts });
+  else if (run.status === "partial") toast.warning("Live sync finished with gaps", { description: run.issue ? `${issueLabel(run.issue.code)}. ${counts ?? ""}` : counts });
+  else toast.error(run.status === "busy" ? "Live sync was busy" : "Live sync failed", { description: run.issue ? issueLabel(run.issue.code) : undefined });
+}
+
+function probeDoneToast(job: Job) {
+  if (job.status === "failed") {
+    toast.error("Connection check failed", { description: job.error ?? undefined });
+    return;
+  }
+  const report = (job.result as { probe?: ProbeReport } | null)?.probe;
+  const failed = report?.rows.filter((r) => r.ok === false).length ?? 0;
+  if (failed) toast.warning(`Connection check: ${failed} check${failed === 1 ? "" : "s"} failed`, { description: "See the verification matrix." });
+  else toast.success("Connection check finished", { description: "See the verification matrix." });
+}
+
+/** Toast once when a polled job ends. */
+function useDoneToast(job: Job | undefined, notify: (j: Job) => void) {
+  const told = useRef(new Set<string>());
+  useEffect(() => {
+    if (!job || isJobActive(job) || told.current.has(job.id)) return;
+    told.current.add(job.id);
+    notify(job);
+  }, [job, notify]);
+}
+
+function JobLine({ job, label }: { job: Job; label: string }) {
+  const active = isJobActive(job);
+  return (
+    <div className="space-y-1.5 rounded-lg border p-3" aria-live="polite" data-testid="live-sync-job">
+      <div className="flex items-center gap-2 text-sm">
+        <JobStatusIcon status={job.status} />
+        <span className="font-medium">{label}</span>
+        <span className="truncate text-muted-foreground">· {active ? stageLabel(job.stage) : job.status === "failed" ? "Failed" : "Finished"}</span>
+        <span className="tabular ml-auto text-xs text-muted-foreground">{Math.round(job.progress * 100)}%</span>
+      </div>
+      <Progress
+        value={job.progress * 100}
+        aria-label={`${label} progress`}
+        indicatorClassName={job.status === "failed" ? "bg-destructive" : job.status === "succeeded" ? "bg-success" : undefined}
+      />
+      {(job.error || job.message) && <p className={cn("text-xs", job.error ? "text-destructive" : "text-muted-foreground")}>{job.error ?? job.message}</p>}
+    </div>
+  );
+}
+
+function Metric({ label, value, title }: { label: string; value: string; title?: string }) {
+  return (
+    <div className="rounded-lg bg-muted/50 px-3 py-2" title={title}>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="tabular font-semibold">{value}</dd>
+    </div>
+  );
+}
+
+function LastRun({ run, retryAt }: { run: RunSummary; retryAt: string | null }) {
+  const issue = run.issue;
+  const landed = Boolean(run.import_id);
+  return (
+    <div className="space-y-3">
+      <dl className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        <Metric label="Last attempt" value={fmtRelative(run.started_at)} title={fmtDateTime(run.started_at)} />
+        <Metric label="Conversations seen" value={fmtCount(run.conversations_seen)} />
+        <Metric label="Read in full" value={fmtCount(run.details_fetched)} />
+        <Metric label="Projects seen" value={fmtCount(run.projects_seen)} />
+        <Metric label="Requests" value={fmtCount(run.requests)} />
+      </dl>
+      {landed &&
+        (run.inventory_complete ? (
+          <Alert variant="success">
+            <CheckCircle2 />
+            <div>
+              <AlertTitle>Complete inventory</AlertTitle>
+              <AlertDescription>This run proved it read the main list, the archive and every project, so chats it did not see can be marked missing.</AlertDescription>
+            </div>
+          </Alert>
+        ) : (
+          <Alert variant="warning">
+            <TriangleAlert />
+            <div>
+              <AlertTitle>Partial inventory</AlertTitle>
+              <AlertDescription>
+                This run did not prove it saw every chat{issue?.operation ? ` (${operationLabel(issue.operation).toLowerCase()} unverified)` : ""}. Chats it did not see
+                keep what earlier imports recorded: nothing is marked missing, moved or deleted, and plan items are verified only against what this
+                run actually saw.
+              </AlertDescription>
+            </div>
+          </Alert>
+        ))}
+      {issue && issue.code !== "coverage_unverified" && (
+        <Alert variant={ISSUE_META[issue.code]?.variant === "destructive" ? "destructive" : "warning"} data-testid="live-sync-issue">
+          <XCircle />
+          <div>
+            <AlertTitle>{issueLabel(issue.code)}</AlertTitle>
+            <AlertDescription>
+              <p id={issue.code === "rate_limited" ? COOLDOWN_NOTE_ID : undefined}>{issueHint(issue, retryAt)}</p>
+              <p className="text-xs">
+                {[issue.operation && `During: ${operationLabel(issue.operation).toLowerCase()}`, issue.http_status && `HTTP ${issue.http_status}`]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            </AlertDescription>
+          </div>
+        </Alert>
+      )}
+    </div>
+  );
+}
+
+function ProbeCell({ row }: { row: ProbeRow | undefined }) {
+  if (!row) return <span className="text-muted-foreground">—</span>;
+  const reason = probeReasonLabel(row.reason);
+  const http = row.http_status ? `HTTP ${row.http_status}` : null;
+  if (row.ok === null) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+        <CircleDashed className="size-4 shrink-0" aria-hidden="true" />
+        Not attempted{reason ? ` · ${reason}` : ""}
+      </span>
+    );
+  }
+  const shapeNote = row.ok && row.schema_ok === false ? "unexpected shape" : row.ok && row.schema_ok === null ? "shape not checked" : null;
+  const parts = [row.ok ? "OK" : "Failed", http, shapeNote, !row.ok ? reason : null];
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      {row.ok ? (
+        <CheckCircle2 className={cn("size-4 shrink-0", row.schema_ok === true ? "text-success" : "text-warning")} aria-hidden="true" />
+      ) : (
+        <XCircle className="size-4 shrink-0 text-destructive" aria-hidden="true" />
+      )}
+      <span>{parts.filter(Boolean).join(" · ")}</span>
+      {row.auth_mode_used === "cookie_exchange" && <span className="text-xs text-muted-foreground">(cookie exchange)</span>}
+    </span>
+  );
+}
+
+/** The sanitized per-auth-mode probe receipts side by side. */
+export function ProbeMatrix({ lastProbe }: { lastProbe: LiveSyncStatus["last_probe"] }) {
+  const reports = AUTH_MODES.map((m) => [m, lastProbe?.[m] ?? null] as const);
+  if (reports.every(([, r]) => !r)) return null;
+  return (
+    <div className="space-y-2" data-testid="probe-matrix">
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Verification matrix</h4>
+      <div className="rounded-lg border">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Check</TableHead>
+              {reports.map(([m, r]) => (
+                <TableHead key={m}>
+                  {authModeLabel(m)}
+                  <span className="block text-xs font-normal text-muted-foreground" title={r ? fmtDateTime(r.checked_at) : undefined}>
+                    {r ? `checked ${fmtRelative(r.checked_at)}` : "not checked"}
+                  </span>
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {PROBE_OPERATIONS.map((op) => (
+              <TableRow key={op}>
+                <TableCell className="whitespace-nowrap font-medium">{operationLabel(op)}</TableCell>
+                {reports.map(([m, r]) => (
+                  <TableCell key={m} className="text-sm">
+                    {r ? <ProbeCell row={r.rows.find((x) => x.operation === op)} /> : <span className="text-muted-foreground">—</span>}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Each check reads at most one first page. A working first page does not prove full coverage, and a session-context success without a
+        bearer-only comparison does not prove cookies are required. Receipts keep no ids, titles, bodies or email.
+      </p>
+    </div>
+  );
+}
+
+function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
+  const [syncJobId, setSyncJobId] = useState<string | null>(null);
+  const [probeJobId, setProbeJobId] = useState<string | null>(null);
+  const [mode, setMode] = useState<AuthMode | null>(null);
+  const syncJob = useLiveSyncJob(syncJobId);
+  const probeJob = useLiveSyncJob(probeJobId);
+  const startSync = useStartLiveSync();
+  const startProbe = useStartLiveSyncProbe();
+  useDoneToast(syncJob.data, syncDoneToast);
+  useDoneToast(probeJob.data, probeDoneToast);
+
+  // Re-enable the actions when a cooldown ends, even if the polled state does not change.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const ms = status.retry_at ? Date.parse(status.retry_at) - Date.now() : NaN;
+    if (!(ms > 0)) return;
+    const t = setTimeout(() => setTick((n) => n + 1), Math.min(ms + 500, 2 ** 31 - 1));
+    return () => clearTimeout(t);
+  }, [status.retry_at]);
+
+  const probeModes = status.probe_modes ?? [];
+  const probeMode: AuthMode | null =
+    mode && probeModes.includes(mode) ? mode : probeModes.includes(status.auth_mode) ? status.auth_mode : (probeModes[0] ?? null);
+  const cooling = coolingDown(status);
+  const run = status.last_run;
+  // Off or unconfigured; a cooldown is explained by its own note (or the rate-limit issue it came from).
+  const blocked = !status.enabled || !status.configured ? syncBlockedReason(status) : null;
+  const syncing = startSync.isPending || isJobActive(syncJob.data);
+  const probing = startProbe.isPending || isJobActive(probeJob.data);
+  const cooldownInIssue = cooling && run?.issue?.code === "rate_limited";
+  const syncNote = blocked ? "sync-blocked" : cooling ? COOLDOWN_NOTE_ID : undefined;
+  const probeNote = !probeMode ? "probe-blocked" : cooling ? COOLDOWN_NOTE_ID : undefined;
+
+  const onSync = () =>
+    startSync.mutate(undefined, {
+      onSuccess: ({ job_id }) => {
+        setSyncJobId(job_id);
+        toast.info("Live sync started", { description: "Reading from ChatGPT; the pipeline runs on what changed." });
+      },
+      onError: (e) => startErrorToast(e, "Live sync"),
+    });
+  const onProbe = () => {
+    if (!probeMode) return;
+    startProbe.mutate(probeMode, {
+      onSuccess: ({ job_id }) => setProbeJobId(job_id),
+      onError: (e) => startErrorToast(e, "Connection check"),
+    });
+  };
+
+  return (
+    <Card>
+      <CardHeader className="gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1.5">
+          <CardTitle className="flex flex-wrap items-center gap-2">
+            <CloudDownload className="size-4" aria-hidden="true" /> ChatGPT live sync
+            <LiveSyncBadge status={status} />
+            <Badge variant="outline">{authModeLabel(status.auth_mode)}</Badge>
+          </CardTitle>
+          <CardDescription>
+            {run ? (
+              <>
+                Last attempt <span title={fmtDateTime(run.started_at)}>{fmtRelative(run.started_at)}</span>
+                {run.finished_at ? ` · took ${Math.max(1, Math.round((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000))} s` : ""}
+              </>
+            ) : status.enabled ? (
+              "No live sync has run yet."
+            ) : (
+              "Optional. The export upload above needs no account credential."
+            )}
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {probeModes.length > 1 && (
+            <Select value={probeMode ?? undefined} onValueChange={(v) => setMode(v as AuthMode)}>
+              <SelectTrigger className="h-9 w-[170px]" aria-label="Auth mode to check">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {probeModes.map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {authModeLabel(m)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          <Button variant="outline" onClick={onProbe} disabled={!probeMode || cooling || probing || syncing} aria-describedby={probeNote}>
+            {probing ? <Loader2 className="animate-spin" /> : <PlugZap />}
+            Check connection
+          </Button>
+          <Button onClick={onSync} disabled={Boolean(blocked) || cooling || syncing || probing} aria-describedby={syncNote}>
+            {syncing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            Sync now
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {blocked && (
+          <Alert variant={status.enabled ? "warning" : "info"}>
+            <ShieldCheck />
+            <div>
+              <AlertTitle>{status.enabled ? "No credential provisioned" : "Live sync is off"}</AlertTitle>
+              <AlertDescription>
+                <p id="sync-blocked">{blocked}</p>
+                {blocked === DISABLED_HINT && (
+                  <p>{probeModes.length ? "Check connection still works while it is off." : "Export upload keeps working without it."}</p>
+                )}
+              </AlertDescription>
+            </div>
+          </Alert>
+        )}
+        {!probeMode && (
+          <p id="probe-blocked" className="text-xs text-muted-foreground">
+            No credential is provisioned for any auth mode, so there is no connection to check.
+          </p>
+        )}
+        {cooling && !cooldownInIssue && status.retry_at && (
+          <p id={COOLDOWN_NOTE_ID} className="text-sm text-amber-700 dark:text-amber-300">
+            ChatGPT asked for a cooldown. Retry after {retryText(status.retry_at)}.
+          </p>
+        )}
+        {status.paused && (
+          <p data-testid="live-sync-paused" className="text-sm text-amber-700 dark:text-amber-300">
+            {PAUSED_HINT}
+          </p>
+        )}
+        {syncJob.data && <JobLine job={syncJob.data} label="Live sync" />}
+        {syncJob.isError && <ErrorState error={syncJob.error} onRetry={() => void syncJob.refetch()} />}
+        {probeJob.data && <JobLine job={probeJob.data} label="Connection check" />}
+        {probeJob.isError && <ErrorState error={probeJob.error} onRetry={() => void probeJob.refetch()} />}
+        {run && <LastRun run={run} retryAt={cooling ? status.retry_at : null} />}
+        <ProbeMatrix lastProbe={status.last_probe} />
+        <p className="text-xs text-muted-foreground">
+          Read-only: live sync never writes to ChatGPT. Moves and renames still go through the reviewed plan, as before, and credentials
+          never reach this dashboard. It uses ChatGPT's internal web endpoints, not a supported OpenAI API: they may change without
+          notice. Confirm this use is permitted for your account and run Check connection before enabling it.
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Import page section: status, last run, actions and the probe matrix of the read-only ChatGPT reader. */
+export function LiveSyncSection() {
+  const status = useLiveSyncStatus();
+  return (
+    <Section
+      title="Live sync"
+      description="Optional: read chats straight from ChatGPT with a credential the server owner provisions, and import them like an export."
+    >
+      {status.data ? (
+        // Keep the body (and any running job it tracks) mounted when a background refetch fails.
+        <div className="space-y-3">
+          {status.isError && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
+          <LiveSyncBody status={status.data} />
+        </div>
+      ) : status.isError ? (
+        <ErrorState error={status.error} onRetry={() => void status.refetch()} />
+      ) : (
+        <Skeleton className="h-40 rounded-xl" />
+      )}
+    </Section>
+  );
+}
