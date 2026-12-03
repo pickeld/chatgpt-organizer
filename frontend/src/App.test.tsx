@@ -230,16 +230,78 @@ describe("live sync, away from the Import page", () => {
     const row = (await screen.findByText("Live sync", { selector: "p" })).closest("div.flex.gap-3") as HTMLElement;
     expect(within(row).getByText("Running")).toBeInTheDocument();
 
-    vi.setSystemTime(t0 + 2300); // first batch of 3 new conversations committed
+    vi.setSystemTime(t0 + 2300); // first batch of 3 new conversations committed, and their previews published
     await reread(queryClient);
     await waitFor(() => expect(screen.getByTestId("stat-Conversations")).toHaveTextContent(String(before + 3)));
-    await waitFor(() => expect(screen.getByTestId("status-live-running")).toHaveTextContent("3 of 8 details fetched · 3 imported"));
+    await waitFor(() => expect(screen.getByTestId("status-live-running")).toHaveTextContent("3 of 8 details fetched · 3 imported · 3 classified"));
+    expect(keyCalls(inv, qk.review)).toBe(1); // the previews' classification revision
 
     vi.setSystemTime(t0 + 8001); // live step and pipeline both over
     await reread(queryClient);
-    await waitFor(() => expect(keyCalls(inv, qk.review)).toBe(1));
+    // The final pass's revision, and the job's end.
+    await waitFor(() => expect(keyCalls(inv, qk.review)).toBe(3));
     await waitFor(() => expect(screen.getByTestId("stat-Conversations")).toHaveTextContent(String(before + 5)));
     await waitFor(() => expect(screen.queryByTestId("status-live-running")).not.toBeInTheDocument());
+  });
+
+  it("refreshes every view of a classification when the revision changes, never on a heartbeat, and not for older servers", async () => {
+    const api = createMockApi({ liveSync: "never_run" });
+    const base = await api.liveSyncStatus();
+    let current: LiveSyncStatus = { ...base, classification_revision: "r1", running: progress({ job_id: null, job_kind: null }) };
+    vi.spyOn(api, "liveSyncStatus").mockImplementation(async () => structuredClone(current));
+    const { queryClient } = renderApp("/conversations", { api });
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    await reread(queryClient);
+    const inv = vi.spyOn(queryClient, "invalidateQueries");
+    const step = async (next: LiveSyncStatus) => {
+      current = next;
+      await reread(queryClient);
+    };
+    const classificationKeys = [qk.review, ["conversation"], ["conversations"], qk.projects, ["search"], qk.stats];
+    const counts = () => classificationKeys.map((k) => keyCalls(inv, k));
+
+    // A heartbeat with more fetched details but no batch or revision change refreshes nothing.
+    await step({ ...current, running: progress({ job_id: null, job_kind: null, details_fetched: 5, updated_at: "2026-12-03T10:00:09Z" }) });
+    expect(inv).not.toHaveBeenCalled();
+    // A CLI run's previews (or its final pass) change the revision: each view refreshes once.
+    await step({ ...current, classification_revision: "r2" });
+    expect(counts()).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(keyCalls(inv, qk.imports)).toBe(0); // not an inventory refresh
+    await step({ ...current, running: progress({ job_id: null, job_kind: null, details_fetched: 6, updated_at: "2026-12-03T10:00:12Z" }) });
+    expect(counts()).toEqual([1, 1, 1, 1, 1, 1]);
+
+    // An older server sends no revision: nothing to follow.
+    const { classification_revision: _r, ...older } = current;
+    await step(older as LiveSyncStatus);
+    await step({ ...older, running: progress({ job_id: null, job_kind: null, details_fetched: 7 }) } as LiveSyncStatus);
+    expect(counts()).toEqual([1, 1, 1, 1, 1, 1]);
+  });
+
+  it("shows a preview's Provisional badge away from Import mid-run, and clears it on a CLI run's final pass", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.parse("2026-12-03T10:00:00Z");
+    vi.setSystemTime(t0);
+    // `organizer sync` started 1.5 s ago, no job: its first batch commits at 2.94 s and is previewed at 3.44 s; the run ends at 8.5 s.
+    const api = createMockApi({ liveSync: "running_cli", jobDurationMs: 10_000 });
+    const { queryClient } = renderApp("/conversations", { api });
+    expect(await screen.findByRole("heading", { name: "Conversations" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByRole("row").length).toBeGreaterThan(1));
+    expect(screen.queryByTestId("provisional-badge")).not.toBeInTheDocument();
+
+    vi.setSystemTime(t0 + 3000); // committed, not classified yet: the rows appear without a badge
+    await reread(queryClient);
+    await waitFor(() => expect(screen.getAllByText(/\(follow-up \d\)/)).toHaveLength(3));
+    expect(screen.queryByTestId("provisional-badge")).not.toBeInTheDocument();
+
+    vi.setSystemTime(t0 + 3500);
+    await reread(queryClient);
+    await waitFor(() => expect(screen.getAllByTestId("provisional-badge")).toHaveLength(3));
+    for (const badge of screen.getAllByTestId("provisional-badge")) expect(badge.closest("tr")).toHaveTextContent(/\(follow-up \d\)/);
+
+    vi.setSystemTime(t0 + 8600); // the CLI finalizes and runs its final pass; no job tells the browser, the revision does
+    await reread(queryClient);
+    await waitFor(() => expect(screen.getAllByText(/\(follow-up \d\)/)).toHaveLength(5));
+    await waitFor(() => expect(screen.queryByTestId("provisional-badge")).not.toBeInTheDocument());
   });
 });
 
