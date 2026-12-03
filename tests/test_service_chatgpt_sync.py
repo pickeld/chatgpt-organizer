@@ -86,7 +86,7 @@ def test_first_sync_imports_the_inventory(db, live):
     res = run(db, live, fake)
     s = res["summary"]
     assert s["status"] == "succeeded" and s["issue"] is None and s["inventory_complete"] is False
-    assert s["conversations_seen"] == s["details_fetched"] == len(fake.convs) == 38
+    assert s["conversations_seen"] == s["details_fetched"] == s["conversations_imported"] == len(fake.convs) == 38
     assert s["projects_seen"] == 6 and s["requests"] == len(fake.requests)
     assert fake.non_get == 0 and {r.method for r in fake.requests} == {"GET"}
     imp = db.one("SELECT * FROM imports WHERE id = ?", (s["import_id"],))
@@ -202,19 +202,50 @@ def test_detail_disappearance_is_only_a_warning(db, live):
 
 
 def test_concurrent_export_rejects_the_stale_baseline(db, live, tmp_path):
+    """An export that lands while the run lists (before the import lock) makes it busy before any detail."""
     zip_path = make_fixture_export(tmp_path / "export.zip")
     fake = FakeChatGPT()
     done: dict = {}
 
     def hook(op, _req):
-        if op == "get_conversation" and not done:
+        if op == "list_projects" and not done:
             done["import"] = import_export(db, zip_path, actor="test")
 
     fake.on_request = hook
     s = run(db, live, fake)["summary"]
     assert done and s["status"] == "busy" and s["issue"]["code"] == "busy" and s["import_id"] is None
+    assert fake.count("get_conversation") == 0 and s["conversations_seen"] == 38
     assert db.scalar("SELECT COUNT(*) FROM imports WHERE source_sha256 LIKE 'live:%'") == 0
     assert db.scalar("SELECT source FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1") == "export"
+    assert "current_run" not in chatgpt_sync.load_state(db)
+
+
+def test_export_from_another_thread_during_details_is_refused(db, live, tmp_path):
+    """The run holds the import lock through its details: another thread's export gets ImportBusy."""
+    from organizer.integrations.export_importer import ImportBusy
+
+    zip_path = make_fixture_export(tmp_path / "export.zip")
+    fake = FakeChatGPT()
+    seen: dict = {}
+
+    def other():
+        try:
+            import_export(db, zip_path, actor="test")
+        except ImportBusy as e:
+            seen["busy"] = e
+
+    def hook(op, _req):
+        if op == "get_conversation" and not seen:
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(10)
+            seen.setdefault("done", True)
+
+    fake.on_request = hook
+    s = run(db, live, fake)["summary"]
+    assert "busy" in seen and s["status"] == "succeeded" and s["conversations_imported"] == 38
+    assert db.scalar("SELECT COUNT(*) FROM imports WHERE source_sha256 NOT LIKE 'live:%'") == 0
+    assert db.scalar("SELECT COUNT(*) FROM snapshots") == 1
 
 
 JSON_CT = {"content-type": "application/json"}
@@ -571,14 +602,21 @@ def test_hard_failures_publish_nothing(db, live, statuses, code, pauses):
 
 
 def test_rate_limit_cooldown_persists_across_runs(db, live):
+    """A Retry-After longer than the inline cap stops at once; the cooldown is at least 15 minutes."""
     fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "600"}, b"{}")})
     s = run(db, live, fake)["summary"]
-    assert s["issue"]["code"] == "rate_limited"
-    assert chatgpt_sync.load_state(db)["retry_at"] == chatgpt_sync._iso(WALL + 600)
+    assert s["issue"]["code"] == "rate_limited" and fake.count("list_conversations") == 1
+    assert chatgpt_sync.load_state(db)["retry_at"] == chatgpt_sync._iso(WALL + 900)
     fake.requests.clear()
     assert run(db, live, fake, unattended=True)["skipped"] == "rate_limited" and fake.requests == []
     retry_at, left = chatgpt_sync.cooldown(db, now=WALL)
-    assert retry_at and left == 600
+    assert retry_at and left == 900
+
+
+def test_longer_server_cooldown_is_respected(db, live):
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "3600"}, b"{}")})
+    run(db, live, fake)
+    assert chatgpt_sync.load_state(db)["retry_at"] == chatgpt_sync._iso(WALL + 3600)
 
 
 def test_missing_credentials_and_busy(db, live):
@@ -698,7 +736,8 @@ def test_api_status_contract(api, monkeypatch):
     assert r.status_code == 200
     st = r.json()
     assert set(st) == {"enabled", "configured", "auth_mode", "probe_modes", "last_run", "retry_at", "last_probe",
-                       "paused"}
+                       "paused", "running"}
+    assert st["running"] is None
     assert st["enabled"] is False and st["configured"] is True and st["auth_mode"] == "bearer_only"
     assert st["probe_modes"] == ["bearer_only"] and st["last_run"] is None and st["retry_at"] is None
     assert st["last_probe"] == {"bearer_only": None, "session_context": None}

@@ -340,7 +340,7 @@ def sync(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> N
 
     st = _state(ctx)
     res = run_sync(st.db, st.settings, actor=ACTOR, progress=None if as_json else _progress_printer(),
-                   min_file_age=0)
+                   min_file_age=0, events=None if as_json else lambda m: err.print(f"[dim]{m}[/dim]"))
     live_failed = (res.get("live_sync") or {}).get("status") == "failed"
     if as_json:
         _print_json(res)
@@ -370,7 +370,9 @@ def _live_rows(run: dict[str, Any]) -> list[tuple[str, Any]]:
     issue = run.get("issue") or {}
     return [("status", run["status"]), ("requests", run["requests"]),
             ("conversations seen", run["conversations_seen"]), ("details fetched", run["details_fetched"]),
+            ("conversations imported", run.get("conversations_imported")),
             ("projects seen", run["projects_seen"]), ("inventory complete", run["inventory_complete"]),
+            ("import", run.get("import_id")),
             ("issue", f"{issue.get('code')} ({issue.get('operation') or '-'}, HTTP {issue.get('http_status') or '-'})"
              if issue else None)]
 

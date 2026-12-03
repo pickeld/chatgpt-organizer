@@ -9,6 +9,8 @@ Public API (see docs/ARCHITECTURE.md and docs/EXPORT_FORMAT.md):
 - `parse_export(path) -> ParsedExport`
 - `import_export(db, path, *, actor, progress=None, source_name=None) -> ImportResult`
 - `import_lock(db)` (one import / inbox sync at a time, across processes), `recover_interrupted_imports(db)`
+- provider (live sync) imports: `import_conversations(db, batch, ...)` (one transaction) and `ProviderWriter`
+  (one import, several committed write batches, one final snapshot)
 - `apply_project_metadata(db, entries, *, actor) -> dict`
 - `parse_project_sidecar(path) -> list[dict]`
 - helpers: `parse_project_url`, `slug_to_name`, `project_membership`, `parse_conversation`, `iter_json_array`
@@ -26,7 +28,7 @@ import threading
 import unicodedata
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1633,6 +1635,52 @@ def import_conversations(db: Database, batch: ProviderBatch, *, actor: str,
             raise
 
 
+@dataclass(frozen=True)
+class ProviderEvidence:
+    """What one live run established about one conversation.
+
+    `membership`: (fresh statement?, project id or None = in no project). `unverifiable`: conflicting evidence, so its
+    snapshot row is not `observed`. `archived`: the listings' `is_archived`. `live_meta`: stored as `metadata.live`.
+    """
+
+    membership: tuple[bool, str | None] = (False, None)
+    unverifiable: bool = False
+    archived: bool | None = None
+    live_meta: dict[str, Any] | None = None
+
+
+def _write_provider_detail(c: Any, run: _ImportRun, obj: dict[str, Any], stats: ParseStats, warnings: list[str],
+                           evidence: Callable[[str], ProviderEvidence]) -> bool:
+    """Parse and write one validated provider detail. True when the writer accepted it (not skipped, not stale)."""
+    conv = parse_conversation(obj, stats=stats)
+    if conv is None:
+        warnings.append("a conversation without a usable id was skipped")
+        return False
+    ev = evidence(conv.id)
+    if ev.membership[0]:
+        conv.project_id, conv.membership_known = ev.membership[1], True
+    elif ev.unverifiable:
+        conv.project_id, conv.membership_known = None, False  # conflicting evidence: keep what we knew
+    if conv.is_archived is None:
+        hint = ev.archived
+        if hint is None:
+            stored = c.execute("SELECT is_archived FROM conversations WHERE id = ?", (conv.id,)).fetchone()
+            hint = None if stored is None or stored["is_archived"] is None else bool(stored["is_archived"])
+        conv.is_archived = hint
+    if ev.live_meta is not None:
+        conv.metadata["live"] = ev.live_meta
+    run._write_one(c, conv, observed=not ev.unverifiable)
+    return run.status_by_id.get(conv.id) != "stale"
+
+
+def _batch_evidence(batch: ProviderBatch) -> Callable[[str], ProviderEvidence]:
+    def lookup(cid: str) -> ProviderEvidence:
+        return ProviderEvidence((True, batch.membership[cid]) if cid in batch.membership else (False, None),
+                                cid in batch.unverifiable, batch.archived.get(cid), batch.live_meta.get(cid))
+
+    return lookup
+
+
 def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha: str, *,
                          actor: str) -> ImportResult:
     run = _ImportRun(db, utcnow(), source="provider")
@@ -1641,32 +1689,16 @@ def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha
     run.prev_rows = snapshot_rows(db, latest) if latest else {}
     stats = ParseStats()
     warnings = list(batch.warnings)
+    evidence = _batch_evidence(batch)
     with db.tx() as c:
         previously_present = c.execute("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0").fetchone()[0]
         for project in batch.projects:
             _apply_provider_project(c, run, project, actor=actor)
         for obj in batch.details:
-            conv = parse_conversation(obj, stats=stats)
-            if conv is None:
-                warnings.append("a conversation without a usable id was skipped")
-                continue
-            if conv.id in batch.membership:
-                conv.project_id, conv.membership_known = batch.membership[conv.id], True
-            elif conv.id in batch.unverifiable:
-                conv.project_id, conv.membership_known = None, False  # conflicting evidence: keep what we knew
-            if conv.is_archived is None:
-                hint = batch.archived.get(conv.id)
-                if hint is None:
-                    stored = c.execute("SELECT is_archived FROM conversations WHERE id = ?", (conv.id,)).fetchone()
-                    hint = None if stored is None or stored["is_archived"] is None else bool(stored["is_archived"])
-                conv.is_archived = hint
-            if conv.id in batch.live_meta:
-                conv.metadata["live"] = batch.live_meta[conv.id]
-            run._write_one(c, conv, observed=conv.id not in batch.unverifiable)
+            _write_provider_detail(c, run, obj, stats, warnings, evidence)
         for cid in sorted(batch.seen - set(run.status_by_id)):
-            fresh = (True, batch.membership[cid]) if cid in batch.membership else (False, None)
-            if not run.observe_listed(c, cid, fresh, observed=cid not in batch.unverifiable,
-                                      archived=batch.archived.get(cid)):
+            ev = evidence(cid)
+            if not run.observe_listed(c, cid, ev.membership, observed=not ev.unverifiable, archived=ev.archived):
                 run.counts["listed_not_imported"] += 1
         missing_fields = dict(sorted(stats.missing_fields.items()))
         snapshot_id, out_stats, warnings = _finalize_import(
@@ -1678,6 +1710,127 @@ def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha
             audit_details={"source_name": PROVIDER_SOURCE_NAME, "source_sha256": sha}, carry_unseen=True)
     return {"import_id": import_id, "snapshot_id": snapshot_id, "stats": out_stats, "warnings": warnings,
             "missing_fields": missing_fields}
+
+
+class ProviderWriter:
+    """One live sync run's import: one `imports` row, several committed write batches, one final snapshot.
+
+    The caller holds `import_lock` from `open()` through `finalize()` / `fail()` and calls everything from one
+    thread. `open()` recovers interrupted imports first (never again during the run: that would fail our own row),
+    rejects a stale listing baseline and freezes the previous snapshot's rows. The `imports` row (`running`,
+    `source_sha256 = live:<run id>`) is inserted in the first committed batch, together with its data, so a rolled
+    back batch leaves no phantom import. Each batch writes details and listed-only observations and audits its
+    membership changes in its own transaction; `finalize()` writes the remaining listed fallback, carries every
+    unobserved conversation forward (`observed = 0`, never marked missing unless `complete`) and publishes the one
+    snapshot. After a failed batch the in-memory state may not match the database: call `fail()`, never `finalize()`.
+    """
+
+    def __init__(self, db: Database, *, run_id: str, actor: str, observed_at: str | None = None):
+        self.db = db
+        self.actor = actor
+        self.sha = f"live:{run_id}"
+        self.observed_at = observed_at
+        self.import_id: str | None = None
+        self.batches = 0  # committed write batches
+        self.imported = 0  # details accepted by committed batches
+        self.closed = False
+        self.run = _ImportRun(db, utcnow(), source="provider")
+        self.stats = ParseStats()
+        self.warnings: list[str] = []
+        self.previously_present = 0
+
+    def open(self, expected_snapshot_id: str | None) -> None:
+        recover_interrupted_imports(self.db)
+        latest = self.db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        if latest != expected_snapshot_id:
+            raise StaleBaseline("another import finished while the live sync was listing; its data is now stale")
+        self.run = _ImportRun(self.db, utcnow(), source="provider")
+        self.run.observed_at = self.observed_at or self.run.now
+        self.run.prev_rows = snapshot_rows(self.db, latest) if latest else {}
+        self.previously_present = int(self.db.scalar(
+            "SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0") or 0)
+
+    def _row(self, c: Any) -> str:
+        if self.import_id is not None:
+            return self.import_id
+        import_id = new_id("imp")
+        c.execute("INSERT INTO imports (id, source_name, source_sha256, imported_at, status) VALUES (?,?,?,?,?)",
+                  (import_id, PROVIDER_SOURCE_NAME, self.sha, utcnow(), "running"))
+        return import_id
+
+    def _observe(self, c: Any, listed: Sequence[tuple[str, ProviderEvidence]]) -> None:
+        for cid, ev in listed:
+            if cid in self.run.status_by_id:
+                continue
+            if not self.run.observe_listed(c, cid, ev.membership, observed=not ev.unverifiable,
+                                           archived=ev.archived):
+                self.run.counts["listed_not_imported"] += 1
+
+    def flush(self, *, details: Sequence[tuple[dict[str, Any], ProviderEvidence]] = (),
+              listed: Sequence[tuple[str, ProviderEvidence]] = (), projects: Sequence[ProviderProject] = (),
+              publish: Callable[[str, int, int], None] | None = None) -> int:
+        """Commit one write batch; returns how many details the writer accepted, once committed.
+
+        `publish(import_id, imported_total, batches_total)` runs inside the batch transaction (progress counters
+        commit atomically with the data).
+        """
+        if self.closed:
+            raise RuntimeError("the live import is already closed")
+        by_id = {obj.get("conversation_id", obj.get("id")): ev for obj, ev in details}
+        accepted = 0
+        with self.db.tx() as c:
+            import_id = self._row(c)
+            for project in projects:
+                _apply_provider_project(c, self.run, project, actor=self.actor)
+            for obj, _ev in details:
+                if _write_provider_detail(c, self.run, obj, self.stats, self.warnings,
+                                          lambda cid: by_id.get(cid, ProviderEvidence())):
+                    accepted += 1
+            self._observe(c, listed)
+            for ev in self.run.membership_events:
+                self.db.audit(self.actor, "conversation.membership_changed_in_source", "conversation",
+                              ev["conversation_id"], {"from": ev["from"], "to": ev["to"], "import_id": import_id})
+            self.run.membership_events.clear()
+            if publish is not None:
+                publish(import_id, self.imported + accepted, self.batches + 1)
+        self.import_id = import_id
+        self.batches += 1
+        self.imported += accepted
+        return accepted
+
+    def finalize(self, *, listed: Sequence[tuple[str, ProviderEvidence]] = (), warnings: Sequence[str] = (),
+                 complete: bool = False) -> ImportResult:
+        """The listed fallback, carry-forward, the one snapshot, `succeeded` and `import.completed`, in one tx."""
+        if self.closed:
+            raise RuntimeError("the live import is already closed")
+        with self.db.tx() as c:
+            import_id = self._row(c)
+            self._observe(c, listed)
+            missing_fields = dict(sorted(self.stats.missing_fields.items()))
+            snapshot_id, out_stats, out_warnings = _finalize_import(
+                c, self.run, import_id, label="live sync run", complete=complete, assume_complete=None,
+                previously_present=self.previously_present, warnings=[*self.warnings, *warnings],
+                missing_fields=missing_fields,
+                extra_stats={"listed_not_imported": self.run.counts["listed_not_imported"],
+                             "projects_updated": self.run.counts["projects_updated"],
+                             "write_batches": self.batches},
+                content_stats=self.stats.as_dict(), sync_state=None, actor=self.actor,
+                audit_details={"source_name": PROVIDER_SOURCE_NAME, "source_sha256": self.sha}, carry_unseen=True)
+        self.import_id = import_id
+        self.closed = True
+        return {"import_id": import_id, "snapshot_id": snapshot_id, "stats": out_stats, "warnings": out_warnings,
+                "missing_fields": missing_fields}
+
+    def fail(self, error: BaseException) -> None:
+        """Mark our row failed (fixed message; committed batches stay). Nothing to do before the first batch."""
+        self.closed = True
+        if self.import_id is None:
+            return
+        msg = f"{type(error).__name__}: import failed"
+        with self.db.tx() as c:
+            c.execute("UPDATE imports SET status = 'failed', error = ? WHERE id = ?", (msg, self.import_id))
+        self.db.audit(self.actor, "import.failed", "import", self.import_id,
+                      {"source_name": PROVIDER_SOURCE_NAME, "error": msg})
 
 
 def alias_key(name: str) -> str:

@@ -5,8 +5,13 @@ reader. Requests go to the pinned origin `https://chatgpt.com` with TLS verifica
 proxy or netrc credentials (`trust_env=False`), fixed paths and validated ids. The client keeps no cookies: a
 `Set-Cookie` answer is never stored or replayed, so data requests carry only the headers the auth mode chose.
 Upstream links and attachment URLs are never fetched. One request at a time, at least `min_interval_seconds`
-apart, under a hard per-run request cap, a per-request total time limit, a fetch deadline and response /
-aggregate size limits.
+apart (details in a live run at least `detail_min_interval_seconds`), under a hard per-run request cap, a
+per-request total time limit bounded by the fetch deadline, and a response size limit.
+
+A live run (`live_run = True`; never the probe) retries the same logical GET after a 429 whose valid `Retry-After`
+is at most `MAX_INLINE_WAIT_SECONDS`, at most `MAX_INLINE_RETRIES` times, and doubles its request spacing once for
+the rest of the run. A missing, malformed or longer `Retry-After` stops the run instead of guessing. Every retry is
+a wire request: it counts against the request cap and the deadline.
 
 Errors are typed (`LiveSyncError.code`) with fixed messages and allowlisted fields (operation, HTTP status):
 never an upstream body, header, URL, exception string or credential. The endpoint shapes are community-reported
@@ -59,6 +64,10 @@ from .export_importer import PROJECT_ID_RE, _to_iso, project_membership
 CHATGPT_ORIGIN = "https://chatgpt.com"
 DEFAULT_COOLDOWN_SECONDS = 15 * 60
 MAX_RETRY_AFTER_SECONDS = 7 * 24 * 3600
+MAX_INLINE_RETRIES = 2          # per request, live runs only
+MAX_INLINE_WAIT_SECONDS = 120.0  # a longer Retry-After stops the run (the cooldown takes over)
+RETRY_BASE_SECONDS = 5.0         # wait max(server delay, 5 s * 2^retry, remaining pace)
+WAIT_SLICE_SECONDS = 10.0        # long waits are slept in slices so the run can report a heartbeat
 
 Operation = Literal["list_conversations", "get_conversation", "list_projects", "list_project_conversations",
                     "list_archived_conversations", "session_exchange"]
@@ -106,12 +115,13 @@ class LiveSyncError(Exception):
     """A typed live sync failure. `str(e)` is a fixed message: never upstream text or a credential."""
 
     def __init__(self, code: IssueCode, *, operation: Operation | None = None, http_status: int | None = None,
-                 retry_at: float | None = None):
+                 retry_at: float | None = None, advice: float | None = None):
         super().__init__(MESSAGES[code])
         self.code = code
         self.operation = operation
         self.http_status = http_status
-        self.retry_at = retry_at  # epoch seconds (rate_limited only)
+        self.retry_at = retry_at  # epoch seconds (rate_limited only): the server's advice, else the default cooldown
+        self.advice = advice  # epoch seconds from a valid Retry-After header, None when it was missing or invalid
 
     def issue(self) -> dict[str, Any]:
         return {"code": self.code, "operation": self.operation, "http_status": self.http_status}
@@ -422,6 +432,9 @@ def validate_detail(data: Any, cid: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- the reader
 
 
+OnPage = Callable[[list[Listed]], None] | None
+
+
 @dataclass
 class RequestRecord:
     """Allowlisted facts about one request (tests and probe receipts). No URL, header or body."""
@@ -450,9 +463,15 @@ class ChatGPTReader:
         self.requests = 0
         self.cap = cfg.max_requests_per_run
         self.started = clock()
-        self.detail_bytes = 0
+        self.detail_bytes = 0  # all detail responses of this reader (diagnostics; not a stop condition)
+        self.last_detail_bytes = 0  # size of the last validated detail response
         self.log: list[RequestRecord] = []
         self._last: float | None = None
+        self.live_run = False  # inline 429 retries and the detail spacing floor (sync runs, never the probe)
+        self.pace = 1.0  # spacing multiplier: doubled once after the first 429 of a live run
+        self.retries = 0
+        # Called before each slice of a wait: ("pace" | "retry", seconds left). Count-only progress/heartbeat hook.
+        self.on_wait: Callable[[str, float], None] | None = None
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -487,8 +506,55 @@ class ChatGPTReader:
         if self._clock() - self.started > self.cfg.fetch_deadline_seconds:
             raise BudgetExhausted(operation)
 
+    def _room_for(self, wait: float) -> bool:
+        """True when one more request still fits the request cap and the deadline after waiting `wait` seconds."""
+        if self.requests >= min(self.cap, self.cfg.max_requests_per_run):
+            return False
+        return self._clock() - self.started + wait < self.cfg.fetch_deadline_seconds
+
+    def _interval(self, operation: Operation) -> float:
+        base = self.cfg.min_interval_seconds
+        if self.live_run and operation == "get_conversation":
+            base = max(base, self.cfg.detail_min_interval_seconds)
+        return base * self.pace
+
+    def _pace_left(self, operation: Operation) -> float:
+        return 0.0 if self._last is None else max(0.0, self._last + self._interval(operation) - self._clock())
+
+    async def _wait(self, seconds: float, kind: str) -> None:
+        end = self._clock() + seconds
+        while (left := end - self._clock()) > 0:
+            if self.on_wait is not None:
+                self.on_wait(kind, left)
+            await self._sleep(min(left, WAIT_SLICE_SECONDS))
+
     async def _get(self, path: str, params: dict[str, Any] | None, operation: Operation, *,
                    cookie: str | None = None, max_bytes: int | None = None) -> Any:
+        """One logical GET. A live run retries the identical request after a short, valid `Retry-After`."""
+        retry = 0
+        while True:
+            try:
+                return await self._send(path, params, operation, cookie=cookie, max_bytes=max_bytes)
+            except LiveSyncError as e:
+                if e.code != "rate_limited" or not self.live_run:
+                    raise
+                if self.pace == 1.0:
+                    self.pace = 2.0  # once per run, not on every 429
+                delay = None if e.advice is None else max(0.0, e.advice - self._wall())
+                if retry >= MAX_INLINE_RETRIES or delay is None or delay > MAX_INLINE_WAIT_SECONDS:
+                    raise
+                wait = max(delay, RETRY_BASE_SECONDS * 2**retry, self._pace_left(operation))
+                if wait > MAX_INLINE_WAIT_SECONDS or not self._room_for(wait):
+                    raise  # no budget for another attempt: stays rate_limited, not budget_exhausted
+                self.retries += 1
+                await self._wait(wait, "retry")
+                if not self._room_for(0.0):
+                    raise
+                retry += 1
+
+    async def _send(self, path: str, params: dict[str, Any] | None, operation: Operation, *,
+                    cookie: str | None = None, max_bytes: int | None = None) -> Any:
+        """One wire request: auth headers, spacing, budget, size and time limits, then `_decode`."""
         self._check_budget(operation)
         headers: dict[str, str] = {}
         auth_used: AuthUsed | None
@@ -503,16 +569,17 @@ class ChatGPTReader:
                 raise _exchange_failure(e) from None
             auth_used = self.auth.used
             self._check_budget(operation)  # a lazy session exchange may have used the last request
-        if self._last is not None:
-            wait = self._last + self.cfg.min_interval_seconds - self._clock()
-            if wait > 0:
-                await self._sleep(wait)
+        if (wait := self._pace_left(operation)) > 0:
+            await self._wait(wait, "pace")
+            self._check_budget(operation)
         self._last = self._clock()
         self.requests += 1
         limit = max_bytes or self.cfg.max_response_bytes
         record = RequestRecord(operation, None, auth_used)
         self.log.append(record)
-        timeout = self.cfg.request_timeout_seconds
+        remaining = self.cfg.fetch_deadline_seconds - (self._clock() - self.started)
+        timeout = min(self.cfg.request_timeout_seconds, max(remaining, 0.001))
+        by_deadline = remaining < self.cfg.request_timeout_seconds
         sent = self._clock()
         try:
             async with asyncio.timeout(timeout), self._client.stream("GET", path, params=params,
@@ -524,20 +591,25 @@ class ChatGPTReader:
                     if len(body) > limit:
                         raise BudgetExhausted(operation)
                     now = self._clock()
-                    if now - sent > timeout:
-                        raise LiveSyncError("transport_error", operation=operation)
                     if now - self.started > self.cfg.fetch_deadline_seconds:
                         raise BudgetExhausted(operation)
+                    if now - sent > timeout:
+                        raise LiveSyncError("transport_error", operation=operation)
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 status = resp.status_code
         except LiveSyncError:
             raise
-        except Exception:  # httpx errors, the total time limit, or anything else the transport raised
+        except TimeoutError:
+            if by_deadline:
+                raise BudgetExhausted(operation) from None
+            raise LiveSyncError("transport_error", operation=operation) from None
+        except Exception:  # httpx errors or anything else the transport raised
             raise LiveSyncError("transport_error", operation=operation) from None
         finally:
             self._last = self._clock()
         if operation == "get_conversation":
             self.detail_bytes += len(body)
+            self.last_detail_bytes = len(body)
         return self._decode(operation, status, resp_headers, bytes(body))
 
     def _decode(self, operation: Operation, status: int, headers: dict[str, str], body: bytes) -> Any:
@@ -551,8 +623,9 @@ class ChatGPTReader:
             raise LiveSyncError(code, operation=operation, http_status=status)
         if status == 429:
             now = self._wall()
-            retry_at = parse_retry_after(headers.get("retry-after"), now) or now + DEFAULT_COOLDOWN_SECONDS
-            raise LiveSyncError("rate_limited", operation=operation, http_status=status, retry_at=retry_at)
+            advice = parse_retry_after(headers.get("retry-after"), now)
+            raise LiveSyncError("rate_limited", operation=operation, http_status=status,
+                                retry_at=advice or now + DEFAULT_COOLDOWN_SECONDS, advice=advice)
         if status == 404:
             raise NotFoundError(operation)
         if status >= 500:
@@ -593,9 +666,12 @@ class ChatGPTReader:
         return decode_cursor_page(data, op)
 
     async def conversation(self, cid: str) -> dict[str, Any]:
+        """A validated detail; `last_detail_bytes` is then its response size (bounded by the staging limit too)."""
         if not valid_conversation_id(cid):
             raise ValueError("invalid conversation id")
-        return validate_detail(await self._get(f"/backend-api/conversation/{cid}", None, "get_conversation"), cid)
+        data = await self._get(f"/backend-api/conversation/{cid}", None, "get_conversation",
+                               max_bytes=min(self.cfg.max_response_bytes, self.cfg.max_staged_bytes))
+        return validate_detail(data, cid)
 
     async def exchange_session(self) -> bool:
         """Run the cookie exchange now (probe). False when this mode uses a static bearer."""
@@ -608,11 +684,12 @@ class ChatGPTReader:
         return True
 
     # -- scans --------------------------------------------------------------
-    async def scan_offset(self, *, archived: bool = False) -> ScanResult:
+    async def scan_offset(self, *, archived: bool = False, on_page: OnPage = None) -> ScanResult:
         """Offset scan from zero. Advances by items returned; stops on an empty page or a consistent total.
 
         A short nonempty page alone is not terminal. A page with nothing new, a changing total or the budget
-        stops the scan without a proven terminal (`clean = False`).
+        stops the scan without a proven terminal (`clean = False`). `on_page` gets each decoded page's items, so a
+        caller can count what was seen even when a later page fails (that count is no proof of coverage).
         """
         res = ScanResult()
         offset = 0
@@ -624,6 +701,8 @@ class ChatGPTReader:
                 res.reason = "budget_exhausted"
                 return res
             res.pages += 1
+            if on_page is not None:
+                on_page(items)
             if not items:
                 consistent = res.total is None or total is None or total == res.total
                 if total is not None:
@@ -648,7 +727,7 @@ class ChatGPTReader:
                 res.clean = True
                 return res
 
-    async def scan_project(self, project_id: str) -> ScanResult:
+    async def scan_project(self, project_id: str, *, on_page: OnPage = None) -> ScanResult:
         res = ScanResult()
         cursor = "0"
         seen_cursors = {cursor}
@@ -659,6 +738,8 @@ class ChatGPTReader:
                 res.reason = "budget_exhausted"
                 return res
             res.pages += 1
+            if on_page is not None:
+                on_page(items)
             for i in items:
                 res.add(i)
             if not present:
@@ -673,7 +754,8 @@ class ChatGPTReader:
             seen_cursors.add(nxt)
             cursor = nxt
 
-    async def scan_sidebar(self) -> tuple[dict[str, SidebarProject], ScanResult]:
+    async def scan_sidebar(self, *, on_page: OnPage = None) -> tuple[dict[str, SidebarProject], ScanResult]:
+        """The project sidebar; `on_page` is called per page with no conversation items (progress only)."""
         projects: dict[str, SidebarProject] = {}
         res = ScanResult()
         cursor: str | None = None
@@ -685,6 +767,8 @@ class ChatGPTReader:
                 res.reason = "budget_exhausted"
                 return projects, res
             res.pages += 1
+            if on_page is not None:
+                on_page([])
             for p in items:
                 if p.echo:
                     res.echo.add(p.id)

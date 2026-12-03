@@ -73,6 +73,16 @@ All functions take a `Database` first. Async functions are async because they ma
   names replace placeholders, slug names and earlier provider names (kept as aliases); a user-supplied name
   always wins locally (a distinct provider spelling becomes an alias); provider instructions never overwrite the
   user's; omitted fields never clear; projects are never deactivated.
+- `integrations.export_importer.ProviderWriter(db, *, run_id, actor, observed_at)` — the live sync's batched
+  provider import: `open(expected_snapshot_id)` (recovers interrupted imports first and never again during the
+  run, rejects a stale baseline, freezes the previous snapshot's rows), `flush(details, listed, projects,
+  publish)` (one committed transaction per write batch; the `running` imports row is inserted in the first one,
+  with its data; each batch audits its membership changes and runs `publish` inside the transaction), then
+  `finalize(listed, warnings, complete)` (the listed fallback, carry-forward, the run's **one** snapshot,
+  `succeeded`, `import.completed`) or `fail(error)` (marks the row failed with a fixed message; committed rows
+  stay). The caller holds the import lock from `open` to `finalize` / `fail`, on one thread. Same rules as
+  `import_conversations` (stale guard, provider project precedence, never marks missing while partial). After a
+  failed batch the in-memory run no longer matches the database: no snapshot is built from it.
 - `integrations.provider`: `ChatGPTProvider` ABC (spec §11), `ProviderCapabilities`, typed errors, `ExportProvider`
   (read-only, backed by the latest snapshot), `ManualProvider` (write = human; `verify_*` reads the latest snapshot),
   `WebSessionProvider` (disabled skeleton; see below), `get_write_provider(settings) -> ChatGPTProvider`.
@@ -88,25 +98,53 @@ All functions take a `Database` first. Async functions are async because they ma
   refresh after a 401).
 - `integrations.chatgpt_reader.ChatGPTReader(creds, mode, cfg, *, transport, clock, sleep, wall)` — GET-only,
   pinned `https://chatgpt.com`, no redirects, `trust_env=False`, no cookie jar (a `Set-Cookie` is never stored or
-  replayed), validated ids, one request at a time (`min_interval_seconds`), request cap / deadline / size limits
-  and a total time limit per request, typed `LiveSyncError(code, operation, http_status, retry_at)` with fixed
-  messages. Every session exchange failure names `session_exchange` and is remembered for the run (never asked
-  again). A response containing an active credential is never imported (`credential_echo`): echoing listing
+  replayed), validated ids, one request at a time (`min_interval_seconds`; details in a live run at least
+  `detail_min_interval_seconds`), request cap / deadline / response size limits and a total time limit per
+  request (also bounded by the deadline), typed `LiveSyncError(code, operation, http_status, retry_at, advice)`
+  with fixed messages. With `live_run = True` (sync runs, never the probe) a 429 with a valid `Retry-After` of at
+  most 120 s is retried on the same request (at most twice; each retry is a request in the budget) and the run's
+  spacing doubles once; anything else stops. Long waits are slept in 10 s slices calling `on_wait` (heartbeat).
+  Scans take `on_page` (count-only progress that survives a later page failing). `last_detail_bytes` is the last
+  validated detail's response size (per-batch byte accounting). Every session exchange failure names
+  `session_exchange` and is remembered for the run (never asked again). A response containing an active credential is never imported (`credential_echo`): echoing listing
   items are reduced to their id and skipped. Offset scans advance by items returned and stop on an empty page or
   a consistent total (an empty first page with a positive total is not an end); cursor scans stop on an
   explicit `null` cursor; repeats, drift and the budget end a scan without a proven terminal. Never returned by
   `get_write_provider`.
-- `discovery.chatgpt_sync`: `run_live_sync(db, settings, *, actor, unattended=False, …) -> {summary, skipped,
-  import, verification, landed}` (fetch outside the import lock, import under it, fresh-only verification,
-  `sync_state['chatgpt_live']` run summaries, cooldown, pause and deferred failed ids, each change one
-  transaction). A 403, an odd shape or a credential echo on one detail or one project listing skips that object
-  (partial run) and retries it last next time; five such failures in a row on fresh objects stop the run. A
-  listing item's null project is evidence only when the chat's last known project was scanned cleanly without
-  it. `run_live_ingest` (`Sync now`: + pipeline),
+- `discovery.chatgpt_sync`: `run_live_sync(db, settings, *, actor, unattended=False, progress, on_stage, events,
+  job_id, job_kind, …) -> {summary, skipped, import, verification, landed}`. Phases and transaction boundaries:
+  1. Under `outbound_lock` (the cooldown is checked again once it is held): listings **outside** the import lock
+     (`crawl`), under the listing share of the request cap.
+  2. **One** `import_lock` acquisition for details, write batches and the final import (`ProviderWriter`), all on
+     the coroutine's thread and event loop (also when `await_result` moves the whole coroutine to a worker
+     thread). A changed snapshot since the listings started is a stale baseline: `busy` before any detail. The
+     stored index is refreshed under the lock, details are fetched newest first (new, missing and changed alike;
+     unversioned rows oldest-checked first; earlier failures last), and each conversation is resolved once
+     against the finished listings (`_Evidence`: the same conflict, clean-last-project, archive and freshness
+     rules as before). Every `batch_size` validated details, or earlier before the staged bytes exceed
+     `max_staged_bytes`, one batch commits (the first also carries project metadata and never-selected listed
+     chats); no transaction is open across a network call, pace delay or retry wait. A controlled stop (budget,
+     or a hard upstream stop after validated details) flushes the tail and finalizes a partial snapshot; a hard
+     stop before any validated detail publishes nothing; a local write failure marks the row failed and
+     publishes no snapshot.
+  3. The import lock is released; fresh-only verification against the one snapshot (fresh non-conflicting
+     memberships, observed provider names, the run's start as `observed_at`), then the terminal summary.
+  `sync_state['chatgpt_live']` keeps run summaries, cooldown (never shortened; at least 15 minutes after a
+  terminal 429), pause, deferred failed ids and `current_run` (count-only progress, written with
+  `PROGRESS_FIELDS`; committed counters inside each batch transaction), each change one read-modify-write
+  transaction; a terminal write clears only its own `current_run`. A crash between batches leaves the committed
+  rows and a `running` imports row (recovered as failed by the next import, run or server start), the previous
+  snapshot unchanged and a marker whose heartbeat expires; the next run skips committed comparable bodies. A
+  403, an odd shape or a credential echo on one detail or one project listing skips that object (partial run)
+  and retries it last next time; five such failures in a row on fresh objects stop the run. A listing item's
+  null project is evidence only when the chat's last known project was scanned cleanly without it.
+  `run_live_ingest` (`Sync now`: + pipeline),
   `run_probe(db, settings, mode, *, actor) -> ProbeReport` (receipt per mode in `sync_state['chatgpt_probe:<mode>']`),
-  `live_sync_status(db, settings) -> LiveSyncStatus`, `outbound_lock(settings)` (one outbound run per data
-  directory across processes, separate from the import lock). `discovery.sync.run_sync` calls `run_live_sync`
-  after the inbox and before its single pipeline pass when `ORGANIZER_LIVE_SYNC_ENABLED` is on.
+  `live_sync_status(db, settings) -> LiveSyncStatus` (with `running`: the marker while its heartbeat is at most
+  120 s old and its job, if any, is running; a local read that never recovers or changes anything),
+  `outbound_lock(settings)` (one outbound run per data directory across processes, separate from the import
+  lock). `discovery.sync.run_sync` calls `run_live_sync` after the inbox (with the import lock released) and
+  before its single pipeline pass when `ORGANIZER_LIVE_SYNC_ENABLED` is on.
 - `discovery.inventory.inventory_stats(db) -> dict` (counts used by `/api/stats`).
 - Fixtures: `tests/fixtures/make_fixture_export.py` writes a synthetic Hebrew/English/mixed export zip
   (`tests/fixtures/synthetic_export.zip` is generated at test time, not committed if large).

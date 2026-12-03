@@ -61,7 +61,8 @@ class SyncScheduler:
         db, get_settings = self.db, self.get_settings
 
         def job(ctx: JobContext) -> dict[str, Any]:
-            return run_sync(db, get_settings(), actor="scheduler", progress=ctx.progress)
+            return run_sync(db, get_settings(), actor="scheduler", progress=ctx.progress, on_stage=ctx.set_stage,
+                            job_id=ctx.job_id, job_kind="sync")
 
         job_id = self.runner.submit("sync", job, dedupe=True)
         self.last_enqueued_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

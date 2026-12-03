@@ -119,12 +119,16 @@ class LiveSyncCfg(BaseModel):
     auth_mode: Literal["bearer_only", "session_context"] = "bearer_only"
     page_size: int = Field(100, ge=1, le=100)
     min_interval_seconds: float = Field(2.0, ge=0, le=600)
+    # Floor for detail requests in a live run: details use max(min_interval_seconds, this); listings and probes don't.
+    detail_min_interval_seconds: float = Field(3.0, ge=0, le=600)
     max_requests_per_run: int = Field(300, ge=1, le=10_000)
     include_archived: bool = True
     fetch_deadline_seconds: float = Field(900.0, gt=0)
     request_timeout_seconds: float = Field(30.0, gt=0, le=300)  # per request, headers and whole body
     max_response_bytes: int = Field(32 * 1024**2, ge=1024)
-    max_staged_bytes: int = Field(64 * 1024**2, ge=1024)  # fetched details are held parsed (~3x) until import
+    # Validated details staged for one write batch (held parsed, ~3x): a batch is flushed before it would overflow.
+    max_staged_bytes: int = Field(64 * 1024**2, ge=1024)
+    batch_size: int = Field(50, ge=1, le=10_000)  # validated details per write batch (a flush commits them)
 
 
 class AuthCfg(BaseModel):
@@ -219,6 +223,7 @@ _ENV_MAP: dict[str, str] = {
     "ORGANIZER_LIVE_SYNC_MIN_INTERVAL_SECONDS": "live_sync.min_interval_seconds",
     "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN": "live_sync.max_requests_per_run",
     "ORGANIZER_LIVE_SYNC_INCLUDE_ARCHIVED": "live_sync.include_archived",
+    "ORGANIZER_LIVE_SYNC_BATCH_SIZE": "live_sync.batch_size",
     "ORGANIZER_DRY_RUN": "organizer.execution.dry_run",
     "ORGANIZER_MAX_UPLOAD_BYTES": "max_upload_bytes",
     "ORGANIZER_MCP_ALLOWED_HOSTS": "mcp_allowed_hosts",

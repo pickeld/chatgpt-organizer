@@ -65,9 +65,10 @@ def test_spa_never_answers_api_or_mcp(spa_client):
 
 
 def _zip_bytes() -> bytes:
+    # Fixed entry time: writestr(name, ...) stamps the current time, so two calls a second apart differ in sha256.
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("conversations.json", "[]")
+        z.writestr(zipfile.ZipInfo("conversations.json", date_time=(2024, 1, 1, 0, 0, 0)), "[]")
     return buf.getvalue()
 
 

@@ -105,18 +105,30 @@ def pending_conversations(db: Database) -> int:
 
 def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", progress: Progress = None,
              min_file_age: float = MIN_FILE_AGE_SECONDS, unattended: bool | None = None,
-             live_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+             live_kwargs: dict[str, Any] | None = None, on_stage: Callable[[str], None] | None = None,
+             job_id: str | None = None, job_kind: str | None = None,
+             events: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Import new inbox exports, then the read-only live sync when enabled, verify plan items against each new
     snapshot, and run the incremental pipeline once.
 
     `unattended` (default: `actor == "scheduler"`) makes the live step respect a pause after an auth / access /
-    schema failure; an operator's run clears it. `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests)."""
+    schema failure; an operator's run clears it. `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests).
+    `job_id` / `job_kind` identify the job for the live step's `running` progress (None for the CLI); `on_stage`
+    gets the live and pipeline stages, `events` the live step's significant count-only lines (CLI).
+
+    Progress: with live sync enabled the inbox gets 0-15 %, the live step 15-70 % and the pipeline 70-100 %;
+    without it the inbox gets 0-40 % and the pipeline the rest."""
     from ..pipeline import run_pipeline
     from ..services import lazy
 
+    live_on = settings.live_sync.enabled
+    inbox_hi, live_hi = (0.15, 0.70) if live_on else (0.4, 0.4)
+    last = {"f": 0.0}
+
     def report(f: float, msg: str) -> None:
         if progress is not None:
-            progress(max(0.0, min(1.0, f)), msg)
+            last["f"] = max(last["f"], max(0.0, min(1.0, f)))  # monotonic across steps
+            progress(last["f"], msg)
 
     started = utcnow()
     inbox = settings.inbox_dir
@@ -136,20 +148,21 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
             with importer.import_lock(db):
                 for i, path in enumerate(files):
                     prev_snapshot = _sync_file(db, importer, path, inbox, actor=actor, prev_snapshot=prev_snapshot,
-                                               report=report, lo=0.4 * i / len(files),
-                                               hi=0.4 * (i + 1) / len(files), imported=imported,
+                                               report=report, lo=inbox_hi * i / len(files),
+                                               hi=inbox_hi * (i + 1) / len(files), imported=imported,
                                                duplicates=duplicates, errors=errors)
         except importer.ImportBusy as e:
             busy = str(e)
             log.info("inbox left for the next run: another import is running")
 
     live: dict[str, Any] | None = None
-    if settings.live_sync.enabled and busy is None:
+    if live_on and busy is None:  # the import lock is released here: the live step takes it for its details
         from . import chatgpt_sync
 
         live = chatgpt_sync.run_live_sync(
             db, settings, actor=actor, unattended=actor == "scheduler" if unattended is None else unattended,
-            progress=lambda f, m: report(0.4 + 0.1 * f, m), **(live_kwargs or {}))
+            progress=lambda f, m: report(inbox_hi + (live_hi - inbox_hi) * f, m), on_stage=on_stage,
+            job_id=job_id, job_kind=job_kind, events=events, **(live_kwargs or {}))
         if live["landed"]:
             prev_snapshot = live["import"]["snapshot_id"]
 
@@ -157,10 +170,10 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
     pipeline: dict[str, Any] | None = None
     if busy is None and (imported or pending or (live and live["landed"])):
         def sub(f: float, m: str) -> None:
-            report(0.5 + 0.5 * f, m)
+            report(live_hi + (1.0 - live_hi) * f, m)
 
         try:
-            pipeline = run_pipeline(db, settings, only_changed=True, progress=sub, actor=actor)
+            pipeline = run_pipeline(db, settings, only_changed=True, progress=sub, actor=actor, on_stage=on_stage)
         except Exception:
             if live and live["landed"]:
                 from . import chatgpt_sync

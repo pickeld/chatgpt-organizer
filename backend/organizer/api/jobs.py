@@ -36,15 +36,18 @@ class JobContext:
         self.job_id = job_id
         self._last = 0.0
         self._stage: str | None = None
+        self._stage_changed = False
 
     def set_stage(self, stage: str) -> None:
         self._stage = stage
+        self._stage_changed = True  # the next progress message describes the new stage: never throttle it
         self._write(None, None, force=True)
 
     def progress(self, fraction: float, message: str = "") -> None:
         """`Callable[[float, str], None]`: the progress contract every module accepts."""
-        self._write(max(0.0, min(1.0, float(fraction))), message[:500] if message else None,
-                    force=fraction >= 1.0)
+        force = fraction >= 1.0 or self._stage_changed
+        self._stage_changed = False
+        self._write(max(0.0, min(1.0, float(fraction))), message[:500] if message else None, force=force)
 
     def _write(self, fraction: float | None, message: str | None, *, force: bool = False) -> None:
         now = time.monotonic()

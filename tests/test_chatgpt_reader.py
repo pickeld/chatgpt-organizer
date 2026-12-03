@@ -462,6 +462,133 @@ async def test_request_cap_and_throttle():
     assert clock.slept and all(s <= 2.0 for s in clock.slept) and sum(clock.slept) >= 4.0
 
 
+# --------------------------------------------------------------------------- live runs: inline 429 retries, pacing
+
+
+def serve_first(fake: FakeChatGPT, op: str, responses: list[tuple[int, dict, bytes]]) -> None:
+    """`op` answers with `responses` in order, then normally."""
+    queue = list(responses)
+
+    def hook(o, _req):
+        if o == op:
+            if queue:
+                fake.statuses[op] = queue.pop(0)
+            else:
+                fake.statuses.pop(op, None)
+
+    fake.on_request = hook
+
+
+def live_reader(fake: FakeChatGPT, clock: FakeClock, *, env=None, mode="bearer_only", **cfg) -> ChatGPTReader:
+    r = reader(fake, clock=clock, env=env, mode=mode, **cfg)
+    r.live_run = True
+    return r
+
+
+async def test_short_429_is_retried_on_the_same_request_and_slows_the_run():
+    fake = FakeChatGPT()
+    serve_first(fake, "list_conversations", [(429, {"retry-after": "5"}, b"{}")])
+    clock = FakeClock()
+    r = live_reader(fake, clock, min_interval_seconds=2.0)
+    items, _ = await r.conversations_page(0, 10)
+    assert items and fake.count("list_conversations") == 2 and r.requests == 2 and r.retries == 1
+    assert fake.requests[0].url == fake.requests[1].url
+    assert fake.requests[0].headers["authorization"] == fake.requests[1].headers["authorization"]
+    assert clock.slept == [5.0] and r.pace == 2.0
+    await r.conversations_page(10, 10)
+    assert clock.slept == [5.0, 4.0]  # the spacing doubled for the rest of the run
+    await r.aclose()
+
+
+async def test_http_date_retry_after_waits_in_heartbeat_slices():
+    fake = FakeChatGPT()
+    when = datetime.fromtimestamp(WALL + 30, UTC)
+    serve_first(fake, "list_conversations", [(429, {"retry-after": format_datetime(when, usegmt=True)}, b"{}")])
+    clock = FakeClock()
+    waits: list[tuple[str, float]] = []
+    r = live_reader(fake, clock)
+    r.on_wait = lambda kind, left: waits.append((kind, left))
+    await r.conversations_page(0, 10)
+    await r.aclose()
+    assert sum(clock.slept) == 30.0 and max(clock.slept) <= 10.0 and fake.count("list_conversations") == 2
+    assert [k for k, _ in waits] == ["retry"] * 3
+
+
+async def test_repeated_429_stops_after_two_retries():
+    fake = FakeChatGPT(statuses={"get_conversation": (429, {"retry-after": "1"}, b"{}")})
+    clock = FakeClock()
+    r = live_reader(fake, clock)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversation(next(iter(fake.convs)))
+    await r.aclose()
+    assert e.value.code == "rate_limited" and e.value.retry_at == WALL + 1
+    # max(server delay, 5 s * 2^retry, remaining pace): the doubled 3 s detail spacing (6 s) wins the first wait
+    assert fake.count("get_conversation") == 3 and clock.slept == [6.0, 10.0]
+
+
+@pytest.mark.parametrize("header", [{"retry-after": "121"}, {}, {"retry-after": "soon"}])
+async def test_long_missing_or_invalid_retry_after_stops_at_once(header):
+    fake = FakeChatGPT(statuses={"list_conversations": (429, header, b"{}")})
+    r = live_reader(fake, FakeClock())
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 10)
+    await r.aclose()
+    assert e.value.code == "rate_limited" and fake.count("list_conversations") == 1
+
+
+@pytest.mark.parametrize("cfg", [{"max_requests_per_run": 1}, {"fetch_deadline_seconds": 4.0}])
+async def test_no_budget_for_a_retry_stays_rate_limited(cfg):
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "5"}, b"{}")})
+    r = live_reader(fake, FakeClock(), **cfg)
+    with pytest.raises(LiveSyncError) as e:
+        await r.conversations_page(0, 10)
+    await r.aclose()
+    assert e.value.code == "rate_limited" and fake.count("list_conversations") == 1
+
+
+@pytest.mark.parametrize(("status", "headers"), [(401, {}), (403, {"cf-mitigated": "challenge"}), (503, {})])
+async def test_live_runs_never_retry_other_failures(status, headers):
+    fake = FakeChatGPT(statuses={"list_conversations": (status, headers, b"{}")})
+    r = live_reader(fake, FakeClock())
+    with pytest.raises(LiveSyncError):
+        await r.conversations_page(0, 10)
+    await r.aclose()
+    assert fake.count("list_conversations") == 1 and r.retries == 0
+
+
+async def test_detail_spacing_floor_applies_to_live_runs_only():
+    fake = FakeChatGPT()
+    cids = list(fake.convs)[:2]
+    for live_run, expected in ((True, 3.0), (False, 2.0)):
+        clock = FakeClock()
+        r = reader(fake, clock=clock, min_interval_seconds=2.0)
+        r.live_run = live_run
+        for cid in cids:
+            await r.conversation(cid)
+        await r.aclose()
+        assert clock.slept == [expected]
+
+
+async def test_live_session_exchange_is_one_logical_exchange():
+    """A live run retries the exchange on 429 at the HTTP layer; the auth publishes one success, used afterwards."""
+    fake = FakeChatGPT()
+    serve_first(fake, "session_exchange", [(429, {"retry-after": "5"}, b"{}")])
+    r = live_reader(fake, FakeClock(), env=env_with(token=None, cookie=COOKIE_VALUE), mode="session_context")
+    await r.conversations_page(0, 10)
+    await r.conversations_page(10, 10)
+    await r.aclose()
+    assert fake.ops() == ["session_exchange", "session_exchange", "list_conversations", "list_conversations"]
+    assert r.retries == 1
+
+
+def test_probe_never_retries_a_429(db, settings):
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "5"}, b"{}")})
+    clock = FakeClock()
+    run_probe(db, settings, "bearer_only", actor="test", transport=fake.transport(), env=env_with(),
+              clock=clock, sleep=clock.sleep, wall=lambda: WALL)
+    assert fake.count("list_conversations") == 1 and clock.slept == []
+
+
 async def test_project_cursor_paging_and_sidebar():
     fake = FakeChatGPT(project_page_size=2)
     r = reader(fake)
