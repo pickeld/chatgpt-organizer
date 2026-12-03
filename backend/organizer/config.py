@@ -108,6 +108,25 @@ class WebAdapterCfg(BaseModel):
     max_writes_per_run: int = 25
 
 
+class LiveSyncCfg(BaseModel):
+    """Read-only ChatGPT live sync (GET only, imports through the importer; never a write path).
+
+    Credentials are not settings: `integrations.chatgpt_auth.load_credentials` reads them from the environment
+    (or `*_FILE`) at the start of every run, so a rotated secret file is picked up without a restart.
+    """
+
+    enabled: bool = False                      # enables imports, not writes; a probe runs while this is off
+    auth_mode: Literal["bearer_only", "session_context"] = "bearer_only"
+    page_size: int = Field(100, ge=1, le=100)
+    min_interval_seconds: float = Field(2.0, ge=0, le=600)
+    max_requests_per_run: int = Field(300, ge=1, le=10_000)
+    include_archived: bool = True
+    fetch_deadline_seconds: float = Field(900.0, gt=0)
+    request_timeout_seconds: float = Field(30.0, gt=0, le=300)  # per request, headers and whole body
+    max_response_bytes: int = Field(32 * 1024**2, ge=1024)
+    max_staged_bytes: int = Field(64 * 1024**2, ge=1024)  # fetched details are held parsed (~3x) until import
+
+
 class AuthCfg(BaseModel):
     """Built-in single-user login. Disabled only when explicitly allowed (tests / local dev)."""
 
@@ -144,6 +163,7 @@ class Settings(BaseModel):
     auth: AuthCfg = AuthCfg()
     langfuse: LangfuseCfg = LangfuseCfg()
     web_adapter: WebAdapterCfg = WebAdapterCfg()
+    live_sync: LiveSyncCfg = LiveSyncCfg()
     scheduler_enabled: bool = True
     max_upload_bytes: int = 1024**3  # 1 GiB: largest accepted export upload
     # Host header allowlist of the HTTP MCP endpoint (DNS rebinding protection; "host:*" = any port).
@@ -193,6 +213,12 @@ _ENV_MAP: dict[str, str] = {
     "ORGANIZER_SECURE_COOKIES": "auth.secure_cookies",
     "ORGANIZER_WEB_ADAPTER_ENABLED": "web_adapter.enabled",
     "ORGANIZER_CHATGPT_SESSION_TOKEN": "web_adapter.session_token",
+    "ORGANIZER_LIVE_SYNC_ENABLED": "live_sync.enabled",
+    "ORGANIZER_LIVE_SYNC_AUTH_MODE": "live_sync.auth_mode",
+    "ORGANIZER_LIVE_SYNC_PAGE_SIZE": "live_sync.page_size",
+    "ORGANIZER_LIVE_SYNC_MIN_INTERVAL_SECONDS": "live_sync.min_interval_seconds",
+    "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN": "live_sync.max_requests_per_run",
+    "ORGANIZER_LIVE_SYNC_INCLUDE_ARCHIVED": "live_sync.include_archived",
     "ORGANIZER_DRY_RUN": "organizer.execution.dry_run",
     "ORGANIZER_MAX_UPLOAD_BYTES": "max_upload_bytes",
     "ORGANIZER_MCP_ALLOWED_HOSTS": "mcp_allowed_hosts",

@@ -23,6 +23,7 @@ import math
 import re
 import stat
 import threading
+import unicodedata
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -39,7 +40,7 @@ except ImportError:  # pragma: no cover - not POSIX: the import lock is then per
     fcntl = None  # type: ignore[assignment]
 
 from ..discovery.hashing import ROLE_WEIGHTS, content_hash
-from ..discovery.snapshots import SnapshotRow, create_snapshot
+from ..discovery.snapshots import SnapshotRow, create_snapshot, snapshot_rows
 from ..models import ParsedConversation, ParsedExport, ParsedMessage, ParsedProject, SharingStatus
 from ..storage.db import Database, dumps, loads, new_id, utcnow
 from ..storage.repo import upsert_project
@@ -118,6 +119,10 @@ class ImportStats(TypedDict, total=False):
     messages_imported: int
     conversations_stale: int
     missing_protected: int
+    conversations_carried: int
+    conversations_unobserved: int
+    listed_not_imported: int
+    projects_updated: int
     content: dict[str, Any]
 
 
@@ -1089,15 +1094,21 @@ def parse_export(path: Path, *, limits: ImportLimits = DEFAULT_LIMITS) -> Parsed
 
 _TRACKED = ("title", "content_hash", "current_project_id", "membership_known", "is_archived")
 
+# Sources whose membership statements are remote evidence. `user` (typed locally) and `applied` (our own write)
+# never are: they must not verify a plan item or be repeated into a snapshot as if the source had said them.
+REMOTE_MEMBERSHIP_SOURCES = frozenset({"export", "provider"})
+PROVIDER_SOURCE_NAME = "ChatGPT live sync"
 
-def _upsert_conversation(c: Any, conv: ParsedConversation, chash: str, now: str) -> tuple[str, bool, dict[str, Any]]:
+
+def _upsert_conversation(c: Any, conv: ParsedConversation, chash: str, now: str,
+                         source: str = "export") -> tuple[str, bool, dict[str, Any]]:
     """Insert or update one conversation and its messages. Returns (status, membership_changed, old)."""
     row = c.execute(
         "SELECT title, content_hash, current_project_id, membership_known, membership_source, is_archived, "
         "branch_count, active_leaf_id, metadata FROM conversations WHERE id = ?", (conv.id,)
     ).fetchone()
     if conv.membership_known:
-        project, known, source = conv.project_id, 1, "export"
+        project, known = conv.project_id, 1
     elif row is not None:  # source silent: keep what we knew (user-provided / applied)
         project, known, source = row["current_project_id"], row["membership_known"], row["membership_source"]
     else:
@@ -1298,17 +1309,21 @@ def _is_stale(conv: ParsedConversation, stored: Any) -> bool:
 
 
 class _ImportRun:
-    """State of one `_run_import`: what was seen, counted and must go into the snapshot."""
+    """State of one import (export or provider): what was seen, counted and must go into the snapshot."""
 
-    def __init__(self, db: Database, now: str):
+    def __init__(self, db: Database, now: str, *, source: str = "export"):
         self.db = db
         self.now = now
+        self.source = source
         self.counts: Counter[str] = Counter()
         self.status_by_id: dict[str, str] = {}
         self.snap_rows: dict[str, SnapshotRow] = {}
         self.projects_seen: set[str] = set()
         self.membership_events: list[dict[str, Any]] = []
         self.export_newest: float | None = None
+        # Provider runs: rows of the snapshot before this run, i.e. the last membership the source stated.
+        self.prev_rows: dict[str, SnapshotRow] = {}
+        self.observed_at = now  # provider runs: when the source was read (stored with provider names)
 
     def write_batch(self, batch: list[ParsedConversation]) -> None:
         if not batch:
@@ -1318,7 +1333,30 @@ class _ImportRun:
                 self._write_one(c, conv)
         batch.clear()
 
-    def _write_one(self, c: Any, conv: ParsedConversation) -> None:
+    def _ensure_project(self, c: Any, project_id: str) -> None:
+        if project_id in self.projects_seen:
+            return
+        self.projects_seen.add(project_id)
+        exists = c.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        upsert_project(self.db, project_id, None, source=self.source)
+        if exists is None:
+            self.counts["projects_new"] += 1
+
+    def _repeat_stored(self, cid: str, stored: Any) -> SnapshotRow:
+        """A snapshot row that repeats earlier evidence without claiming this run observed it.
+
+        Membership comes from the previous snapshot (provider runs) or from the stored row when a remote source
+        stated it, never from a local override (`user`, `applied`).
+        """
+        prev = self.prev_rows.get(cid) if self.source == "provider" else None
+        if prev is not None:
+            return SnapshotRow(cid, stored["content_hash"], prev.project_id, prev.membership_known,
+                               stored["updated_at"], False)
+        known = bool(stored["membership_known"]) and stored["membership_source"] in REMOTE_MEMBERSHIP_SOURCES
+        return SnapshotRow(cid, stored["content_hash"], stored["current_project_id"] if known else None, known,
+                           stored["updated_at"], False)
+
+    def _write_one(self, c: Any, conv: ParsedConversation, *, observed: bool = True) -> None:
         ts = _epoch(conv.updated_at)
         if ts is not None and (self.export_newest is None or ts > self.export_newest):
             self.export_newest = ts
@@ -1326,30 +1364,174 @@ class _ImportRun:
                            "membership_source FROM conversations WHERE id = ?", (conv.id,)).fetchone()
         if _is_stale(conv, stored):
             # An older copy than the one stored: keep the stored row (content, membership, missing flag, times).
-            # The snapshot repeats the stored state (membership only when the source itself stated it), so the
-            # newest snapshot never shows a rolled-back membership to verification or the provider.
+            # The snapshot repeats the stored state, unobserved, so the newest snapshot never shows a rolled-back
+            # membership, and a stale copy never verifies a plan item.
             self.status_by_id[conv.id] = "stale"
-            known = bool(stored["membership_known"]) and stored["membership_source"] == "export"
-            self.snap_rows[conv.id] = SnapshotRow(conv.id, stored["content_hash"],
-                                                  stored["current_project_id"] if known else None, known,
-                                                  stored["updated_at"])
+            self.snap_rows[conv.id] = self._repeat_stored(conv.id, stored)
             return
-        if conv.project_id and conv.project_id not in self.projects_seen:
-            self.projects_seen.add(conv.project_id)
-            exists = c.execute("SELECT 1 FROM projects WHERE id = ?", (conv.project_id,)).fetchone()
-            upsert_project(self.db, conv.project_id, None, source="export")
-            if exists is None:
-                self.counts["projects_new"] += 1
+        if conv.project_id:
+            self._ensure_project(c, conv.project_id)
         chash = active_hash(conv)
-        status, membership_changed, old = _upsert_conversation(c, conv, chash, self.now)
+        status, membership_changed, old = _upsert_conversation(c, conv, chash, self.now, self.source)
         self.status_by_id[conv.id] = status
         if membership_changed and status != "new":
             self.counts["membership_changed"] += 1
             self.membership_events.append({"conversation_id": conv.id, "from": old.get("current_project_id"),
                                            "to": conv.project_id})
         self.counts["messages_imported"] += len(conv.messages) if status != "unchanged" else 0
-        self.snap_rows[conv.id] = SnapshotRow(conv.id, chash, conv.project_id if conv.membership_known else None,
-                                              conv.membership_known, conv.updated_at)
+        if conv.membership_known:
+            row = SnapshotRow(conv.id, chash, conv.project_id, True, conv.updated_at, observed)
+        elif self.source == "provider" and stored is not None:
+            row = self._repeat_stored(conv.id, stored)._replace(content_hash=chash, update_time=conv.updated_at)
+        else:
+            row = SnapshotRow(conv.id, chash, None, False, conv.updated_at, observed)
+        self.snap_rows[conv.id] = row
+
+    def observe_listed(self, c: Any, cid: str, membership: tuple[bool, str | None], *, observed: bool,
+                       archived: bool | None) -> bool:
+        """A conversation listed in this run whose body was not refetched (unchanged). False when unknown here.
+
+        It counts as seen (`last_seen_at`, missing flag cleared) without rewriting its messages. A fresh membership
+        statement is applied (a move alone is a change); without one the stored remote membership is repeated.
+        """
+        row = c.execute("SELECT content_hash, current_project_id, membership_known, membership_source, updated_at, "
+                        "is_archived FROM conversations WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            return False
+        sets: dict[str, Any] = {"last_seen_at": self.now, "missing_in_source": 0}
+        status = "unchanged"
+        known, project = membership
+        if known:
+            if project:
+                self._ensure_project(c, project)
+            sets.update(current_project_id=project, membership_known=1, membership_source=self.source)
+            if (row["current_project_id"], row["membership_known"]) != (project, 1):
+                status = "changed"
+                self.counts["membership_changed"] += 1
+                self.membership_events.append({"conversation_id": cid, "from": row["current_project_id"],
+                                               "to": project})
+            snap = SnapshotRow(cid, row["content_hash"], project, True, row["updated_at"], observed)
+        else:
+            snap = self._repeat_stored(cid, row)
+        if archived is not None and row["is_archived"] != int(archived):
+            sets["is_archived"] = int(archived)
+            status = "changed"
+        c.execute(f"UPDATE conversations SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",  # noqa: S608
+                  (*sets.values(), cid))
+        self.status_by_id[cid] = status
+        self.snap_rows[cid] = snap
+        return True
+
+    def carry_unseen(self, c: Any) -> None:
+        """Partial provider snapshot: repeat every present conversation this run did not observe."""
+        for r in c.execute("SELECT id, content_hash, current_project_id, membership_known, membership_source, "
+                           "updated_at FROM conversations WHERE missing_in_source = 0").fetchall():
+            if r["id"] in self.status_by_id:
+                continue
+            self.snap_rows[r["id"]] = self._repeat_stored(r["id"], r)
+            self.counts["conversations_carried"] += 1
+
+
+def _finalize_import(
+    c: Any, run: _ImportRun, import_id: str, *, label: str, complete: bool, assume_complete: bool | None,
+    previously_present: int, warnings: list[str], missing_fields: dict[str, int], extra_stats: dict[str, Any],
+    content_stats: dict[str, Any], sync_state: tuple[str, str | None, dict[str, Any]] | None, actor: str,
+    audit_details: dict[str, Any], carry_unseen: bool,
+) -> tuple[str, ImportStats, list[str]]:
+    """Shared last step of every import (caller holds the import lock and the open transaction `c`).
+
+    Shrink heuristic, absent / protected conversations, missing-marking (complete sources only), carry-forward
+    (partial provider runs), the snapshot, the `imports` row, `sync_state` and the audit trail.
+    Returns (snapshot id, stats, warnings).
+    """
+    db = run.db
+    status_by_id = run.status_by_id
+    stale = sum(1 for v in status_by_id.values() if v == "stale")
+    if complete and previously_present >= 20 and len(status_by_id) < 0.5 * previously_present:
+        complete = False
+        warnings.append(f"{label} has {len(status_by_id)} conversations but {previously_present} were present "
+                        "before; treating it as partial")
+    if assume_complete is not None:
+        complete = assume_complete
+
+    absent: list[str] = []
+    protected: list[str] = []
+    for r in c.execute("SELECT id, updated_at, created_at FROM conversations WHERE missing_in_source = 0").fetchall():
+        if r["id"] in status_by_id:
+            continue
+        absent.append(r["id"])
+        newest = max((t for t in (_epoch(r["updated_at"]), _epoch(r["created_at"])) if t is not None), default=None)
+        if run.export_newest is not None and newest is not None and newest > run.export_newest:
+            protected.append(r["id"])  # it existed after this export was taken: absence proves nothing
+    if assume_complete is True:
+        protected = []  # the caller vouches that this is the whole, current export
+    elif stale or protected:
+        warnings.append(
+            f"this {label} is older than data already imported ({stale} conversation(s) have a newer stored "
+            f"copy, kept as is; {len(protected)} absent conversation(s) were updated after the {label}'s "
+            "newest conversation, not marked missing)")
+        complete = False
+    to_mark = absent if complete else []
+    if to_mark:
+        c.executemany("UPDATE conversations SET missing_in_source = 1 WHERE id = ?", [(a,) for a in to_mark])
+    elif absent and not complete:
+        if carry_unseen:
+            warnings.append(f"{len(absent)} known conversation(s) not observed in this {label}; carried forward "
+                            "unchanged, not marked missing (coverage is not verified)")
+        else:
+            warnings.append(f"{len(absent)} known conversation(s) absent from this {label}; not marked "
+                            f"missing because the {label} may be partial")
+    if carry_unseen and not complete:
+        run.carry_unseen(c)
+
+    snapshot_id = create_snapshot(db, import_id, source=run.source, is_complete=complete,
+                                  rows=list(run.snap_rows.values()))
+    by_status = Counter(status_by_id.values())
+    stats: ImportStats = {
+        "conversations_new": by_status["new"],
+        "conversations_changed": by_status["changed"],
+        "conversations_unchanged": by_status["unchanged"],
+        "conversations_stale": stale,
+        # Partial provider runs carry absent rows forward: only what was really marked counts as missing there.
+        "conversations_missing": len(to_mark) if carry_unseen else len(absent),
+        "missing_protected": len(protected),
+        "projects_new": run.counts["projects_new"],
+        "projects_total": len(run.projects_seen),
+        "conversations_in_export": len(status_by_id),
+        "membership_changed": run.counts["membership_changed"],
+        "missing_marked": bool(to_mark),
+        "export_complete": complete,
+        **extra_stats,  # type: ignore[typeddict-item]
+        "messages_imported": run.counts["messages_imported"],
+        "content": content_stats,
+    }
+    if carry_unseen:
+        stats["conversations_carried"] = run.counts["conversations_carried"]
+        stats["conversations_unobserved"] = len(absent)
+    warnings = list(dict.fromkeys(warnings))
+    c.execute(
+        "UPDATE imports SET status = 'succeeded', snapshot_id = ?, stats = ?, missing_fields = ?, error = NULL "
+        "WHERE id = ?",
+        (snapshot_id, dumps(stats), dumps(missing_fields), import_id),
+    )
+    if sync_state is not None:
+        state_id, cursor, details = sync_state
+        c.execute(
+            "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, cursor = excluded.cursor, "
+            "status = excluded.status, details = excluded.details",
+            (state_id, run.now, cursor, "complete" if complete else "partial",
+             dumps({"snapshot_id": snapshot_id, **details})),
+        )
+    for ev in run.membership_events:
+        db.audit(actor, "conversation.membership_changed_in_source", "conversation", ev["conversation_id"],
+                 {"from": ev["from"], "to": ev["to"], "import_id": import_id})
+    db.audit(actor, "import.completed", "import", import_id, {
+        **audit_details, "snapshot_id": snapshot_id,
+        "stats": {k: v for k, v in stats.items() if k != "content"}, "missing_fields": missing_fields,
+        "warnings": len(warnings),
+    })
+    return snapshot_id, stats, warnings
 
 
 def _run_import(
@@ -1369,90 +1551,224 @@ def _run_import(
                 run.write_batch(batch)
                 batch_messages = 0
         run.write_batch(batch)
-        status_by_id = run.status_by_id
-        stale = sum(1 for v in status_by_id.values() if v == "stale")
-
         with db.tx() as c:
-            # completeness: structural checks from the reader, then a shrink heuristic
-            complete = reader.complete
-            if complete and previously_present >= 20 and len(status_by_id) < 0.5 * previously_present:
-                complete = False
-                reader.warnings.append(
-                    f"export has {len(status_by_id)} conversations but {previously_present} were present before; "
-                    "treating it as partial")
-            if assume_complete is not None:
-                complete = assume_complete
-
-            absent: list[str] = []
-            protected: list[str] = []
-            for r in c.execute("SELECT id, updated_at, created_at FROM conversations "
-                               "WHERE missing_in_source = 0").fetchall():
-                if r["id"] in status_by_id:
-                    continue
-                absent.append(r["id"])
-                newest = max((t for t in (_epoch(r["updated_at"]), _epoch(r["created_at"])) if t is not None),
-                             default=None)
-                if run.export_newest is not None and newest is not None and newest > run.export_newest:
-                    protected.append(r["id"])  # it existed after this export was taken: absence proves nothing
-            if assume_complete is True:
-                protected = []  # the caller vouches that this is the whole, current export
-            elif stale or protected:
-                reader.warnings.append(
-                    f"this export is older than data already imported ({stale} conversation(s) have a newer stored "
-                    f"copy, kept as is; {len(protected)} absent conversation(s) were updated after the export's "
-                    "newest conversation, not marked missing)")
-                complete = False
-            to_mark = absent if complete else []
-            if to_mark:
-                c.executemany("UPDATE conversations SET missing_in_source = 1 WHERE id = ?", [(a,) for a in to_mark])
-            elif absent and not complete:
-                reader.warnings.append(f"{len(absent)} known conversation(s) absent from this export; not marked "
-                                       "missing because the export may be partial")
-
-            snapshot_id = create_snapshot(db, import_id, source="export", is_complete=complete,
-                                          rows=list(run.snap_rows.values()))
-            by_status = Counter(status_by_id.values())
-            stats: ImportStats = {
-                "conversations_new": by_status["new"],
-                "conversations_changed": by_status["changed"],
-                "conversations_unchanged": by_status["unchanged"],
-                "conversations_stale": stale,
-                "conversations_missing": len(absent),
-                "missing_protected": len(protected),
-                "projects_new": run.counts["projects_new"],
-                "projects_total": len(run.projects_seen),
-                "conversations_in_export": len(status_by_id),
-                "membership_changed": run.counts["membership_changed"],
-                "missing_marked": bool(to_mark),
-                "export_complete": complete,
-                "duplicates": reader.duplicates,
-                "messages_imported": run.counts["messages_imported"],
-                "content": reader.stats.as_dict(),
-            }
             missing_fields = reader.missing_fields
-            warnings = list(dict.fromkeys(reader.warnings))
-            c.execute(
-                "UPDATE imports SET status = 'succeeded', snapshot_id = ?, stats = ?, missing_fields = ?, error = NULL "
-                "WHERE id = ?",
-                (snapshot_id, dumps(stats), dumps(missing_fields), import_id),
-            )
-            c.execute(
-                "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES ('export', ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, cursor = excluded.cursor, "
-                "status = excluded.status, details = excluded.details",
-                (run.now, import_id, "complete" if complete else "partial",
-                 dumps({"snapshot_id": snapshot_id, "source_sha256": sha, "files": len(reader.files_seen)})),
-            )
-            for ev in run.membership_events:
-                db.audit(actor, "conversation.membership_changed_in_source", "conversation", ev["conversation_id"],
-                         {"from": ev["from"], "to": ev["to"], "import_id": import_id})
-            db.audit(actor, "import.completed", "import", import_id, {
-                "source_name": source_name, "source_sha256": sha, "snapshot_id": snapshot_id,
-                "stats": {k: v for k, v in stats.items() if k != "content"}, "missing_fields": missing_fields,
-                "warnings": len(warnings),
-            })
+            snapshot_id, stats, warnings = _finalize_import(
+                c, run, import_id, label="export", complete=reader.complete, assume_complete=assume_complete,
+                previously_present=previously_present, warnings=reader.warnings, missing_fields=missing_fields,
+                extra_stats={"duplicates": reader.duplicates}, content_stats=reader.stats.as_dict(),
+                sync_state=("export", import_id, {"source_sha256": sha, "files": len(reader.files_seen)}),
+                actor=actor, audit_details={"source_name": source_name, "source_sha256": sha}, carry_unseen=False)
     return {"import_id": import_id, "snapshot_id": snapshot_id, "stats": stats, "warnings": warnings,
             "missing_fields": missing_fields}
+
+
+# --------------------------------------------------------------------------- provider (live sync) import
+
+
+class StaleBaseline(ImportBusy):
+    """Another import published a snapshot while a live sync was fetching: its baseline is stale."""
+
+
+@dataclass(frozen=True)
+class ProviderProject:
+    """A project as a provider listing stated it. `None` = not stated (never "clear this value")."""
+
+    id: str
+    name: str | None = None
+    instructions: str | None = None
+
+
+@dataclass
+class ProviderBatch:
+    """Validated observations of one live sync run, ready for `import_conversations`.
+
+    - `details`: full conversation objects (id and mapping already validated by the reader).
+    - `seen`: every conversation id listed in this run (details included).
+    - `membership`: fresh membership statements (`None` = in no project); absent = the run has no fresh fact.
+    - `unverifiable`: observed conversations whose membership evidence conflicted: their snapshot rows are not
+      `observed`, so they can never verify a plan item.
+    - `archived`: `is_archived` from listings; `live_meta`: per fetched detail, stored as `metadata.live`.
+    """
+
+    run_id: str
+    details: list[dict[str, Any]] = field(default_factory=list)
+    seen: set[str] = field(default_factory=set)
+    membership: dict[str, str | None] = field(default_factory=dict)
+    unverifiable: set[str] = field(default_factory=set)
+    archived: dict[str, bool] = field(default_factory=dict)
+    live_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    projects: list[ProviderProject] = field(default_factory=list)
+    complete: bool = False
+    warnings: list[str] = field(default_factory=list)
+    observed_at: str | None = None  # when the run started reading (the age of its provider names)
+
+
+def import_conversations(db: Database, batch: ProviderBatch, *, actor: str,
+                         expected_snapshot_id: str | None) -> ImportResult:
+    """Import one provider batch atomically and take a provider snapshot (`source = 'provider'`).
+
+    `expected_snapshot_id` is the newest snapshot when the run started fetching: if another import published a
+    snapshot since, `StaleBaseline` is raised and nothing is written. The import row carries the synthetic
+    `source_sha256 = live:<run id>`. A partial batch (`complete=False`, always in v1) never marks anything
+    missing: unobserved conversations are carried into the snapshot unchanged, so membership never shrinks.
+    """
+    with import_lock(db):
+        recover_interrupted_imports(db)
+        latest = db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        if latest != expected_snapshot_id:
+            raise StaleBaseline("another import finished while the live sync was fetching; its data is now stale")
+        import_id = new_id("imp")
+        sha = f"live:{batch.run_id}"
+        with db.tx() as c:
+            c.execute("INSERT INTO imports (id, source_name, source_sha256, imported_at, status) VALUES (?,?,?,?,?)",
+                      (import_id, PROVIDER_SOURCE_NAME, sha, utcnow(), "running"))
+        try:
+            return _run_provider_import(db, batch, import_id, sha, actor=actor)
+        except BaseException as e:
+            msg = f"{type(e).__name__}: import failed"
+            with db.tx() as c:
+                c.execute("UPDATE imports SET status = 'failed', error = ? WHERE id = ?", (msg, import_id))
+            db.audit(actor, "import.failed", "import", import_id, {"source_name": PROVIDER_SOURCE_NAME, "error": msg})
+            raise
+
+
+def _run_provider_import(db: Database, batch: ProviderBatch, import_id: str, sha: str, *,
+                         actor: str) -> ImportResult:
+    run = _ImportRun(db, utcnow(), source="provider")
+    run.observed_at = batch.observed_at or run.now
+    latest = db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
+    run.prev_rows = snapshot_rows(db, latest) if latest else {}
+    stats = ParseStats()
+    warnings = list(batch.warnings)
+    with db.tx() as c:
+        previously_present = c.execute("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0").fetchone()[0]
+        for project in batch.projects:
+            _apply_provider_project(c, run, project, actor=actor)
+        for obj in batch.details:
+            conv = parse_conversation(obj, stats=stats)
+            if conv is None:
+                warnings.append("a conversation without a usable id was skipped")
+                continue
+            if conv.id in batch.membership:
+                conv.project_id, conv.membership_known = batch.membership[conv.id], True
+            elif conv.id in batch.unverifiable:
+                conv.project_id, conv.membership_known = None, False  # conflicting evidence: keep what we knew
+            if conv.is_archived is None:
+                hint = batch.archived.get(conv.id)
+                if hint is None:
+                    stored = c.execute("SELECT is_archived FROM conversations WHERE id = ?", (conv.id,)).fetchone()
+                    hint = None if stored is None or stored["is_archived"] is None else bool(stored["is_archived"])
+                conv.is_archived = hint
+            if conv.id in batch.live_meta:
+                conv.metadata["live"] = batch.live_meta[conv.id]
+            run._write_one(c, conv, observed=conv.id not in batch.unverifiable)
+        for cid in sorted(batch.seen - set(run.status_by_id)):
+            fresh = (True, batch.membership[cid]) if cid in batch.membership else (False, None)
+            if not run.observe_listed(c, cid, fresh, observed=cid not in batch.unverifiable,
+                                      archived=batch.archived.get(cid)):
+                run.counts["listed_not_imported"] += 1
+        missing_fields = dict(sorted(stats.missing_fields.items()))
+        snapshot_id, out_stats, warnings = _finalize_import(
+            c, run, import_id, label="live sync run", complete=batch.complete, assume_complete=None,
+            previously_present=previously_present, warnings=warnings, missing_fields=missing_fields,
+            extra_stats={"listed_not_imported": run.counts["listed_not_imported"],
+                         "projects_updated": run.counts["projects_updated"]},
+            content_stats=stats.as_dict(), sync_state=None, actor=actor,
+            audit_details={"source_name": PROVIDER_SOURCE_NAME, "source_sha256": sha}, carry_unseen=True)
+    return {"import_id": import_id, "snapshot_id": snapshot_id, "stats": out_stats, "warnings": warnings,
+            "missing_fields": missing_fields}
+
+
+def alias_key(name: str) -> str:
+    """Comparison key for project names: Unicode-normalised, case-folded, whitespace-collapsed."""
+    return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
+def _clean_project_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = " ".join(value.split())
+    return name if 0 < len(name) <= 200 else None
+
+
+def _name_user_owned(row: Any, meta: dict[str, Any]) -> bool:
+    """A known name is the user's unless it provably came from a provider or a URL slug (legacy: the user's)."""
+    return bool(row["name_known"]) and meta.get("name_source") not in ("provider", "url_slug")
+
+
+def _apply_provider_project(c: Any, run: _ImportRun, project: ProviderProject, *, actor: str) -> None:
+    """Record a provider-stated project name / instructions with user provenance precedence.
+
+    Provider names replace placeholders and URL-slug names and update earlier provider names (the old provider
+    name is kept as an alias). A name the user supplied always wins locally; a distinct provider spelling is kept
+    as an alias (not when it differs only by Unicode normalisation, case or whitespace). Provider instructions
+    fill or refresh provider-owned instructions and never overwrite the user's; an omitted field never clears.
+    Sharing stays as it is. Projects are matched by id only and never deactivated.
+    """
+    db, now = run.db, run.now
+    name = _clean_project_name(project.name)
+    instructions = project.instructions if isinstance(project.instructions, str) and project.instructions.strip() \
+        else None
+    run.projects_seen.add(project.id)
+    row = c.execute("SELECT * FROM projects WHERE id = ?", (project.id,)).fetchone()
+    if row is None:
+        upsert_project(db, project.id, name, instructions=instructions, source="provider")
+        meta = {"name_source": "provider" if name else None, "provider_name": name,
+                "name_updated_at": now if name else None,
+                "provider_name_observed_at": run.observed_at if name else None,
+                "instructions_source": "provider" if instructions is not None else None}
+        c.execute("UPDATE projects SET metadata = ? WHERE id = ?",
+                  (dumps({k: v for k, v in meta.items() if v is not None}), project.id))
+        run.counts["projects_new"] += 1
+        db.audit(actor, "project.provider_metadata", "project", project.id,
+                 {"created": True, "name": name, "instructions_set": instructions is not None})
+        return
+    meta = loads(row["metadata"], {}) or {}
+    before = dict(meta)
+    changed: list[str] = []
+    details: dict[str, Any] = {}
+    c.execute("UPDATE projects SET last_seen_at = ?, last_synced_at = ? WHERE id = ?", (now, now, project.id))
+    if name:
+        meta["provider_name"] = name
+        meta["provider_name_observed_at"] = run.observed_at
+        if _name_user_owned(row, meta):
+            taken = {alias_key(row["current_name"])} | {
+                alias_key(a["alias"]) for a in c.execute("SELECT alias FROM project_aliases WHERE project_id = ?",
+                                                         (project.id,)).fetchall()}
+            if alias_key(name) not in taken:
+                c.execute("INSERT OR IGNORE INTO project_aliases (project_id, alias, source, created_at) "
+                          "VALUES (?,?,?,?)", (project.id, name, "provider", now))
+                changed.append("alias")
+                details["alias"] = name
+        elif not row["name_known"]:
+            c.execute("UPDATE projects SET original_name = ?, current_name = ?, name_known = 1 WHERE id = ?",
+                      (name, name, project.id))
+            meta.update(name_source="provider", name_updated_at=now)
+            changed.append("name")
+            details.update(previous_name=None, name=name)
+        elif name != row["current_name"]:
+            if meta.get("name_source") == "provider" and alias_key(row["current_name"]) != alias_key(name):
+                c.execute("INSERT OR IGNORE INTO project_aliases (project_id, alias, source, created_at) "
+                          "VALUES (?,?,?,?)", (project.id, row["current_name"], "previous_name", now))
+            c.execute("UPDATE projects SET current_name = ? WHERE id = ?", (name, project.id))
+            meta.update(name_source="provider", name_updated_at=now)
+            changed.append("name")
+            details.update(previous_name=row["current_name"], name=name)
+        elif meta.get("name_source") == "url_slug":
+            meta["name_source"] = "provider"
+    if instructions is not None:
+        user_owned = row["instructions"] is not None and meta.get("instructions_source") != "provider"
+        if not user_owned:
+            if instructions != row["instructions"]:
+                c.execute("UPDATE projects SET instructions = ? WHERE id = ?", (instructions, project.id))
+                changed.append("instructions")
+            meta["instructions_source"] = "provider"
+    if meta != before:
+        c.execute("UPDATE projects SET metadata = ? WHERE id = ?", (dumps(meta), project.id))
+    if changed:
+        run.counts["projects_updated"] += 1
+        db.audit(actor, "project.provider_metadata", "project", project.id, {"fields": changed, **details})
 
 
 # --------------------------------------------------------------------------- user-provided project metadata
@@ -1571,7 +1887,8 @@ def apply_project_metadata(db: Database, entries: list[dict[str, Any]], *, actor
             if row is None:
                 upsert_project(db, e.id, e.name, instructions=e.instructions,
                                sharing_status=e.sharing_status or "unknown", source="user")
-                meta = {"name_source": e.name_source, "url_slug": e.slug, "name_updated_at": now if e.name else None}
+                meta = {"name_source": e.name_source, "url_slug": e.slug, "name_updated_at": now if e.name else None,
+                        "instructions_source": "user" if e.instructions is not None else None}
                 c.execute("UPDATE projects SET metadata = ? WHERE id = ?",
                           (dumps({k: v for k, v in meta.items() if v is not None}), e.id))
                 out["created"] += 1
@@ -1601,12 +1918,17 @@ def apply_project_metadata(db: Database, entries: list[dict[str, Any]], *, actor
                                     "name": e.name, "name_source": e.name_source})
             elif e.name and e.name == row["current_name"] and not row["name_known"]:
                 c.execute("UPDATE projects SET name_known = 1 WHERE id = ?", (e.id,))
+                meta["name_source"] = e.name_source
                 changed.append("name")
+            elif e.name and e.name == row["current_name"] and e.name_source == "user":
+                meta["name_source"] = "user"  # an explicit same-value edit still makes the name the user's
             if e.slug and meta.get("url_slug") != e.slug:
                 meta["url_slug"] = e.slug
-            if e.instructions is not None and e.instructions != row["instructions"]:
-                c.execute("UPDATE projects SET instructions = ? WHERE id = ?", (e.instructions, e.id))
-                changed.append("instructions")
+            if e.instructions is not None:
+                meta["instructions_source"] = "user"
+                if e.instructions != row["instructions"]:
+                    c.execute("UPDATE projects SET instructions = ? WHERE id = ?", (e.instructions, e.id))
+                    changed.append("instructions")
             if e.sharing_status is not None and e.sharing_status != row["sharing_status"]:
                 c.execute("UPDATE projects SET sharing_status = ? WHERE id = ?", (e.sharing_status, e.id))
                 changed.append("sharing_status")

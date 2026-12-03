@@ -20,12 +20,21 @@ services:
       LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      # Read-only ChatGPT live sync (GET only, never writes). Off by default; only this non-secret flag (and the
+      # auth mode) may go in the Portainer Env. Credentials are files in the read-only secrets mount below, read at
+      # the start of every run (rotation needs no redeploy); provision only the file(s) the chosen mode needs.
+      ORGANIZER_LIVE_SYNC_ENABLED: ${ORGANIZER_LIVE_SYNC_ENABLED:-false}
+      ORGANIZER_LIVE_SYNC_AUTH_MODE: ${ORGANIZER_LIVE_SYNC_AUTH_MODE:-bearer_only}
+      ORGANIZER_CHATGPT_ACCESS_TOKEN_FILE: /run/secrets/chatgpt_access_token
+      ORGANIZER_CHATGPT_SESSION_COOKIE_FILE: /run/secrets/chatgpt_session_cookie
       # Automated write path: disabled skeleton, kill switch stays off until the owner decides.
       ORGANIZER_WEB_ADAPTER_ENABLED: "false"
       ORGANIZER_DRY_RUN: "true"
       OMP_NUM_THREADS: "2"
     volumes:
       - /home/pickeld/docker/chatgpt-organizer/data:/data
+      # Outside the backed-up data directory: 0700 dir, 0600 files, owned by uid 1000 (docs/DEPLOY.md).
+      - /home/pickeld/docker/chatgpt-organizer/secrets:/run/secrets:ro
     user: "1000:1000"
     mem_limit: 3g
     cpus: 2.0

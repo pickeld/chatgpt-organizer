@@ -56,6 +56,51 @@ masters are in OpenBao:
 A Portainer stack update replaces the **whole** Env list: always read the stack, change one value and send the
 full list back (or use the UI's "Pull and redeploy").
 
+### ChatGPT live sync secrets (optional, read-only)
+
+The live sync reads chatgpt.com with a ChatGPT **account** credential (not an OpenAI `sk-` key). Those
+credentials never go in the stack Env, Portainer, the compose file or `env_file:` (Portainer evaluates compose on
+srv1, and Env values are visible in its UI, API and `docker inspect`). They are files on **srv3** in a directory
+outside the backed-up data directory, mounted read-only:
+
+| File on srv3 (`/home/pickeld/docker/chatgpt-organizer/secrets/`) | In the container | OpenBao | Needed for |
+|---|---|---|---|
+| `chatgpt_access_token` | `/run/secrets/chatgpt_access_token` (`ORGANIZER_CHATGPT_ACCESS_TOKEN_FILE`) | `op://homelab/chatgpt-organizer/chatgpt_access_token` | `bearer_only` |
+| `chatgpt_session_cookie` | `/run/secrets/chatgpt_session_cookie` (`ORGANIZER_CHATGPT_SESSION_COOKIE_FILE`) | `op://homelab/chatgpt-organizer/chatgpt_session_cookie` | `session_context`, or `bearer_only` without a token (the cookie is exchanged for a bearer) |
+
+Provision only the file(s) the chosen mode needs; a missing file just means "not configured". The cookie file
+holds one value of `__Secure-next-auth.session-token`, `name=value`, or the complete split pair
+`name.0=…; name.1=…` (anything else is rejected).
+
+Prepare the directory once, **before** the deploy that adds the mount (otherwise Docker creates it as root):
+
+```bash
+ssh srv3 'install -d -m 700 -o 1000 -g 1000 /home/pickeld/docker/chatgpt-organizer/secrets'
+```
+
+Write or rotate a secret straight from OpenBao, atomically inside the mounted directory, without printing it
+(no restart needed: credentials are re-read at the start of every run):
+
+```bash
+op read op://homelab/chatgpt-organizer/chatgpt_access_token | ssh srv3 'd=/home/pickeld/docker/chatgpt-organizer/secrets; \
+  t=$(mktemp "$d/.tmp.XXXXXX") && cat > "$t" && chown 1000:1000 "$t" && chmod 600 "$t" && mv -f "$t" "$d/chatgpt_access_token"'
+```
+
+(the same for `chatgpt_session_cookie`). To revoke, delete the file. A different ChatGPT account needs its own
+data directory: rotating a token is not an account switch.
+
+Non-secret settings, defaults in compose: `ORGANIZER_LIVE_SYNC_ENABLED` (`false`) and
+`ORGANIZER_LIVE_SYNC_AUTH_MODE` (`bearer_only`); only these may be added to the Portainer Env (send the full Env
+list back). `ORGANIZER_LIVE_SYNC_PAGE_SIZE`, `_MIN_INTERVAL_SECONDS`, `_MAX_REQUESTS_PER_RUN` and
+`_INCLUDE_ARCHIVED` keep their defaults unless tuned after the first probe. The write kill switch
+(`ORGANIZER_WEB_ADAPTER_ENABLED: "false"`) and dry-run stay as they are.
+
+Rollout, each step with the owner's approval: deploy with live sync disabled; provision the secret; run the
+connection check from srv3 (`ssh srv3 docker exec chatgpt-organizer organizer chatgpt-probe --auth-mode
+bearer_only`, or **Check connection** on the Import page) and compare modes; then enable only the verified and
+permitted mode. If the host is blocked (`blocked_cloudflare`) or the endpoints change (`upstream_changed`),
+leave it disabled and keep importing exports.
+
 ## One-time setup (done 2026-12-02: Portainer stack id 590 on endpoint 5)
 
 1. `ssh srv3 mkdir -p /home/pickeld/docker/chatgpt-organizer/data` (owned by uid 1000).
@@ -88,5 +133,11 @@ full list back (or use the UI's "Pull and redeploy").
 - CLI inside the container: `ssh srv3 docker exec chatgpt-organizer organizer audit`.
 - New export: upload it in the UI (Import), or copy the zip to `/home/pickeld/docker/chatgpt-organizer/data/inbox/`
   and the scheduled sync imports it.
+- Live sync (when enabled): the hourly sync runs it after the inbox; `organizer status` shows the last run,
+  a cooldown and whether scheduled runs are paused (after `token_expired`, `blocked_cloudflare`,
+  `permission_denied`, `upstream_changed` or a listing-level `credential_echo`). Fix the cause (for example rotate
+  the secret), then run **Sync now** or `organizer sync` once to resume. `organizer sync` exits 3 when its live
+  step failed. A partial run with `credential_echo` means a chat or project contains the configured credential:
+  it was skipped and not stored; remove it from that chat (and rotate the credential).
 - Rollback of a bad image: re-tag `:deploy` to an older `:sha-<SHA>` (`docker buildx imagetools create`) and
   "Pull and redeploy" in Portainer.

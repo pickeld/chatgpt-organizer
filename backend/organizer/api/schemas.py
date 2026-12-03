@@ -88,6 +88,68 @@ class LastImport(Out):
     status: str
 
 
+AuthMode = Literal["bearer_only", "session_context"]
+LiveSyncOperation = Literal["list_conversations", "get_conversation", "list_projects", "list_project_conversations",
+                            "list_archived_conversations", "session_exchange"]
+LiveSyncIssueCode = Literal["token_expired", "blocked_cloudflare", "permission_denied", "rate_limited",
+                            "transport_error", "upstream_error", "upstream_changed", "coverage_unverified",
+                            "budget_exhausted", "busy", "import_failed", "pipeline_failed", "not_configured",
+                            "credential_echo"]
+
+
+class LiveSyncIssue(Out):
+    code: LiveSyncIssueCode
+    operation: LiveSyncOperation | None
+    http_status: int | None
+
+
+class RunSummary(Out):
+    started_at: str
+    finished_at: str
+    status: Literal["succeeded", "partial", "failed", "busy"]
+    inventory_complete: bool
+    requests: int
+    conversations_seen: int
+    details_fetched: int
+    projects_seen: int
+    import_id: str | None
+    snapshot_id: str | None
+    issue: LiveSyncIssue | None
+
+
+class ProbeRow(Out):
+    operation: LiveSyncOperation
+    ok: bool | None
+    http_status: int | None
+    auth_mode_used: Literal["bearer_only", "session_context", "cookie_exchange"] | None
+    schema_ok: bool | None
+    reason: str | None
+
+
+class ProbeReport(Out):
+    checked_at: str
+    auth_mode: AuthMode
+    rows: list[ProbeRow]
+
+
+class LiveSyncStatus(Out):
+    enabled: bool
+    configured: bool
+    auth_mode: AuthMode
+    probe_modes: list[AuthMode]
+    last_run: RunSummary | None
+    retry_at: str | None
+    last_probe: dict[AuthMode, ProbeReport | None]
+
+
+class ChatGPTSyncIn(In):
+    pass
+
+
+class ChatGPTProbeIn(In):
+    auth_mode: AuthMode
+
+
 class StatusOut(Out):
     version: str
     mode: Literal["dry_run", "live"]
@@ -97,6 +159,7 @@ class StatusOut(Out):
     write_adapter: WriteAdapterStatus
     scheduler: SchedulerStatus
     last_import: LastImport | None
+    live_sync: LiveSyncStatus
 
 
 class HistogramBin(Out):

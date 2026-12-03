@@ -6,14 +6,17 @@ export class ApiError extends Error {
   /** Extra reasons (e.g. 409 from apply/rollback: `{detail, reasons: []}`). */
   readonly reasons: string[];
   readonly body: unknown;
+  /** Raw `Retry-After` header (delta seconds or an HTTP-date), when the response had one. */
+  readonly retryAfter: string | null;
 
-  constructor(status: number, detail: string, options: { reasons?: string[]; body?: unknown } = {}) {
+  constructor(status: number, detail: string, options: { reasons?: string[]; body?: unknown; retryAfter?: string | null } = {}) {
     super(detail || `HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
     this.reasons = options.reasons ?? [];
     this.body = options.body;
+    this.retryAfter = options.retryAfter ?? null;
   }
 
   get isUnauthorized(): boolean {
@@ -31,6 +34,19 @@ export class ApiError extends Error {
 
 export function isApiError(e: unknown): e is ApiError {
   return e instanceof ApiError;
+}
+
+/** A `Retry-After` value (delta seconds or an HTTP-date) as an ISO timestamp, or null when absent or unreadable. */
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): string | null {
+  const v = value?.trim();
+  if (!v) return null;
+  if (/^\d+$/.test(v)) {
+    const secs = Math.min(Number(v), 7 * 24 * 3600); // cap absurd deltas; Date would throw past its range
+    return Number.isFinite(secs) ? new Date(now + secs * 1000).toISOString() : null;
+  }
+  if (/^[\d.]+$/.test(v)) return null; // "1.5" is neither delta-seconds nor an HTTP-date
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
 /** Human-readable message for any thrown value. */

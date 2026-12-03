@@ -1,5 +1,6 @@
 import type {
   AuditEntry,
+  AuthMode,
   CalibrationResponse,
   ConversationDetailResponse,
   ConversationQuery,
@@ -8,6 +9,7 @@ import type {
   Job,
   JobRef,
   LabelImportResult,
+  LiveSyncStatus,
   MeResponse,
   NameProposal,
   NameRow,
@@ -61,6 +63,11 @@ export interface Api {
   runPipeline(req?: PipelineRunRequest): Promise<JobRef>;
   listJobs(limit?: number): Promise<Job[]>;
   getJob(id: string): Promise<Job>;
+
+  // live sync (read-only ChatGPT reader; 409 when unavailable, 429 with Retry-After during a cooldown)
+  liveSyncStatus(): Promise<LiveSyncStatus>;
+  startLiveSync(): Promise<JobRef>;
+  startLiveSyncProbe(authMode: AuthMode): Promise<JobRef>;
 
   // projects
   listProjects(): Promise<ProjectRow[]>;

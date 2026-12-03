@@ -50,7 +50,8 @@ Responses may carry additional fields (ids, timestamps); clients must ignore key
                     "capabilities": {"read": true, "move_conversation": false, "rename_project": false},
                     "reason": "no authorized write adapter; dry-run manifest only"},
   "scheduler": {"enabled": true, "interval_minutes": 60, "next_run": "...", "last_run": {"at": "...", "status": "..."}},
-  "last_import": {"id": "...", "imported_at": "...", "source_name": "export.zip", "status": "succeeded"} // or null
+  "last_import": {"id": "...", "imported_at": "...", "source_name": "export.zip", "status": "succeeded"}, // or null
+  "live_sync": { /* LiveSyncStatus, see "ChatGPT live sync" below */ }
 }
 
 // Stats (real counts only)
@@ -80,12 +81,111 @@ Responses may carry additional fields (ids, timestamps); clients must ignore key
 | GET | `/jobs` | `limit` | `[Job]` newest first |
 | GET | `/jobs/{id}` | – | `Job` |
 
-`Job = {id, kind: import|pipeline|sync|evaluate, status: queued|running|succeeded|failed, stage, progress: 0..1, message, created_at, started_at, finished_at, error, result}`
+`Job = {id, kind: import|pipeline|sync|evaluate|chatgpt_sync|chatgpt_probe, status: queued|running|succeeded|failed, stage, progress: 0..1, message, created_at, started_at, finished_at, error, result}`
 
 Jobs run one at a time in submission order (others stay `queued`). Poll `GET /jobs/{id}` until `succeeded` or
 `failed`. Jobs that were queued or running when the server stopped become `failed` (`error` starts with
 `interrupted`). An import job's `result` is `{import: ImportResult, verification, pipeline}`; a pipeline job's is
 `{stages: {<stage>: {count, seconds, ...}}, order, only_changed, llm_mode: "llm"|"heuristic", embedder, seconds}`.
+
+## ChatGPT live sync (read-only)
+
+Optional, **off by default**, GET-only ingestion from chatgpt.com through the same importer as exports. It never
+writes to the account; the write adapter, its kill switch, dry-run mode and plans are unchanged (no plan is
+generated or applied by a sync). Credentials come only from the server's environment / mounted secret files:
+there is no credential form and no MCP trigger. These routes use the normal session and CSRF rules.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/chatgpt/status` | – | `LiveSyncStatus` (local state only; the same object as `GET /status` → `live_sync`) |
+| POST | `/chatgpt/sync` | `{}` | `202 {job_id}` (kind `chatgpt_sync`: live sync, then the incremental pipeline; no inbox scan). `409 {detail}` when disabled or the configured mode has no credential |
+| POST | `/chatgpt/probe` | `{auth_mode: AuthMode}` | `202 {job_id}` (kind `chatgpt_probe`). `409 {detail}` when that mode has no credential. Works while sync is disabled |
+
+Both POSTs answer `429 {detail, retry_at}` with a `Retry-After` header (seconds) while a remembered ChatGPT rate
+limit is cooling down, without contacting ChatGPT. A queued or running `chatgpt_sync` job is reused (same
+`job_id`); a `chatgpt_probe` job is reused only for the same `auth_mode`. Poll `GET /jobs/{id}`: a
+`chatgpt_sync` job's `result` is `{live_sync: RunSummary, import, verification, pipeline}` (in `import.stats` of
+a live run, `conversations_unobserved` counts known chats this run did not see; `conversations_missing` counts
+only chats actually marked missing, always 0 in v1); a `chatgpt_probe` job's is `{probe: ProbeReport}`. Upstream
+problems are part of the result (the job still `succeeded`; a diagnostic probe can have failing rows), never an
+Organizer `401`. A job that fails with an unexpected error has a fixed `error` text (the exception type only).
+Refresh the status when a job ends, successfully or not.
+
+```jsonc
+// AuthMode
+"bearer_only" | "session_context"
+
+// LiveSyncStatus
+{
+  "enabled": false,                 // ORGANIZER_LIVE_SYNC_ENABLED (imports); a probe works while false
+  "configured": true,               // the current auth_mode has provisioned credentials (not proof they work)
+  "auth_mode": "bearer_only",       // AuthMode
+  "probe_modes": ["bearer_only"],   // AuthMode[]: modes that have credentials and can be probed
+  "last_run": null,                 // RunSummary | null: the last attempt
+  "retry_at": null,                 // UTC timestamp | null: cooldown end while active
+  "last_probe": {"bearer_only": null, "session_context": null},  // Record<AuthMode, ProbeReport | null>
+  "paused": false                   // additional: scheduled runs paused after an auth / access / schema failure
+                                    // (or a listing-level credential_echo) until an explicit Sync now (or
+                                    // `organizer sync`)
+}
+
+// RunSummary
+{
+  "started_at": "2026-12-03T10:00:00Z", "finished_at": "2026-12-03T10:04:12Z",
+  "status": "partial",              // succeeded | partial | failed | busy
+  "inventory_complete": false,      // always false until coverage is verified (absence never marks missing)
+  "requests": 212, "conversations_seen": 1840, "details_fetched": 96, "projects_seen": 14,
+  "import_id": "imp_…",             // null when nothing was imported
+  "snapshot_id": "snap_…",          // null when nothing was imported
+  "issue": {"code": "budget_exhausted", "operation": null, "http_status": null}   // or null
+}
+
+// ProbeReport
+{
+  "checked_at": "2026-12-03T10:00:00Z",
+  "auth_mode": "bearer_only",
+  "rows": [   // always these six operations, in this order
+    {"operation": "session_exchange", "ok": null, "http_status": null, "auth_mode_used": null, "schema_ok": null, "reason": "not_used"},
+    {"operation": "list_conversations", "ok": true, "http_status": 200, "auth_mode_used": "bearer_only", "schema_ok": true, "reason": null},
+    {"operation": "list_projects", "ok": false, "http_status": 404, "auth_mode_used": "bearer_only", "schema_ok": null, "reason": "unsupported"},
+    {"operation": "list_project_conversations", "ok": null, "http_status": null, "auth_mode_used": null, "schema_ok": null, "reason": "no_sample"},
+    {"operation": "get_conversation", "ok": true, "http_status": 200, "auth_mode_used": "bearer_only", "schema_ok": true, "reason": null},
+    {"operation": "list_archived_conversations", "ok": null, "http_status": null, "auth_mode_used": null, "schema_ok": null, "reason": "disabled"}
+  ]
+}
+```
+
+- `issue.code` (stable enum): `token_expired` (401 or a login redirect: refresh the configured secret, then
+  retry), `blocked_cloudflare` (a Cloudflare challenge: cannot proceed from this host), `permission_denied`
+  (another 403), `rate_limited` (429: see `retry_at`), `transport_error` (network, TLS, or a request over its
+  total time limit), `upstream_error` (5xx), `upstream_changed` (unexpected response shape: the decoder needs
+  review; with `operation: "session_exchange"` the cookie exchange answered 404 or an unknown shape),
+  `coverage_unverified` (the run imported, but a listing did not reach a proven end, a route is unsupported, the
+  archive filter was ignored, a listed chat or one project's conversation list could not be read (404, 403 or an
+  unexpected shape: skipped and retried last next time), or project evidence conflicted), `budget_exhausted`
+  (the request / time / size budget ran out: a subset was imported), `busy` (another live sync, probe or import),
+  `import_failed`, `pipeline_failed` (the import landed, processing failed), `not_configured`,
+  `credential_echo` (**new**: a chat or project contains the configured ChatGPT credential; it was skipped and
+  not stored, the rest imported (`partial`). The owner should remove it from that chat and rotate the
+  credential. If the echo is in a listing itself rather than one item, the run is `failed` and scheduled runs
+  pause). When several apply, the order is `credential_echo`, `budget_exhausted`, `coverage_unverified`. A 403
+  or an unexpected shape on one chat or one project listing no longer fails the run; five in a row on chats not
+  already skipped before still stop it (`permission_denied` / `upstream_changed`, `operation:
+  "get_conversation"`). `operation` is one of the probe operation keys or `null`; `http_status` is `null` when
+  no HTTP status applies. No upstream text ever appears.
+- `organizer sync` exits `3` when its live sync step ended `failed` (the rest of the sync still ran and the
+  summary is printed), otherwise `0`. `organizer chatgpt-probe` exits `0` when every attempted check passed, `1`
+  when not configured / busy / cooling down / given an invalid mode, `3` when a check failed.
+- `ProbeReport.rows[].ok`: `true` / `false`, or `null` = not attempted (`reason`: `not_used`, `no_sample`,
+  `disabled`, `stopped`, `budget_exhausted`). A failed row's `reason` is an issue code or `unsupported` (404).
+  Any failure of the session exchange (404, a non-JSON answer, no token, 401, 429, …) is reported on the
+  `session_exchange` row and every later row is `stopped`: the probe never repeats the exchange and never
+  reports data rows it could not send.
+  `schema_ok`: `null` = no schema check ran. `auth_mode_used`: `bearer_only`, `session_context`,
+  `cookie_exchange` (the session exchange itself) or `null`. Receipts and CLI output never contain sample ids,
+  emails, titles, instructions, bodies or cursors. One receipt per mode is kept (the latest). A success in
+  `session_context` without a successful `bearer_only` comparison does not prove cookies are required; a
+  successful first page does not prove full inventory coverage.
 
 ## Projects
 

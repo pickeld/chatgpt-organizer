@@ -83,6 +83,16 @@ class Unavailable(ServiceError):
         self.module = module
 
 
+class CoolingDown(ServiceError):
+    """A remembered upstream rate limit is still active: answered locally with 429 and `Retry-After`."""
+
+    status = 429
+
+    def __init__(self, detail: str, retry_after_seconds: int, retry_at: str):
+        super().__init__(detail, retry_at=retry_at)
+        self.headers = {"Retry-After": str(max(1, int(retry_after_seconds)))}
+
+
 class Refused(ServiceError):
     """The executor (or rollback) refused; `reasons` lists every failed condition."""
 
@@ -562,7 +572,22 @@ def get_status(db: Database, settings: Settings, scheduler: dict[str, Any] | Non
         "write_adapter": write_adapter_status(settings),
         "scheduler": scheduler,
         "last_import": last_import(db),
+        "live_sync": live_sync_status(db, settings),
     }
+
+
+def live_sync_status(db: Database, settings: Settings) -> dict[str, Any]:
+    """`LiveSyncStatus` (docs/API.md): local state only, never a credential."""
+    fallback = {"enabled": settings.live_sync.enabled, "configured": False, "auth_mode": settings.live_sync.auth_mode,
+                "probe_modes": [], "last_run": None, "retry_at": None,
+                "last_probe": {"bearer_only": None, "session_context": None}, "paused": False}
+    try:
+        return as_dict(lazy("discovery.chatgpt_sync").live_sync_status(db, settings))
+    except Unavailable:
+        return fallback
+    except Exception:  # noqa: BLE001 - status must always answer
+        log.warning("live sync status failed", extra={"error_type": "live_sync_status"})
+        return fallback
 
 
 def last_job_run(db: Database, kind: str) -> dict[str, Any] | None:
@@ -685,12 +710,17 @@ def update_project(db: Database, project_id: str, update: ProjectUpdate, *, acto
     cur = _require_project(db, project_id)
     changes: dict[str, Any] = {}
     now = utcnow()
+    meta = loads(cur["metadata"], {}) or {}
+    meta_before = dict(meta)
     with db.tx() as c:
         if update.name is not None:
             name = update.name.strip()
             if not name:
                 raise Invalid("name must not be blank")
+            # User provenance, also for an explicit same-value edit: a live sync then never overrides the name.
+            meta["name_source"] = "user"
             if name != cur["current_name"] or not cur["name_known"]:
+                meta["name_updated_at"] = now
                 if cur["name_known"] and name != cur["current_name"]:
                     c.execute("INSERT OR IGNORE INTO project_aliases (project_id, alias, source, created_at) "
                               "VALUES (?,?,?,?)", (project_id, cur["current_name"], "previous_name", now))
@@ -702,10 +732,13 @@ def update_project(db: Database, project_id: str, update: ProjectUpdate, *, acto
                 changes["name"] = {"from": cur["current_name"] if cur["name_known"] else None, "to": name}
         if update.instructions is not None:
             c.execute("UPDATE projects SET instructions = ? WHERE id = ?", (update.instructions, project_id))
+            meta["instructions_source"] = "user"
             changes["instructions"] = "updated"
         if update.sharing_status is not None:
             c.execute("UPDATE projects SET sharing_status = ? WHERE id = ?", (update.sharing_status.value, project_id))
             changes["sharing_status"] = {"from": cur["sharing_status"], "to": update.sharing_status.value}
+        if meta != meta_before:
+            c.execute("UPDATE projects SET metadata = ? WHERE id = ?", (dumps(meta), project_id))
     if changes:
         db.audit(actor, "project.update", "project", project_id, changes)
     if "name" in changes:

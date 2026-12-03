@@ -1,4 +1,4 @@
-import { ApiError, errorMessage, parseErrorBody } from "./errors";
+import { ApiError, errorMessage, parseErrorBody, parseRetryAfter } from "./errors";
 import { buildQuery, createHttpApi, filenameFromDisposition } from "./client";
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -94,6 +94,37 @@ describe("HTTP client", () => {
     expect(await f.blob.text()).toBe("# plan");
   });
 
+  it("calls the live sync routes with the CSRF header and the auth mode", async () => {
+    const { api, calls } = setup((url) => (url.endsWith("/status") ? jsonResponse(200, { enabled: false }) : jsonResponse(202, { job_id: "job-7" })));
+    await api.liveSyncStatus();
+    expect(calls[0]?.url).toBe("/api/chatgpt/status");
+    expect(calls[0]?.init.method).toBe("GET");
+
+    await expect(api.startLiveSync()).resolves.toEqual({ job_id: "job-7" });
+    expect(calls[1]?.url).toBe("/api/chatgpt/sync");
+    expect(calls[1]?.init.method).toBe("POST");
+    expect(JSON.parse(String(calls[1]?.init.body))).toEqual({});
+    expect((calls[1]?.init.headers as Record<string, string>)["X-Requested-With"]).toBe("organizer");
+
+    await api.startLiveSyncProbe("session_context");
+    expect(calls[2]?.url).toBe("/api/chatgpt/probe");
+    expect(JSON.parse(String(calls[2]?.init.body))).toEqual({ auth_mode: "session_context" });
+    expect((calls[2]?.init.headers as Record<string, string>)["X-Requested-With"]).toBe("organizer");
+  });
+
+  it("keeps Retry-After on a cooldown 429 and the detail on a 409", async () => {
+    const { api } = setup((url) =>
+      url.endsWith("/sync")
+        ? jsonResponse(429, { detail: "ChatGPT cooldown" }, { "retry-after": "120" })
+        : jsonResponse(409, { detail: "No ChatGPT credential is provisioned for session_context" }),
+    );
+    const cooldown = (await api.startLiveSync().catch((e: unknown) => e)) as ApiError;
+    expect(cooldown).toMatchObject({ status: 429, detail: "ChatGPT cooldown", retryAfter: "120" });
+    const conflict = (await api.startLiveSyncProbe("session_context").catch((e: unknown) => e)) as ApiError;
+    expect(conflict).toMatchObject({ status: 409, retryAfter: null });
+    expect(errorMessage(conflict)).toMatch(/No ChatGPT credential/);
+  });
+
   it("uploads with XHR progress and parses the job id", async () => {
     const progress: number[] = [];
     const sent: { url?: string; body?: unknown } = {};
@@ -137,6 +168,14 @@ describe("helpers", () => {
   it("parses content-disposition", () => {
     expect(filenameFromDisposition("attachment; filename*=UTF-8''plan%20%D7%90.csv", "x")).toBe("plan א.csv");
     expect(filenameFromDisposition(null, "fallback.json")).toBe("fallback.json");
+  });
+
+  it("parses Retry-After as delta seconds or an HTTP-date", () => {
+    const now = Date.parse("2026-12-03T10:00:00Z");
+    expect(parseRetryAfter("90", now)).toBe("2026-12-03T10:01:30.000Z");
+    expect(parseRetryAfter("Thu, 03 Dec 2026 10:15:00 GMT", now)).toBe("2026-12-03T10:15:00.000Z");
+    expect(parseRetryAfter("soon", now)).toBeNull();
+    expect(parseRetryAfter(null, now)).toBeNull();
   });
 
   it("parses nested error details", () => {

@@ -2,7 +2,7 @@
 import { ApiError } from "./errors";
 import { createMockApi } from "./mock";
 import { PROJECT_IDS } from "./mock-data";
-import { DECISIONS } from "./types";
+import { DECISIONS, PROBE_OPERATIONS, type ProbeReport, type RunSummary } from "./types";
 
 describe("mock API", () => {
   it("computes /stats from its own data (real counts, consistent totals)", async () => {
@@ -83,6 +83,82 @@ describe("mock API", () => {
     await expect(api.stats()).rejects.toMatchObject({ status: 401 });
     await api.login("admin", "pw");
     await expect(api.stats()).resolves.toBeTruthy();
+  });
+
+  describe("live sync", () => {
+    const settle = async (api: ReturnType<typeof createMockApi>, jobId: string) => {
+      await new Promise((r) => setTimeout(r, 60));
+      return api.getJob(jobId);
+    };
+
+    it("refuses sync and probe while off and unconfigured (409), and mirrors the state in /status", async () => {
+      const api = createMockApi({ liveSync: "off" });
+      const live = await api.liveSyncStatus();
+      expect(live).toMatchObject({ enabled: false, configured: false, probe_modes: [], last_run: null, retry_at: null });
+      expect(live.last_probe).toEqual({ bearer_only: null, session_context: null });
+      expect((await api.status()).live_sync).toEqual(live);
+      await expect(api.startLiveSync()).rejects.toMatchObject({ status: 409 });
+      await expect(api.startLiveSyncProbe("bearer_only")).rejects.toMatchObject({ status: 409 });
+    });
+
+    it("probes while sync is off and keeps a sanitized receipt per mode", async () => {
+      const api = createMockApi({ liveSync: "off_configured", jobDurationMs: 40 });
+      await expect(api.startLiveSync()).rejects.toMatchObject({ status: 409 });
+      await expect(api.startLiveSyncProbe("session_context")).rejects.toMatchObject({ status: 409 });
+      const { job_id } = await api.startLiveSyncProbe("bearer_only");
+      expect((await api.getJob(job_id)).kind).toBe("chatgpt_probe");
+      const done = await settle(api, job_id);
+      expect(done.status).toBe("succeeded");
+      const report = (done.result as { probe: ProbeReport }).probe;
+      expect(report.auth_mode).toBe("bearer_only");
+      expect(report.rows.map((r) => r.operation).sort()).toEqual([...PROBE_OPERATIONS].sort());
+      expect(report.rows.find((r) => r.operation === "list_project_conversations")).toMatchObject({ ok: null, reason: "no_sample" });
+      const live = await api.liveSyncStatus();
+      expect(live.last_probe.bearer_only).toEqual(report);
+      expect(live.last_probe.session_context).toBeNull();
+      expect(live.last_run).toBeNull();
+      const receipt = JSON.stringify(live.last_probe);
+      for (const c of (await api.listConversations({ limit: 100 })).items) expect(receipt).not.toContain(c.id);
+    });
+
+    it("imports through a sync job with unverified coverage and records the run", async () => {
+      const api = createMockApi({ liveSync: "never_run", jobDurationMs: 40 });
+      const before = await api.listImports();
+      const { job_id } = await api.startLiveSync();
+      expect(["queued", "running"]).toContain((await api.getJob(job_id)).status);
+      expect(await api.startLiveSync()).toEqual({ job_id }); // deduped while running
+      const done = await settle(api, job_id);
+      expect(done).toMatchObject({ kind: "chatgpt_sync", status: "succeeded", stage: "classify" });
+      const run = (done.result as { live_sync: RunSummary }).live_sync;
+      expect(run).toMatchObject({ status: "partial", inventory_complete: false, issue: { code: "coverage_unverified" } });
+      const imports = await api.listImports();
+      expect(imports).toHaveLength(before.length + 1);
+      expect(imports[0]).toMatchObject({ id: run.import_id, source_name: "ChatGPT live sync", status: "succeeded" });
+      expect((await api.liveSyncStatus()).last_run).toEqual(run);
+    });
+
+    it("fails a sync job on an expired token without importing", async () => {
+      const api = createMockApi({ liveSync: "token_expired", jobDurationMs: 40 });
+      const before = (await api.listImports()).length;
+      const { job_id } = await api.startLiveSync();
+      const done = await settle(api, job_id);
+      expect(done.status).toBe("failed");
+      expect(done.error).toMatch(/token_expired/);
+      const live = await api.liveSyncStatus();
+      expect(live.last_run).toMatchObject({ status: "failed", import_id: null, issue: { code: "token_expired", http_status: 401 } });
+      expect((await api.listImports()).length).toBe(before);
+    });
+
+    it("answers 429 with Retry-After on both POSTs during a cooldown", async () => {
+      const api = createMockApi({ liveSync: "rate_limited" });
+      const live = await api.liveSyncStatus();
+      expect(Date.parse(live.retry_at ?? "")).toBeGreaterThan(Date.now());
+      for (const start of [() => api.startLiveSync(), () => api.startLiveSyncProbe("bearer_only")]) {
+        const err = (await start().catch((e: unknown) => e)) as ApiError;
+        expect(err.status).toBe(429);
+        expect(Number(err.retryAfter)).toBeGreaterThan(0);
+      }
+    });
   });
 
   it("progresses jobs through named stages", async () => {

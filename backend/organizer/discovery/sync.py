@@ -104,8 +104,13 @@ def pending_conversations(db: Database) -> int:
 
 
 def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", progress: Progress = None,
-             min_file_age: float = MIN_FILE_AGE_SECONDS) -> dict[str, Any]:
-    """Import new inbox exports, verify plan items against each new snapshot, run the incremental pipeline."""
+             min_file_age: float = MIN_FILE_AGE_SECONDS, unattended: bool | None = None,
+             live_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Import new inbox exports, then the read-only live sync when enabled, verify plan items against each new
+    snapshot, and run the incremental pipeline once.
+
+    `unattended` (default: `actor == "scheduler"`) makes the live step respect a pause after an auth / access /
+    schema failure; an operator's run clears it. `live_kwargs` go to `chatgpt_sync.run_live_sync` (tests)."""
     from ..pipeline import run_pipeline
     from ..services import lazy
 
@@ -138,15 +143,34 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
             busy = str(e)
             log.info("inbox left for the next run: another import is running")
 
+    live: dict[str, Any] | None = None
+    if settings.live_sync.enabled and busy is None:
+        from . import chatgpt_sync
+
+        live = chatgpt_sync.run_live_sync(
+            db, settings, actor=actor, unattended=actor == "scheduler" if unattended is None else unattended,
+            progress=lambda f, m: report(0.4 + 0.1 * f, m), **(live_kwargs or {}))
+        if live["landed"]:
+            prev_snapshot = live["import"]["snapshot_id"]
+
     pending = pending_conversations(db)
     pipeline: dict[str, Any] | None = None
-    if busy is None and (imported or pending):
+    if busy is None and (imported or pending or (live and live["landed"])):
         def sub(f: float, m: str) -> None:
-            report(0.4 + 0.6 * f, m)
+            report(0.5 + 0.5 * f, m)
 
-        pipeline = run_pipeline(db, settings, only_changed=True, progress=sub, actor=actor)
+        try:
+            pipeline = run_pipeline(db, settings, only_changed=True, progress=sub, actor=actor)
+        except Exception:
+            if live and live["landed"]:
+                from . import chatgpt_sync
+
+                live["summary"] = chatgpt_sync.mark_pipeline_failed(db, live["summary"], actor=actor)
+            raise
     drift = drift_summary(db, first_snapshot, prev_snapshot)
     status = "busy" if busy is not None else "succeeded" if not errors else "partial"
+    live_out = None if live is None else (live["summary"] if live["summary"] is not None
+                                          else {"skipped": live["skipped"]})
     result = {
         "started_at": started,
         "finished_at": utcnow(),
@@ -159,7 +183,10 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
         "pipeline": pipeline,
         "drift": drift,
         "message": busy,
+        "live_sync": live_out,
     }
+    if live is not None and live["landed"]:
+        result["live_verification"] = live["verification"]
     with db.tx() as c:
         c.execute(
             "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?,?,?,?,?) "
@@ -168,6 +195,8 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
             (SYNC_STATE_ID, result["finished_at"], None, status,
              dumps({k: result[k] for k in ("files_seen", "duplicates", "errors", "pending_before_pipeline", "message")}
                    | {"imported": [x["import_id"] for x in imported],
+                      "live_sync": None if live_out is None else {k: live_out.get(k) for k in
+                                                                   ("status", "skipped", "import_id", "issue")},
                       "drift": None if drift is None else {k: drift.get(k) for k in
                                                            ("old_snapshot_id", "new_snapshot_id", "counts",
                                                             "missing_reliable", "error")}})),
@@ -176,6 +205,7 @@ def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", prog
         "files_seen": len(files), "imported": len(imported), "duplicates": len(duplicates), "errors": len(errors),
         "pipeline": pipeline is not None, "busy": busy is not None,
         "drift": None if drift is None else drift.get("counts"),
+        "live_sync": None if live_out is None else live_out.get("status") or live_out.get("skipped"),
     })
     report(1.0, "sync done")
     return result

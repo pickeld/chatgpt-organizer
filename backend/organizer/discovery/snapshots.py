@@ -21,6 +21,7 @@ class SnapshotRow(NamedTuple):
     project_id: str | None
     membership_known: bool
     update_time: str | None = None
+    observed: bool = True  # False: repeated from earlier evidence, never used to verify plan items
 
 
 def snapshot_checksum(rows: Iterable[SnapshotRow]) -> str:
@@ -67,9 +68,9 @@ def create_snapshot(
         )
         c.executemany(
             "INSERT INTO snapshot_conversations (snapshot_id, conversation_id, content_hash, project_id, "
-            "membership_known, update_time) VALUES (?,?,?,?,?,?)",
-            [(sid, r.conversation_id, r.content_hash, r.project_id, int(bool(r.membership_known)), r.update_time)
-             for r in rows],
+            "membership_known, update_time, observed) VALUES (?,?,?,?,?,?,?)",
+            [(sid, r.conversation_id, r.content_hash, r.project_id, int(bool(r.membership_known)), r.update_time,
+              int(bool(r.observed))) for r in rows],
         )
     return sid
 
@@ -103,8 +104,8 @@ def snapshot_rows(db: Database, snapshot_id: str) -> dict[str, SnapshotRow]:
     """All rows of a snapshot keyed by conversation id."""
     return {
         r["conversation_id"]: SnapshotRow(r["conversation_id"], r["content_hash"], r["project_id"],
-                                          bool(r["membership_known"]), r["update_time"])
+                                          bool(r["membership_known"]), r["update_time"], bool(r["observed"]))
         for r in db.query(
-            "SELECT conversation_id, content_hash, project_id, membership_known, update_time "
+            "SELECT conversation_id, content_hash, project_id, membership_known, update_time, observed "
             "FROM snapshot_conversations WHERE snapshot_id = ?", (snapshot_id,))
     }
