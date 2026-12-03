@@ -95,10 +95,11 @@ class PreviewWorker:
 
     # -- worker thread -------------------------------------------------------------
     def _run(self) -> None:
-        from ..intelligence.conversation_analyzer import stream_keyword_model
+        from ..intelligence.conversation_analyzer import extend_keyword_model, stream_keyword_model
         from ..pipeline import PipelineBusy
 
         keywords = None
+        included: set[str] = set()  # conversations the keyword model covers
         try:
             while True:
                 item = self._queue.get()
@@ -109,8 +110,12 @@ class PreviewWorker:
                     self._done.put(BatchDone(seq, skipped=True))
                     continue
                 try:
-                    if keywords is None:  # once per run: the published baseline (on a first sync, this batch)
-                        keywords = stream_keyword_model(self.db)
+                    # Built once from everything committed so far (the published baseline, on a first sync the
+                    # first batch), then each batch's conversations are added before it is analysed.
+                    if keywords is None:
+                        keywords = stream_keyword_model(self.db, included=included)
+                    else:
+                        extend_keyword_model(self.db, keywords, ids, included)
                     run_batch = self._run_batch
                     if run_batch is None:
                         from ..pipeline import run_live_batch as run_batch

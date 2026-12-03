@@ -256,6 +256,9 @@ def _run_pipeline(db: Database, settings: Settings, selected: list[str], *, only
 
 
 LIVE_BATCH_GUARD_TIMEOUT = 60.0  # a preview batch waits this long for the guard, then reports a preview failure
+# A preview's heuristic analysis is stored (and reused by the final pass) only once the run's keyword model covers
+# this many conversations; before that (a first sync's first batches) the final pass analyses them again.
+LIVE_KEYWORD_MIN_DOCS = 50
 
 
 def run_live_batch(db: Database, settings: Settings, conversation_ids: Sequence[str], *, live_run_id: str,
@@ -264,8 +267,9 @@ def run_live_batch(db: Database, settings: Settings, conversation_ids: Sequence[
     """Live sync preview of one committed batch: analyze -> embed -> classify on `conversation_ids` only.
 
     Never profiles, names or overlaps; current analyses and document vectors are reused by hash. Analysis uses the
-    configured analyzer (the final pass reuses what it stores); classification is a provisional run (heuristic,
-    uncalibrated, see `classification.pipeline.classify_conversations`). `keywords` is the run's keyword model.
+    configured analyzer (the final pass reuses what it stores; a heuristic analysis is stored only once `keywords`,
+    the run's keyword model, covers LIVE_KEYWORD_MIN_DOCS conversations); classification is a provisional run
+    (heuristic, uncalibrated, see `classification.pipeline.classify_conversations`).
     Returns `{"run_id", "classified": [ids with a new preview result], "analyzed", "embedded", "seconds"}`.
     Raises `PipelineBusy` when the guard is not free within `guard_timeout` seconds (LIVE_BATCH_GUARD_TIMEOUT).
     """
@@ -279,8 +283,9 @@ def run_live_batch(db: Database, settings: Settings, conversation_ids: Sequence[
     t0 = time.perf_counter()
     with pipeline_guard(db, timeout=LIVE_BATCH_GUARD_TIMEOUT if guard_timeout is None else guard_timeout):
         embedder = make_embedder(settings)
+        store = keywords is None or getattr(keywords, "n_docs", 0) >= LIVE_KEYWORD_MIN_DOCS
         analyzed = call_maybe_async(analyze_all, db, make_llm(settings), only_changed=True, conversation_ids=ids,
-                                    keywords=keywords)
+                                    keywords=keywords, store_heuristic=store)
         embedded = call_maybe_async(embed_conversations, db, embedder, only_changed=True, conversation_ids=ids)
         run_id = call_maybe_async(classify_conversations, db, settings, None, embedder, conversation_ids=ids,
                                   only_changed=True, provisional={"live_run_id": live_run_id, "import_id": import_id})
