@@ -99,7 +99,7 @@ Do not broaden project scope merely to make its name more attractive. When two p
 
 ## 6. Conversation Classification Engine
 
-1. Normalize conversation content, roles and language; chunk long conversations and summarize with source message IDs.
+1. Normalize conversation content, roles and language; chunk long conversations and summarize with source message IDs. (Analysis windows long conversations and messages for summarizing; no chunk vector index is kept: retrieval and search use one document vector per conversation.)
 2. Extract the user's main intent, entities, decisions and secondary themes.
 3. Retrieve top five candidate projects using multilingual embeddings plus lexical/entity matching. Include the current project and NO_MATCH as candidates; expand candidate retrieval when necessary.
 4. Compare scope, exclusions and representative examples of competing projects.

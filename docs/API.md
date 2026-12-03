@@ -49,7 +49,9 @@ Responses may carry additional fields (ids, timestamps); clients must ignore key
   "write_adapter": {"name": "manual", "enabled": false, "kill_switch": true,
                     "capabilities": {"read": true, "move_conversation": false, "rename_project": false},
                     "reason": "no authorized write adapter; dry-run manifest only"},
-  "scheduler": {"enabled": true, "interval_minutes": 60, "next_run": "...", "last_run": {"at": "...", "status": "..."}},
+  "scheduler": {"enabled": true, "interval_minutes": 60, "next_run": "...",
+                "next_run_reason": "interval",   // "interval" | "catch_up" | null: which armed job next_run is
+                "last_run": {"at": "...", "status": "..."}},
   "last_import": {"id": "...", "imported_at": "...", "source_name": "export.zip", "status": "succeeded"}, // or null
   "live_sync": { /* LiveSyncStatus, see "ChatGPT live sync" below */ }
 }
@@ -115,16 +117,32 @@ Refresh the status when a job ends, successfully or not.
 While a `chatgpt_sync` job runs, its `stage` is `list`, `fetch`, `import` or `verify` (then the pipeline's stages:
 `analyze`, `embed`, …), `progress` rises monotonically (the live step takes 0–0.65 of it, the pipeline the rest;
 a scheduled `sync` gives the inbox 0–0.15, the live step 0.15–0.70 and the pipeline the rest), and `message` is a
-count-only line such as `63 of 250 details fetched; 50 imported` or `Waiting to retry ChatGPT`. `result` is
-still written only when the job ends.
+count-only line such as `63 of 250 details fetched; 50 imported; 41 classified` or `Waiting to retry ChatGPT`.
+`result` is still written only when the job ends.
 
-**Batches become visible before the run ends.** Validated conversations are committed in write batches
-(`ORGANIZER_LIVE_SYNC_BATCH_SIZE`, default 50, or earlier when the staged bytes would exceed the per-batch
-limit), so `GET /conversations`, `/projects`, `/stats` and `/imports` (one `running` "ChatGPT live sync" row
-from the first batch) show them while the run continues. The run's single snapshot, plan verification and the
-analysis pipeline come only at the end: inventory can be newer than the latest snapshot for the length of a run
-(or after a crash, until the next run). Refetch inventory when `running.batches_committed` grows, and analysis
-data when the run ends.
+**Batches become visible before the run ends.** Validated conversations are committed in write batches: the
+first usable detail on its own at once (if the writer rejects it or it is older than the stored copy, the next
+usable one is committed alone too), then `ORGANIZER_LIVE_SYNC_BATCH_SIZE` (default 50) at a time, or earlier when
+the staged bytes would exceed the per-batch limit. `GET /conversations`, `/projects`, `/stats` and `/imports`
+(one `running` "ChatGPT live sync" row from the first batch) show them while the run continues. The run's single
+snapshot, plan verification, profiles, names, overlaps and the final classification come only at the end:
+inventory can be newer than the latest snapshot for the length of a run (or after a crash, until the next run).
+Refetch inventory when `running.batches_committed` grows.
+
+**Previews: classification during the run.** Each committed batch's accepted conversations are analysed,
+embedded and classified on a helper thread while fetching continues, so their results appear in conversation
+lists, search, project rows, detail and Review mid-run with `provisional: true`. Previews use the heuristic
+scorer against the published baseline (stored profiles and project vectors, project names, aliases and
+instructions; on a first sync, the known metadata only, and `NO_MATCH` stays possible). They are uncalibrated
+(`calibrated_confidence` null, never `AUTO_MOVE`), still go through the policy engine, and never feed plans,
+evaluation or calibration. A conversation whose latest result is already current (same content and membership)
+gets no preview. The ordinary pass after the import replaces every preview, also when nothing changed, with a
+final result (`provisional: false`); a preview stays in `history` with its flag. A run that is interrupted can
+leave previews as the latest result until a full pass succeeds. After the last fetch the run waits for the
+remaining preview batches (stage still `fetch`, heartbeat ticking) before it publishes its snapshot; it stops
+waiting after 30 minutes (batches not started are dropped). A preview that fails (or cannot start because
+another pipeline run holds the pipeline guard for 60 s) adds a warning to the import, never `import_failed`.
+Refetch analysis data when `classification_revision` changes, and when the run ends.
 
 **Live progress (`running`).** `LiveSyncStatus.running` describes the active live run, whoever started it (Sync
 now, the scheduler, or `organizer sync` on the host), from local state only: reading it never contacts ChatGPT.
@@ -152,7 +170,15 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   "paused": false,                  // additional: scheduled runs paused after an auth / access / schema failure
                                     // (or a listing-level credential_echo) until an explicit Sync now (or
                                     // `organizer sync`)
-  "running": null                   // LiveSyncProgress | null (older servers omit it: treat as null)
+  "running": null,                  // LiveSyncProgress | null (older servers omit it: treat as null)
+  "classification_revision": "r812.812", // string | null: opaque; changes whenever classification publishes
+                                    // results (previews, or a full pass from a job or the CLI). Compare, never parse
+  "next_run": {"at": "2026-12-03T11:00:00Z", "reason": "interval"}, // {at, reason: "interval" | "catch_up"} |
+                                    // null: the next eligible automatic live attempt (not an inbox-only tick);
+                                    // null when paused, disabled, not configured or unknown
+  "backlog": 154                    // int | null: selected details the latest published checkpoint had not
+                                    // attempted; null = unknown (0 is a known empty backlog). A failed listing
+                                    // attempt may leave the previous estimate
 }
 
 // LiveSyncProgress
@@ -170,8 +196,11 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   "conversations_imported": 50,     // details accepted by committed batches (never derived from fetched)
   "batches_committed": 1,           // committed write batches, including a listing-only or tail batch
   "requests": 84,                   // wire requests sent, retries and the session exchange included
-  "import_id": "imp_789"            // string | null: null until the first batch commits (a run whose only write
+  "import_id": "imp_789",           // string | null: null until the first batch commits (a run whose only write
                                     // is the final import keeps null here; its RunSummary has the id)
+  "conversations_classified": 41    // distinct accepted conversations of this run with a stored preview result;
+                                    // starts at 0; excludes already-current results, errors, rejected or stale
+                                    // details (older servers omit it: do not display)
 }
 
 // RunSummary
@@ -247,7 +276,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   A missing, invalid or longer `Retry-After`, a third 429, or no budget left for the retry (a request, or 5 s
   before the fetch deadline once the wait is over) stops the run with `rate_limited`, and so does a retry that
   still runs out of requests or time. The stored cooldown (`retry_at`) is then at least 15 minutes from the stop
-  (longer when the server asked for longer) and never shortens one already stored. A retried 429 that then
+  (longer when the server asked for longer) and never shortens one already stored. It is stored at the stop,
+  before the run waits for its remaining previews, so a long wait never moves it later. A retried 429 that then
   succeeds sets no cooldown. An HTTP-date without a zone is GMT. The probe never retries; a 429 it gets stores
   the same shared cooldown (at least 15 minutes, never shortened), and it re-checks the cooldown once it holds
   the outbound lock.
@@ -290,7 +320,9 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
 | GET | `/conversations/{id}` | – | `{conversation: ConvDetail, messages: [Msg], result: Result\|null, history: [Result]}` |
 | GET | `/search` | `q, limit=20` | `{items: [ConvRow & {score}]}` (semantic + lexical, rank-fused; `score` 0..1 relative to the best hit) |
 
-`ConvRow = {id, title, current_project_id, current_project_name, language, created_at, updated_at, message_count, decision, target_project_id, target_project_name, confidence, raw_score, verification_status, deep_link}`
+`ConvRow = {id, title, current_project_id, current_project_name, language, created_at, updated_at, message_count, decision, target_project_id, target_project_name, confidence, raw_score, verification_status, provisional, deep_link}`
+(`provisional`: the latest result is a live sync preview; `false` for final, legacy and unclassified rows; older
+servers omit it: treat as `false`)
 
 `ConvDetail = ConvRow & {summary, primary_intent, topics: [str], entities: [str], branch_count, is_archived, membership_known, content_hash}`
 
@@ -298,7 +330,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
 
 `Result` = `models.ClassificationResult` plus `target_project_name`, `current_project_name`,
 `runner_up_project_name`, and each candidate gains `project_name`. `confidence_basis: "calibrated"|"raw"`.
-Also `id`, `run_id`, `features`, `created_at`. `history` is newest first.
+Also `id`, `run_id`, `features`, `created_at` and `provisional` (from a live sync preview run; a superseded
+preview keeps `true` in `history`). `history` is newest first.
 
 ## Names, overlaps, review
 
@@ -308,12 +341,18 @@ Also `id`, `run_id`, `features`, `created_at`. `history` is newest first.
 | POST | `/names/{project_id}/decision` | `{action: "approve"\|"reject", name?}` | `NameProposal` (approve → becomes a rename plan item; never applied silently). `name` overrides the proposal; 409 if another project already has that name |
 | GET | `/overlaps` | – | `[Overlap]` |
 | GET | `/review` | `limit=50, offset=0` | `{total, items: [ReviewItem]}` |
-| POST | `/review/{conversation_id}` | `{action: "accept"\|"choose"\|"no_match"\|"skip", project_id?, note?}` | `{ok: true, label_id\|null, next_conversation_id\|null}` |
+| POST | `/review/{conversation_id}` | `{action: "accept"\|"choose"\|"no_match"\|"skip", project_id?, note?, result_id?}` | `{ok: true, label_id\|null, next_conversation_id\|null}`; `409 {detail, result_id}` when `result_id` is no longer the conversation's current result |
 
 `ReviewItem = {conversation: ConvRow & {summary}, result: Result, preview: [Msg] (first 3 user messages, clipped)}`.
 `NameProposal` and `Overlap` rows also carry `id` and `created_at`. The review queue holds latest `REVIEW`
-results without a later accept/choose/no_match decision; skipped items sort last. `choose` needs `project_id`.
-Review decisions are stored in `review_decisions` and (except skip) become calibration labels.
+results nobody has decided on: no accept/choose/no_match on that result, on an earlier result with the same
+content (a preview the full pass replaced, a re-run), or (legacy decisions without a result) since it was
+created. Skipped items sort last. `choose` needs `project_id`. Review decisions are stored in `review_decisions`
+and (except skip) become calibration labels; a decision stays valid while the conversation content is unchanged.
+Send the `result_id` of the item you showed (also after an undo delay): if a newer result replaced it (a preview
+superseded by the full pass), the server answers `409` and writes nothing, so the client refreshes instead of
+accepting or skipping a suggestion the user never saw. The check runs in the transaction that writes the
+decision. Callers that omit `result_id` keep the old behaviour.
 
 ## Plans, operations, audit
 
