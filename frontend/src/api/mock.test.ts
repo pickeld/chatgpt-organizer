@@ -2,7 +2,7 @@
 import { ApiError } from "./errors";
 import { createMockApi } from "./mock";
 import { PROJECT_IDS } from "./mock-data";
-import { DECISIONS, PROBE_OPERATIONS, type ProbeReport, type RunSummary } from "./types";
+import { DECISIONS, type LiveSyncProgress, PROBE_OPERATIONS, type ProbeReport, type RunSummary } from "./types";
 
 describe("mock API", () => {
   it("computes /stats from its own data (real counts, consistent totals)", async () => {
@@ -147,6 +147,148 @@ describe("mock API", () => {
       const live = await api.liveSyncStatus();
       expect(live.last_run).toMatchObject({ status: "failed", import_id: null, issue: { code: "token_expired", http_status: 401 } });
       expect((await api.listImports()).length).toBe(before);
+    });
+
+    describe("batches (clock-driven)", () => {
+      // Only Date is faked: the mock derives everything from the clock, and its replies are microtasks.
+      const t0 = Date.parse("2026-12-03T10:00:00Z");
+      const at = (ms: number) => vi.setSystemTime(t0 + ms);
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        at(0);
+      });
+      afterEach(() => vi.useRealTimers());
+      const counters = (r: LiveSyncProgress | null | undefined) => {
+        if (!r) return r;
+        const { updated_at: _u, ...rest } = r;
+        return rest;
+      };
+
+      // 10 s job: its live step runs 1.0–6.5 s (listing to 2.1 s, details to 5.675 s, tail and finalize, verify),
+      // then the pipeline. 8 details in batches of 3: the first commits at 3.44 s, the second at 4.78 s, the tail at 5.675 s.
+      it("lists, then commits batches that change the inventory while the run is still going", async () => {
+        const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
+        const before = await api.stats();
+        const importsBefore = (await api.listImports()).length;
+        const { job_id } = await api.startLiveSync();
+
+        at(1500);
+        const listing = (await api.liveSyncStatus()).running;
+        expect(listing).toMatchObject({ stage: "list", details_total: null, batches_committed: 0, job_id, job_kind: "chatgpt_sync", import_id: null });
+        expect((await api.getJob(job_id)).stage).toBe("list");
+        expect((await api.status()).live_sync.running).toMatchObject({ run_id: listing?.run_id, stage: "list" });
+
+        at(2500);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ stage: "fetch", details_total: 8, details_fetched: 0, batches_committed: 0 });
+
+        at(3500);
+        const first = (await api.liveSyncStatus()).running;
+        expect(first).toMatchObject({ stage: "fetch", details_fetched: 3, conversations_imported: 3, batches_committed: 1 });
+        expect(first?.import_id).toBeTruthy();
+        expect(counters((await api.liveSyncStatus()).running)).toEqual(counters(first)); // idempotent at the same time
+        expect((await api.stats()).conversations_total).toBe(before.conversations_total + 3);
+        const imports = await api.listImports();
+        expect(imports).toHaveLength(importsBefore + 1);
+        expect(imports[0]).toMatchObject({ id: first?.import_id, source_name: "ChatGPT live sync", status: "running", snapshot_id: null });
+        const newest = (await api.listConversations({ limit: 3 })).items;
+        expect(newest.every((c) => c.title?.includes("(follow-up") && c.decision === null)).toBe(true); // analysed only at the end
+        const job = await api.getJob(job_id);
+        expect(job).toMatchObject({ status: "running", stage: "fetch", message: "3 of 8 details fetched; 3 imported" });
+        expect(job.result).toBeNull();
+
+        at(5000);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ details_fetched: 6, conversations_imported: 6, batches_committed: 2, import_id: first?.import_id });
+        expect((await api.stats()).conversations_total).toBe(before.conversations_total + 5);
+
+        at(5800);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ stage: "import", details_fetched: 8, conversations_imported: 8, batches_committed: 3 });
+        at(6300);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ stage: "verify", batches_committed: 3 });
+        expect((await api.listImports())).toHaveLength(importsBefore + 1); // one import row for the whole run
+
+        at(7000);
+        const live = await api.liveSyncStatus();
+        expect(live.running).toBeNull();
+        expect(live.last_run).toMatchObject({ status: "partial", import_id: first?.import_id, details_fetched: 8, conversations_imported: 8 });
+        expect((await api.listImports())[0]).toMatchObject({ status: "succeeded", snapshot_id: expect.any(String) });
+        expect(await api.getJob(job_id)).toMatchObject({ status: "running", stage: "analyze" }); // the pipeline follows
+
+        at(10_001);
+        const done = await api.getJob(job_id);
+        expect(done).toMatchObject({ status: "succeeded", stage: "classify" });
+        expect((done.result as { live_sync: RunSummary }).live_sync).toEqual(live.last_run);
+        expect((await api.listConversations({ limit: 3 })).items.every((c) => c.decision !== null)).toBe(true);
+      });
+
+      it("catches up a late read batch by batch", async () => {
+        const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
+        const before = (await api.stats()).conversations_total;
+        await api.startLiveSync();
+        at(5800); // first read after the tail
+        expect((await api.liveSyncStatus()).running).toMatchObject({ batches_committed: 3, conversations_imported: 8 });
+        expect((await api.stats()).conversations_total).toBe(before + 5);
+      });
+
+      it("advances a CLI run by status reads alone, with no job", async () => {
+        const api = createMockApi({ liveSync: "running_cli", jobDurationMs: 10_000 });
+        const before = (await api.stats()).conversations_total;
+        const first = (await api.liveSyncStatus()).running;
+        expect(first).toMatchObject({ job_id: null, job_kind: null, stage: "list" });
+        expect((await api.listJobs()).some((j) => j.kind === "chatgpt_sync" || j.kind === "sync")).toBe(false);
+        at(3000);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ run_id: first?.run_id, stage: "fetch", batches_committed: 1 });
+        expect((await api.stats()).conversations_total).toBe(before + 3);
+        at(10_000);
+        const live = await api.liveSyncStatus();
+        expect(live.running).toBeNull();
+        expect(live.last_run).toMatchObject({ status: "partial", conversations_imported: 8, started_at: first?.started_at });
+      });
+
+      it("shows an already-running scheduled sync as a `sync` job, finished by status polling alone", async () => {
+        const api = createMockApi({ liveSync: "running_scheduled", jobDurationMs: 10_000 });
+        const running = (await api.liveSyncStatus()).running;
+        expect(running).toMatchObject({ job_kind: "sync", stage: "list" });
+        const job = (await api.listJobs()).find((j) => j.id === running?.job_id);
+        expect(job).toMatchObject({ kind: "sync", status: "running" });
+        await expect(api.startLiveSync()).resolves.toBeTruthy(); // queues behind it (and will end busy)
+        at(8001);
+        expect((await api.liveSyncStatus()).running).toBeNull();
+        expect((await api.listJobs()).find((j) => j.id === running?.job_id)).toMatchObject({ status: "succeeded" });
+      });
+
+      it("ends a sync queued behind another run as busy, without touching that run", async () => {
+        const api = createMockApi({ liveSync: "running_cli", jobDurationMs: 10_000 });
+        const cli = (await api.liveSyncStatus()).running;
+        const { job_id } = await api.startLiveSync();
+        at(1000);
+        expect((await api.liveSyncStatus()).running?.run_id).toBe(cli?.run_id);
+        at(10_001);
+        const done = await api.getJob(job_id);
+        expect((done.result as { live_sync: RunSummary }).live_sync).toMatchObject({ status: "busy", issue: { code: "busy" } });
+        expect((await api.liveSyncStatus()).last_run).toMatchObject({ started_at: cli?.started_at, status: "partial" });
+      });
+
+      it("stops after the listing on an expired token: failed, nothing imported, no progress left behind", async () => {
+        const api = createMockApi({ liveSync: "token_expired", jobDurationMs: 10_000 });
+        const before = (await api.stats()).conversations_total;
+        const { job_id } = await api.startLiveSync();
+        at(1500);
+        expect((await api.liveSyncStatus()).running).toMatchObject({ stage: "list" });
+        at(2200);
+        expect(await api.getJob(job_id)).toMatchObject({ status: "failed", error: expect.stringMatching(/token_expired/) });
+        const live = await api.liveSyncStatus();
+        expect(live.running).toBeNull();
+        expect(live.last_run).toMatchObject({ status: "failed", import_id: null, conversations_imported: 0 });
+        expect((await api.stats()).conversations_total).toBe(before);
+      });
+    });
+
+    it("seeds a partial stop that kept its batches", async () => {
+      const api = createMockApi({ liveSync: "rate_limited_partial" });
+      const live = await api.liveSyncStatus();
+      expect(live.last_run).toMatchObject({ status: "partial", issue: { code: "rate_limited" }, conversations_imported: 4 });
+      expect((await api.listImports())[0]).toMatchObject({ id: live.last_run?.import_id, status: "succeeded" });
+      await expect(api.startLiveSync()).rejects.toMatchObject({ status: 429 });
     });
 
     it("answers 429 with Retry-After on both POSTs during a cooldown", async () => {

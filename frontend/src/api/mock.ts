@@ -29,6 +29,8 @@ import type {
   ImportRow,
   Job,
   LiveSyncIssue,
+  LiveSyncProgress,
+  LiveSyncStage,
   LiveSyncStatus,
   Mode,
   Msg,
@@ -69,6 +71,9 @@ export interface MockOptions {
 /**
  * Synthetic live sync states. `off`: disabled and no credential; `off_configured`: disabled, but a credential is
  * provisioned so the probe works; the rest are enabled. The scenario also decides how the next sync/probe ends.
+ * `rate_limited_partial`: the last run stopped on a 429 after batches had landed. `running_scheduled` and
+ * `running_cli`: a run this browser did not start (hourly `sync` job, or `organizer sync` with no job) is already
+ * under way; reading the status alone advances it.
  */
 export const LIVE_SYNC_SCENARIOS = [
   "off",
@@ -79,6 +84,9 @@ export const LIVE_SYNC_SCENARIOS = [
   "token_expired",
   "blocked_cloudflare",
   "rate_limited",
+  "rate_limited_partial",
+  "running_scheduled",
+  "running_cli",
 ] as const;
 export type LiveSyncScenario = (typeof LIVE_SYNC_SCENARIOS)[number];
 
@@ -130,13 +138,29 @@ const FEATURE_KEYS = [
   "title_similarity",
 ] as const;
 
+/** Pipeline stages a live sync job reports after its live step. */
+const LIVE_PIPELINE_STAGES = ["analyze", "embed", "profile", "name", "overlap", "classify"];
+
 const JOB_STAGES: Record<string, string[]> = {
   import: ["upload", "parse", "import", "analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   pipeline: ["analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   evaluate: ["split", "fit", "evaluate", "gate"],
-  chatgpt_sync: ["fetch", "import", "analyze", "embed", "profile", "name", "overlap", "classify"],
+  chatgpt_sync: ["list", "fetch", "import", "verify", ...LIVE_PIPELINE_STAGES],
+  sync: ["inbox", "list", "fetch", "import", "verify", ...LIVE_PIPELINE_STAGES],
   chatgpt_probe: ["probe"],
 };
+
+/** Details per committed batch in the mock (the real default is 50), so a short run shows several batches. */
+const MOCK_BATCH_SIZE = 3;
+/** New and changed conversations each mock run reads in full: 8 details, so batches of 3, 3 and a tail of 2. */
+const LIVE_NEW = 5;
+const LIVE_CHANGED = 3;
+/** The live step's share of a job's duration; the pipeline follows it (Sync now, scheduled sync with its inbox first). */
+const LIVE_SPAN: Record<string, readonly [number, number]> = { chatgpt_sync: [0.1, 0.65], sync: [0.15, 0.7] };
+/** Phase ends as fractions of the live step: listing, then details, then the tail flush and finalize, then verification. */
+const LIST_END = 0.2;
+const FETCH_END = 0.85;
+const IMPORT_END = 0.93;
 
 interface MockConversation {
   seed: SeedConversation;
@@ -157,6 +181,35 @@ interface MockProject {
 
 interface MockJob extends Job {
   durationMs: number;
+}
+
+/** A detail the live run reads: a new conversation to add, or an existing one whose update it brings. */
+interface LiveDetail {
+  id: string;
+  fresh: MockConversation | null;
+}
+
+/** One live run, advanced lazily from the clock by every job or status read. */
+interface MockLiveRun {
+  runId: string;
+  job: MockJob | null;
+  jobKind: LiveSyncProgress["job_kind"];
+  startedAt: string;
+  liveStart: number;
+  liveMs: number;
+  listRequests: number;
+  seenTotal: number;
+  queue: LiveDetail[];
+  stage: LiveSyncStage;
+  seen: number;
+  fetched: number;
+  requests: number;
+  committed: number;
+  batches: number;
+  importId: string | null;
+  ended: boolean;
+  /** A hard stop at the end of the listing (no detail read, nothing imported). */
+  stop: LiveSyncIssue | null;
 }
 
 function hashString(s: string): number {
@@ -390,13 +443,18 @@ export function createMockApi(options: MockOptions = {}): Api {
     import_id: landed ? "imp-0003" : null,
     snapshot_id: landed ? "snap-0003" : null,
     issue,
+    conversations_imported: landed ? 4 : 0,
   });
+  const coverageGap: LiveSyncIssue = { code: "coverage_unverified", operation: "list_archived_conversations", http_status: null };
   const seededRun: Partial<Record<LiveSyncScenario, RunSummary>> = {
     succeeded: runSummary(50 * 60_000, "succeeded", null, true),
-    partial: runSummary(50 * 60_000, "partial", { code: "coverage_unverified", operation: "list_archived_conversations", http_status: null }, true),
+    partial: runSummary(50 * 60_000, "partial", coverageGap, true),
     token_expired: runSummary(50 * 60_000, "failed", { code: "token_expired", operation: "list_conversations", http_status: 401 }, false),
     blocked_cloudflare: runSummary(50 * 60_000, "failed", { code: "blocked_cloudflare", operation: "list_conversations", http_status: 403 }, false),
     rate_limited: runSummary(3 * 60_000, "failed", { code: "rate_limited", operation: "list_conversations", http_status: 429 }, false),
+    rate_limited_partial: runSummary(3 * 60_000, "partial", { code: "rate_limited", operation: "get_conversation", http_status: 429 }, true),
+    running_scheduled: runSummary(70 * 60_000, "partial", coverageGap, true),
+    running_cli: runSummary(70 * 60_000, "partial", coverageGap, true),
   };
   const seeded = seededRun[scenario];
   if (seeded?.import_id) {
@@ -418,14 +476,19 @@ export function createMockApi(options: MockOptions = {}): Api {
     auth_mode: "bearer_only",
     probe_modes: scenario === "off" ? [] : scenario === "partial" ? ["bearer_only", "session_context"] : ["bearer_only"],
     last_run: seeded ?? null,
-    retry_at: scenario === "rate_limited" ? iso(-12 * 60_000) : null,
+    retry_at: scenario === "rate_limited" || scenario === "rate_limited_partial" ? iso(-12 * 60_000) : null,
     last_probe: {
-      bearer_only: ["succeeded", "partial", "token_expired", "blocked_cloudflare", "rate_limited"].includes(scenario)
-        ? probeReport("bearer_only", iso(26 * 3600_000), probeVariant)
-        : null,
+      bearer_only: enabledScenario && scenario !== "never_run" ? probeReport("bearer_only", iso(26 * 3600_000), probeVariant) : null,
       session_context: null,
     },
   };
+
+  /** The run that holds the (simulated) outbound lock; its progress is `running` in the status. */
+  let currentRun: MockLiveRun | null = null;
+  const runsByJob = new Map<string, MockLiveRun>();
+  let liveSeq = 0;
+  let freshSeq = 0;
+  const liveTemplates = SEED_CONVERSATIONS.filter((c) => c.result);
 
   const coolingDown = () => Boolean(liveSync.retry_at && Date.parse(liveSync.retry_at) > Date.now());
   const refuseDuringCooldown = () => {
@@ -433,7 +496,10 @@ export function createMockApi(options: MockOptions = {}): Api {
     const seconds = Math.max(1, Math.ceil((Date.parse(liveSync.retry_at) - Date.now()) / 1000));
     throw new ApiError(429, "ChatGPT asked for a cooldown; try again later", { retryAfter: String(seconds) });
   };
-  const liveSyncView = (): LiveSyncStatus => structuredClone({ ...liveSync, retry_at: coolingDown() ? liveSync.retry_at : null });
+  const liveSyncView = (): LiveSyncStatus => {
+    settleLiveRun();
+    return structuredClone({ ...liveSync, retry_at: coolingDown() ? liveSync.retry_at : null, running: currentRun ? runProgress(currentRun) : null });
+  };
   const activeJob = (kind: string) =>
     jobs.find((j) => {
       if (j.kind !== kind) return false;
@@ -441,55 +507,235 @@ export function createMockApi(options: MockOptions = {}): Api {
       return j.status === "queued" || j.status === "running";
     });
 
-  function finishLiveSync(j: MockJob) {
-    const finishedAt = new Date().toISOString();
-    if (scenario === "token_expired" || scenario === "blocked_cloudflare") {
-      liveSync.last_run = {
-        started_at: j.created_at,
-        finished_at: finishedAt,
-        status: "failed",
-        inventory_complete: false,
-        requests: 1,
-        conversations_seen: 0,
-        details_fetched: 0,
-        projects_seen: 0,
-        import_id: null,
-        snapshot_id: null,
-        issue: { code: scenario, operation: "list_conversations", http_status: scenario === "token_expired" ? 401 : 403 },
+  /** A synthetic new conversation, cloned from a seed with a fresh id; analysed only when the pipeline runs. */
+  function freshConversation(): MockConversation {
+    freshSeq += 1;
+    const template = liveTemplates[(freshSeq - 1) % liveTemplates.length] as SeedConversation;
+    const seed: SeedConversation = {
+      ...template,
+      id: `c0a1e2b3-${String(9000 + freshSeq)}-4f00-9a00-${String(freshSeq).padStart(12, "0")}`,
+      title: `${template.title} (follow-up ${freshSeq})`,
+      daysAgo: 0,
+    };
+    return { seed, projectId: keyToId(seed.project), createdAt: "", updatedAt: "", result: null, reviewed: false };
+  }
+
+  /** Start a live run now (or `agoMs` back), for a job (its live step sits inside it) or for the CLI (no job). */
+  function createLiveRun(job: MockJob | null, agoMs = 0): MockLiveRun {
+    const anchor = job ? Date.parse(job.created_at) : Date.now() - agoMs;
+    const duration = job?.durationMs ?? jobDuration;
+    const [from, to] = job ? (LIVE_SPAN[job.kind] ?? [0, 1]) : [0, 1];
+    const fresh = Array.from({ length: LIVE_NEW }, freshConversation);
+    const changed = [...conversations.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, LIVE_CHANGED);
+    const stop: LiveSyncIssue | null =
+      scenario === "token_expired" || scenario === "blocked_cloudflare"
+        ? { code: scenario, operation: "list_conversations", http_status: scenario === "token_expired" ? 401 : 403 }
+        : null;
+    liveSeq += 1;
+    const liveStart = anchor + from * duration;
+    return {
+      runId: `live-${String(liveSeq).padStart(4, "0")}`,
+      job,
+      jobKind: job ? (job.kind as "chatgpt_sync" | "sync") : null,
+      startedAt: new Date(liveStart).toISOString(),
+      liveStart,
+      liveMs: Math.max(1, (to - from) * duration),
+      listRequests: 2 + projects.size,
+      seenTotal: conversations.size + fresh.length,
+      queue: [...fresh.map((c) => ({ id: c.seed.id, fresh: c })), ...changed.map((c) => ({ id: c.seed.id, fresh: null }))],
+      stage: "list",
+      seen: 0,
+      fetched: 0,
+      requests: 0,
+      committed: 0,
+      batches: 0,
+      importId: null,
+      ended: false,
+      stop,
+    };
+  }
+
+  /** Commit the next `n` details as one batch: they are visible in every list right away, unanalysed. */
+  function commitBatch(run: MockLiveRun, n: number, at: string) {
+    for (const d of run.queue.slice(run.committed, run.committed + n)) {
+      if (d.fresh) conversations.set(d.id, { ...d.fresh, createdAt: at, updatedAt: at });
+      else {
+        const c = conversations.get(d.id);
+        if (c) c.updatedAt = at;
+      }
+    }
+    if (!run.importId) {
+      run.importId = `imp-${String(imports.length + 1).padStart(4, "0")}`;
+      imports.unshift({ id: run.importId, source_name: "ChatGPT live sync", imported_at: at, status: "running", snapshot_id: null, stats: null, missing_fields: {}, error: null });
+    }
+    run.committed += n;
+    run.batches += 1;
+  }
+
+  function liveSummary(run: MockLiveRun, at: string, status: RunSummary["status"], issue: LiveSyncIssue | null, snapshotId: string | null): RunSummary {
+    return {
+      started_at: run.startedAt,
+      finished_at: at,
+      status,
+      inventory_complete: status === "succeeded",
+      requests: run.requests,
+      conversations_seen: run.seen,
+      details_fetched: run.fetched,
+      projects_seen: status === "failed" ? 0 : projects.size,
+      import_id: run.importId,
+      snapshot_id: snapshotId,
+      issue,
+      conversations_imported: run.committed,
+    };
+  }
+
+  function endLiveRun(run: MockLiveRun) {
+    run.ended = true;
+    if (currentRun === run) currentRun = null;
+  }
+
+  /** The single final snapshot: the import row becomes succeeded and the run summary is published. */
+  function finalizeLiveRun(run: MockLiveRun, at: string) {
+    const complete = scenario === "succeeded";
+    const fresh = run.queue.filter((d) => d.fresh).length;
+    const row = imports.find((r) => r.id === run.importId);
+    const snapshotId = run.importId ? `snap-${run.importId.slice(4)}` : null;
+    if (row) {
+      row.status = "succeeded";
+      row.snapshot_id = snapshotId;
+      row.stats = {
+        conversations_new: fresh,
+        conversations_changed: run.committed - fresh,
+        conversations_unchanged: conversations.size - run.committed,
+        conversations_missing: 0,
+        projects_new: 0,
+        projects_total: projects.size,
       };
-      j.status = "failed";
-      j.message = null;
-      j.result = null;
-      j.error = scenario === "token_expired" ? "ChatGPT rejected the credential (token_expired)" : "ChatGPT blocked this host (blocked_cloudflare)";
+    }
+    liveSync.last_run = liveSummary(run, at, complete ? "succeeded" : "partial", complete ? null : coverageGap, snapshotId);
+    if (run.importId) log("system", "import.completed", "import", run.importId, { conversations_new: fresh, source: "provider" });
+    endLiveRun(run);
+    // The CLI runs its local analysis right after; a job runs it as its pipeline stages.
+    if (!run.job) analyseFresh(run);
+  }
+
+  /** A hard upstream stop before any detail was read: nothing is published, and the job fails. */
+  function stopLiveRun(run: MockLiveRun, issue: LiveSyncIssue, at: string) {
+    liveSync.last_run = liveSummary(run, at, "failed", issue, null);
+    endLiveRun(run);
+    const j = run.job;
+    if (!j) return;
+    j.status = "failed";
+    j.started_at = j.started_at ?? j.created_at;
+    j.finished_at = at;
+    j.message = null;
+    j.result = null;
+    j.error = issue.code === "token_expired" ? "ChatGPT rejected the credential (token_expired)" : "ChatGPT blocked this host (blocked_cloudflare)";
+    log("system", `${j.kind}.failed`, "job", j.id, {});
+  }
+
+  function analyseFresh(run: MockLiveRun) {
+    for (const d of run.queue) {
+      const c = d.fresh ? conversations.get(d.id) : undefined;
+      if (c && !c.result) c.result = buildResult(c.seed, c.projectId);
+    }
+  }
+
+  /**
+   * Bring a run up to the clock. Idempotent: reading twice at the same time changes nothing, and a late read
+   * catches up batch by batch (listing, batches of MOCK_BATCH_SIZE while fetching, the tail, finalize).
+   */
+  function advanceLiveRun(run: MockLiveRun, now: number = Date.now()) {
+    if (run.ended) return;
+    const f = (now - run.liveStart) / run.liveMs;
+    if (f < 0) return;
+    const at = new Date(now).toISOString();
+    const total = run.queue.length;
+    run.seen = f < LIST_END ? Math.floor((f / LIST_END) * run.seenTotal) : run.seenTotal;
+    if (run.stop && f >= LIST_END) {
+      run.requests = run.listRequests;
+      stopLiveRun(run, run.stop, at);
       return;
     }
-    const complete = scenario === "succeeded";
-    const importId = `imp-${String(imports.length + 1).padStart(4, "0")}`;
-    imports.unshift({
-      id: importId,
-      source_name: "ChatGPT live sync",
-      imported_at: finishedAt,
-      status: "succeeded",
-      snapshot_id: `snap-${importId.slice(4)}`,
-      stats: { conversations_new: 1, conversations_changed: 2, conversations_unchanged: conversations.size - 3, conversations_missing: 0, projects_new: 0, projects_total: projects.size },
-      missing_fields: {},
-      error: null,
-    });
-    liveSync.last_run = {
-      started_at: j.created_at,
-      finished_at: finishedAt,
-      status: complete ? "succeeded" : "partial",
-      inventory_complete: complete,
-      requests: 34,
-      conversations_seen: conversations.size,
-      details_fetched: 3,
-      projects_seen: projects.size,
-      import_id: importId,
-      snapshot_id: `snap-${importId.slice(4)}`,
-      issue: complete ? null : { code: "coverage_unverified", operation: "list_archived_conversations", http_status: null },
+    run.stage = f < LIST_END ? "list" : f < FETCH_END ? "fetch" : f < IMPORT_END ? "import" : "verify";
+    const fetched = f < LIST_END ? 0 : f >= FETCH_END ? total : Math.floor(((f - LIST_END) / (FETCH_END - LIST_END)) * total);
+    run.fetched = Math.max(run.fetched, Math.min(total, fetched));
+    run.requests = (f < LIST_END ? Math.floor((f / LIST_END) * run.listRequests) : run.listRequests) + run.fetched;
+    const target = f >= FETCH_END ? total : Math.floor(run.fetched / MOCK_BATCH_SIZE) * MOCK_BATCH_SIZE;
+    while (run.committed < target) commitBatch(run, Math.min(MOCK_BATCH_SIZE, target - run.committed), at);
+    if (f >= 1) finalizeLiveRun(run, at);
+  }
+
+  /** Advance the current run through its job when it has one, so the job and the status always agree. */
+  function settleLiveRun() {
+    const run = currentRun;
+    if (!run) return;
+    if (run.job) jobView(run.job);
+    else advanceLiveRun(run);
+  }
+
+  function runProgress(run: MockLiveRun): LiveSyncProgress | null {
+    if (run.ended || Date.now() < run.liveStart) return null;
+    return {
+      run_id: run.runId,
+      job_id: run.job?.id ?? null,
+      job_kind: run.jobKind,
+      started_at: run.startedAt,
+      updated_at: new Date().toISOString(),
+      stage: run.stage,
+      conversations_seen: run.seen,
+      details_total: run.stage === "list" ? null : run.queue.length,
+      details_fetched: run.fetched,
+      conversations_imported: run.committed,
+      batches_committed: run.batches,
+      requests: run.requests,
+      import_id: run.importId,
     };
+  }
+
+  function liveJobMessage(run: MockLiveRun): string {
+    if (run.stage === "list") return "Listing ChatGPT conversations";
+    return `${run.fetched} of ${run.queue.length} details fetched; ${run.committed} imported`;
+  }
+
+  /** Job end: the pipeline analysed the new conversations; the result carries the run summary. */
+  function finishLiveSync(j: MockJob) {
+    const run = runsByJob.get(j.id);
+    if (!run || !liveSync.last_run) return;
+    analyseFresh(run);
+    const complete = liveSync.last_run.status === "succeeded";
     j.message = complete ? "Live sync and pipeline finished" : "Live sync finished with unverified coverage; pipeline finished";
     j.result = { live_sync: structuredClone(liveSync.last_run) };
+  }
+
+  /** A queued sync that finds another run holding the lock ends busy, leaving that run's progress and summary alone. */
+  function finishBusySync(j: MockJob) {
+    const at = new Date().toISOString();
+    j.message = "Another live sync was running";
+    j.result = {
+      live_sync: {
+        started_at: j.created_at, finished_at: at, status: "busy", inventory_complete: false, requests: 0, conversations_seen: 0,
+        details_fetched: 0, projects_seen: 0, import_id: null, snapshot_id: null, issue: { code: "busy", operation: null, http_status: null },
+        conversations_imported: 0,
+      } satisfies RunSummary,
+    };
+  }
+
+  /** Start a job-backed live run (Sync now, or the hourly `sync`), optionally as if queued `agoMs` back. */
+  function startLiveJob(kind: "chatgpt_sync" | "sync", agoMs = 0): string {
+    settleLiveRun();
+    const id = startJob(kind);
+    if (currentRun && !currentRun.ended) {
+      jobFinishers.set(id, finishBusySync);
+      return id;
+    }
+    const job = jobs.find((x) => x.id === id) as MockJob;
+    if (agoMs) job.created_at = new Date(Date.now() - agoMs).toISOString();
+    const run = createLiveRun(job);
+    runsByJob.set(id, run);
+    currentRun = run;
+    jobFinishers.set(id, finishLiveSync);
+    return id;
   }
 
   function finishProbe(j: MockJob, mode: AuthMode) {
@@ -497,6 +743,13 @@ export function createMockApi(options: MockOptions = {}): Api {
     liveSync.last_probe[mode] = report;
     j.message = report.rows.some((r) => r.ok === false) ? "Connection check finished with failures" : "Connection check finished";
     j.result = { probe: structuredClone(report) };
+  }
+
+  // A run this browser did not start is already under way: listing done or nearly so on the first read.
+  if (scenario === "running_scheduled") {
+    startLiveJob("sync", 0.2 * jobDuration);
+  } else if (scenario === "running_cli") {
+    currentRun = createLiveRun(null, 0.15 * jobDuration);
   }
 
   const settingsState: SettingsResponse = {
@@ -902,9 +1155,18 @@ export function createMockApi(options: MockOptions = {}): Api {
   }
 
   function jobView(j: MockJob): Job {
+    if (j.status === "succeeded" || j.status === "failed" || j.durationMs === 0) {
+      const { durationMs: _d, ...done } = j;
+      return { ...done };
+    }
+    const now = Date.now();
+    const run = runsByJob.get(j.id);
+    if (run) {
+      advanceLiveRun(run, now);
+      if ((j.status as Job["status"]) === "failed") return jobView(j); // stopped upstream
+    }
     const { durationMs, ...rest } = j;
-    if (j.status === "succeeded" || j.status === "failed" || durationMs === 0) return { ...rest };
-    const elapsed = Date.now() - new Date(j.created_at).getTime();
+    const elapsed = now - new Date(j.created_at).getTime();
     const stages = JOB_STAGES[j.kind] ?? ["run"];
     if (elapsed >= durationMs) {
       j.status = "succeeded";
@@ -930,14 +1192,30 @@ export function createMockApi(options: MockOptions = {}): Api {
       return { ...done };
     }
     const frac = elapsed / durationMs;
-    const idx = Math.min(stages.length - 1, Math.floor(frac * stages.length));
+    const queued = elapsed < Math.min(400, durationMs * 0.1);
+    let stage: string | null;
+    let message: string;
+    if (run && !run.ended && now >= run.liveStart) {
+      stage = run.stage;
+      message = liveJobMessage(run);
+    } else if (run && !run.ended) {
+      stage = "inbox";
+      message = "Checking the inbox";
+    } else {
+      // After the live step only the pipeline is left; other jobs walk their stages evenly.
+      const [, liveEnd] = run ? (LIVE_SPAN[j.kind] ?? [0, 0]) : [0, 0];
+      const steps = run ? LIVE_PIPELINE_STAGES : stages;
+      const idx = Math.min(steps.length - 1, Math.max(0, Math.floor(((frac - liveEnd) / (1 - liveEnd)) * steps.length)));
+      stage = steps[idx] ?? null;
+      message = `Running ${stage}…`;
+    }
     return {
       ...rest,
-      status: elapsed < 400 ? "queued" : "running",
+      status: queued ? "queued" : "running",
       started_at: j.created_at,
-      stage: elapsed < 400 ? null : (stages[idx] ?? null),
+      stage: queued ? null : stage,
       progress: round2(frac),
-      message: elapsed < 400 ? "Queued" : `Running ${stages[idx]}…`,
+      message: queued ? "Queued" : message,
     };
   }
 
@@ -993,7 +1271,10 @@ export function createMockApi(options: MockOptions = {}): Api {
           enabled: true,
           interval_minutes: Number(settingsState.sync.interval_minutes),
           next_run: new Date(now + 37 * 60_000).toISOString(),
-          last_run: { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
+          last_run:
+            scenario === "running_scheduled" && currentRun?.job
+              ? { at: currentRun.job.created_at, status: "running" }
+              : { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
         },
         last_import: imports[0]
           ? { id: imports[0].id, imported_at: imports[0].imported_at, source_name: imports[0].source_name, status: imports[0].status }
@@ -1088,8 +1369,7 @@ export function createMockApi(options: MockOptions = {}): Api {
         refuseDuringCooldown();
         const running = activeJob("chatgpt_sync");
         if (running) return { job_id: running.id };
-        const id = startJob("chatgpt_sync");
-        jobFinishers.set(id, finishLiveSync);
+        const id = startLiveJob("chatgpt_sync");
         log("user:admin", "chatgpt_sync.started", "job", id, {});
         return { job_id: id };
       }),
