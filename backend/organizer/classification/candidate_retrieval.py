@@ -33,6 +33,13 @@ see ``scoring``. All scores are uncalibrated.
 
 Vectors come from the ``embeddings`` table when present for the active embedder model and current content hash;
 missing ones are computed on the fly (never written: the vector store belongs to the indexing stage).
+
+Provisional mode (live sync previews, ``provisional=True``) scores a few new conversations against the published
+baseline without loading every member's messages: stored project vectors and profiles, project names, aliases and
+instructions. There is no member kNN, and only the semantic and intent features are anchored, from stored member
+vectors. A project that contains the conversation (now, in the latest snapshot or in its profile) is scored on its
+static metadata only, so the conversation never counts as evidence for its own recommendation. Without any
+profile (a first sync) the known metadata is all there is, and ``NO_MATCH`` stays available.
 """
 
 from __future__ import annotations
@@ -107,13 +114,19 @@ class RetrievalContext:
     feature anchors). Reuse one context for many conversations; it is read-only towards the database."""
 
     def __init__(self, db: Database, embedder: Embedder, *, anchor_sample: int = ANCHOR_SAMPLE,
-                 close_margin: float = CLOSE_MARGIN):
+                 close_margin: float = CLOSE_MARGIN, provisional: bool = False):
         self.db = db
         self.embedder = embedder
         self.close_margin = close_margin
+        self.provisional = provisional
         self._cache: dict[str, _Conv] = {}
+        self._baseline: dict[str, set[str]] = {}
         self.projects = self._load_projects()
         self._member_set = {p: set(info.members) for p, info in self.projects.items()}
+        if provisional:
+            self._build_project_aggregates()  # nothing cached yet: no member-derived aggregates
+            self.anchors = self._provisional_anchors(anchor_sample)
+            return
         self._ensure([c for info in self.projects.values() for c in info.members])
         self._build_project_aggregates()
         self.anchors = self._compute_anchors(anchor_sample)
@@ -319,9 +332,84 @@ class RetrievalContext:
                 ents = ents - Counter([e])
         return list(ents)
 
+    # ------------------------------------------------------------------ provisional mode
+    def _baseline_projects(self, cid: str) -> set[str]:
+        """Projects whose stored profile may already contain `cid`: the latest snapshot's membership and profiles
+        naming it as representative or outlier."""
+        hit = self._baseline.get(cid)
+        if hit is None:
+            hit = {r[0] for r in self.db.query(
+                "SELECT project_id FROM snapshot_conversations WHERE conversation_id = ? AND project_id IS NOT NULL "
+                "AND snapshot_id = (SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1)", (cid,))}
+            for pid, info in self.projects.items():
+                prof = info.profile
+                if prof is not None and (cid in prof.representative_conversation_ids
+                                         or cid in prof.outlier_conversation_ids):
+                    hit.add(pid)
+            self._baseline[cid] = hit
+        return hit
+
+    def _contains(self, cid: str, pid: str) -> bool:
+        return cid in self._member_set.get(pid, set()) or pid in self._baseline_projects(cid)
+
+    def _baseline_centroid(self, pid: str) -> np.ndarray | None:
+        return self._project_vec.get(pid, self._profile_vec.get(pid, self._name_only_vec.get(pid)))
+
+    def _raw_provisional(self, cid: str, pid: str) -> dict[str, float]:
+        c = self._cache[cid]
+        if self._contains(cid, pid):
+            static = self._static_vec.get(pid)
+            semantic, intent = _cos(c.vec, static), _cos(c.intent, static)
+            unique = self._lex.score(c.terms, pid, minus=self._profile_terms.get(pid))
+        else:
+            semantic = _cos(c.vec, self._baseline_centroid(pid))
+            intent = _cos(c.intent, self._profile_vec.get(pid, self._name_only_vec.get(pid)))
+            lex = self._lex.score(c.terms, pid)
+            ent = entity_overlap(c.entities, self._profile_entities.get(pid, []))
+            unique = lex if ent is None else 0.5 * lex + 0.5 * ent
+        title = 0.0
+        if c.title_tri:
+            title = max((dice(c.title_tri, t) for t in self._name_tris.get(pid, [])), default=0.0)
+        return {"semantic_alignment": semantic, "intent_alignment": intent, "representative_similarity": 0.0,
+                "unique_entities": unique, "title_similarity": title}
+
+    def _provisional_anchors(self, sample_size: int) -> dict[str, tuple[float, float] | None]:
+        """Anchors for the semantic and intent features from stored member vectors (no member messages)."""
+        members = sorted((c, p) for p, info in self.projects.items() for c in info.members)
+        if len(members) > sample_size:
+            step = -(-len(members) // sample_size)
+            members = members[::step]
+        model = self.embedder.model_id
+        ids = [c for c, _ in members]
+        conv = _data.read_vectors(self.db, "conversation", model, ids)
+        intents = _data.read_vectors(self.db, "intent", model, ids)
+        active = [p for p, info in self.projects.items() if info.is_active]
+        other: dict[str, list[float]] = defaultdict(list)
+        for cid, p0 in members:
+            vec = conv.get(cid, (None, ""))[0]
+            ivec = intents.get(cid, (None, ""))[0]
+            for pid in active:
+                if pid == p0:
+                    continue
+                centroid = self._baseline_centroid(pid)
+                if vec is not None and centroid is not None and vec.shape == centroid.shape:
+                    other["semantic_alignment"].append(_cos(vec, centroid))
+                target = self._profile_vec.get(pid, self._name_only_vec.get(pid))
+                if ivec is not None and target is not None and ivec.shape == target.shape:
+                    other["intent_alignment"].append(_cos(ivec, target))
+        anchors: dict[str, tuple[float, float] | None] = dict.fromkeys(HEURISTIC_FEATURES)
+        for f, vals in other.items():
+            if len(vals) >= _MIN_ANCHOR_POINTS:
+                mu, sd = float(np.mean(vals)), float(np.std(vals))
+                if sd >= _MIN_ANCHOR_SD:
+                    anchors[f] = (mu, sd)
+        return anchors
+
     # ------------------------------------------------------------------ features
     def _raw(self, cid: str, pid: str) -> dict[str, float]:
         """Un-anchored similarities of one conversation to one project (leave-one-out for members)."""
+        if self.provisional:
+            return self._raw_provisional(cid, pid)
         c = self._cache[cid]
         info = self.projects[pid]
         member = cid in self._member_set.get(pid, set())

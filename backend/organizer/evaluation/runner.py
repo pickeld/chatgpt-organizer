@@ -36,7 +36,7 @@ from ..classification.confidence_calibrator import (
     log_loss,
     run_scoring_fingerprint,
 )
-from ..classification.results import result_from_row, runner_up_probability
+from ..classification.results import not_provisional, result_from_row, runner_up_probability
 from ..config import Settings
 from ..models import NO_MATCH, ClassificationResult
 from ..storage.db import Database, dumps, new_id, utcnow
@@ -112,9 +112,9 @@ def _collect(db: Database, dataset: str, scoring_fp: str | None) -> _Collected:
     def build(rows: dict[str, Any], *, pre_label: bool) -> list[Labelled]:
         items = []
         for cid, lab in sorted(rows.items()):
-            results = db.query("SELECT r.*, c.language AS conv_language FROM classification_results r "
+            results = db.query("SELECT r.*, c.language AS conv_language FROM classification_results r "  # noqa: S608
                                "JOIN conversations c ON c.id = r.conversation_id "
-                               "WHERE r.conversation_id = ? AND r.raw_score IS NOT NULL "
+                               f"WHERE r.conversation_id = ? AND r.raw_score IS NOT NULL AND {not_provisional('r')} "
                                "ORDER BY r.created_at DESC, r.rowid DESC", (cid,))
             if not results:
                 out.unclassified += 1

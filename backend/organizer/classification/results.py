@@ -16,6 +16,21 @@ ERROR_NOTE = NOTE + "classification failed"
 
 MEMBERSHIP_UNKNOWN_NOTE = NOTE + "current project membership is unknown in the source"
 
+# Live sync previews: a classification run whose stats say `provisional: true` (its fingerprint carries this prefix,
+# so the next ordinary pass re-classifies). Its results are shown, badged, but never feed planning, evaluation or
+# calibration.
+PROVISIONAL_PREFIX = "provisional:"
+PROVISIONAL_RUNS_SQL = "SELECT id FROM classification_runs WHERE json_extract(stats, '$.provisional') = 1"
+
+
+def not_provisional(alias: str = "r") -> str:
+    """SQL condition: the result row `alias` does not come from a provisional run."""
+    return f"({alias}.run_id IS NULL OR {alias}.run_id NOT IN ({PROVISIONAL_RUNS_SQL}))"
+
+
+def provisional_runs(db: Database) -> set[str]:
+    return {r[0] for r in db.query(PROVISIONAL_RUNS_SQL)}
+
 
 def runner_up_probability(confidence: float, runner_calibrated: float | None) -> float | None:
     """Calibrated probability that the runner-up is the right project, on a sound basis.
