@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import functools
 import threading
+import time
 from datetime import timedelta
 
+import httpx
 import pytest
 from chatgpt_fakes import WALL, FakeChatGPT, env_with
 from fastapi.testclient import TestClient
@@ -25,7 +27,12 @@ from organizer.discovery import chatgpt_sync
 from organizer.discovery import sync as sync_mod
 from organizer.discovery.chatgpt_sync import _iso, _parse_iso, record_run
 from organizer.scheduler import catch_up
-from organizer.scheduler.jobs import SYNC_FOLLOWUP_ID, SYNC_JOB_ID, SyncScheduler
+from organizer.scheduler.jobs import (
+    DUE_TOLERANCE_SECONDS,
+    SYNC_FOLLOWUP_ID,
+    SYNC_JOB_ID,
+    SyncScheduler,
+)
 from organizer.storage.db import new_id
 from test_service_chatgpt_sync import H
 
@@ -71,6 +78,7 @@ class Harness:
         self.runner = runner or JobRunner(db)
         self.sends: list[tuple[str, float]] = []
         self.rate_limit: tuple[str, int] | None = None  # (operation, nth request) answered 429, Retry-After 1800
+        self.fail_from: tuple[str, int, str] | None = None  # (operation, nth request, "5xx" | "transport") onwards
         fake.on_request = self._hook
         self.sched: SyncScheduler | None = None
 
@@ -78,6 +86,10 @@ class Harness:
         self.sends.append((op, self.T()))
         if self.rate_limit and op == self.rate_limit[0] and self.fake.count(op) == self.rate_limit[1]:
             self.fake.statuses[op] = (429, {"retry-after": "1800"}, b"{}")
+        if self.fail_from and op == self.fail_from[0] and self.fake.count(op) >= self.fail_from[1]:
+            if self.fail_from[2] == "transport":
+                raise httpx.ConnectError("synthetic network failure")
+            self.fake.statuses[op] = (502, {}, b"{}")
 
     def live_kwargs(self) -> dict:
         return {"transport": self.fake.transport(), "env": self.env, "clock": self.T, "sleep": self.T.sleep,
@@ -108,7 +120,7 @@ class Harness:
         return None if jid is None else self.runner.wait(jid, 120)
 
     def heal(self) -> None:
-        self.rate_limit = None
+        self.rate_limit = self.fail_from = None
         self.fake.statuses.clear()
 
     def sends_since(self, t: float) -> list[tuple[str, float]]:
@@ -141,6 +153,15 @@ def retry_at(db) -> float:
 
 def finished(db) -> float:
     return _parse_iso(last_run(db)["finished_at"])
+
+
+def db_rows(db) -> tuple[list[dict], list[dict]]:
+    return ([dict(r) for r in db.query("SELECT * FROM sync_state ORDER BY id")],
+            [dict(r) for r in db.query("SELECT * FROM jobs ORDER BY id")])
+
+
+def sync_jobs(db) -> int:
+    return int(db.scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'sync'") or 0)
 
 
 def attempt(db, T, *, status="partial", code="rate_limited", requests=10, fetched=2, retry_in=1800.0,
@@ -475,12 +496,14 @@ def test_sync_now_reconciles_and_a_get_never_arms(live, T, monkeypatch):
         try:
             # A 429 stored by another process (the CLI): a GET reports it but never arms or sends.
             attempt(app.db, T)
+            before = db_rows(app.db)
             st = api.get("/api/status").json()
             assert s.catch_up_at() is None and fake.requests == []
             assert st["scheduler"]["next_run_reason"] == "interval"
             assert st["live_sync"]["next_run"]["reason"] == "interval"
             assert _parse_iso(st["live_sync"]["next_run"]["at"]) >= retry_at(app.db)
             assert api.get("/api/chatgpt/status").json()["next_run"] == st["live_sync"]["next_run"]
+            assert db_rows(app.db) == before  # sync_state (both rows) and jobs: untouched by the GETs
 
             # Sync now, after the cooldown, hits a 429: its job reconciles the one-shot.
             T.now = retry_at(app.db) + 600
@@ -501,6 +524,280 @@ def test_sync_now_reconciles_and_a_get_never_arms(live, T, monkeypatch):
             assert st["live_sync"]["next_run"] == {"at": _iso(retry_at(app.db) + JITTER), "reason": "catch_up"}
             assert st["live_sync"]["backlog"] == state(app.db)["checkpoint"]["pending_details"] > 0
             assert s._sched.get_job(SYNC_FOLLOWUP_ID) is not None
+
+            # A connection check just before the catch-up hits a 429: the probe's job moves the one-shot.
+            first = retry_at(app.db)
+            T.now = first + 10
+            harness.heal()
+
+            def every_request_429(op, req):
+                harness._hook(op, req)
+                fake.statuses[op] = (429, {"retry-after": "1800"}, b"{}")
+
+            fake.on_request = every_request_429
+            kw = {k: v for k, v in harness.live_kwargs().items() if k != "env"}
+            with monkeypatch.context() as m:
+                m.setattr(routes_chatgpt, "_check_cooldown", lambda _db: None)
+                m.setattr(chatgpt_sync, "run_probe", functools.partial(chatgpt_sync.run_probe, **kw))
+                r = api.post("/api/chatgpt/probe", json={"auth_mode": "bearer_only"}, headers=H)
+                assert r.status_code == 202
+                app.runner.wait(r.json()["job_id"], 120)
+            assert retry_at(app.db) >= T() + 1800 > first
+            assert s.catch_up_at() == retry_at(app.db) + JITTER
         finally:
             s.shutdown()
             app.scheduler = None
+
+
+# --------------------------------------------------------------------------- after review: never a loop
+
+
+def rate_limited_once(h: Harness, *, first_run_delay=timedelta(hours=1)) -> None:
+    h.start(first_run_delay=first_run_delay)
+    h.rate_limit = ("get_conversation", h.fake.count("get_conversation") + 8)
+    h.tick()
+    assert last_run(h.db)["issue"]["code"] == "rate_limited" and h.sched.catch_up_at() is not None
+    h.heal()
+
+
+def test_a_catch_up_that_crashes_after_its_listings_is_used_once(h, db, T, monkeypatch):
+    rate_limited_once(h)
+    before = last_run(db)["started_at"]
+
+    def boom(*_a, **_k):
+        raise RuntimeError("an unexpected local bug after the listings")
+
+    monkeypatch.setattr(chatgpt_sync, "select_details", boom)
+    mark = len(h.sends)
+    res = h.fire()
+    assert res["status"] == "failed" and len(h.sends) > mark  # it crawled the listings once
+    assert last_run(db)["started_at"] == before  # the crash left no new summary
+    assert h.sched.catch_up_at() is None and h.sched.last_decision.why == "already_dispatched"
+    sent = len(h.sends)
+    T.now += 600
+    assert h.sched.reconcile().why == "already_dispatched" and h.sched.catch_up_at() is None
+    h.start()  # a restart: still used
+    assert h.sched.catch_up_at() is None and len(h.sends) == sent
+
+
+def test_a_sync_job_that_raises_drops_the_pending_catch_up(h, db, T, monkeypatch):
+    rate_limited_once(h)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("an unexpected local bug in the inbox scan")
+
+    monkeypatch.setattr(sync_mod, "inbox_candidates", boom)
+    mark = len(h.sends)
+    assert h.tick()["status"] == "failed"
+    assert h.sched.catch_up_at() is None and h.sched.last_decision.why == "local_failure"
+    assert len(h.sends) == mark
+
+
+@pytest.mark.parametrize("contender", ["outbound_lock", "import_lock"])
+def test_a_busy_catch_up_is_used_once(h, db, T, contender):
+    from organizer.services import lazy
+
+    rate_limited_once(h)
+    if contender == "outbound_lock":  # e.g. a CLI `organizer sync` or a probe holds it
+        held = chatgpt_sync.outbound_lock(h.settings)
+    else:  # an inbox import in another process
+        h.settings.inbox_dir.mkdir(parents=True, exist_ok=True)
+        (h.settings.inbox_dir / "export.json").write_text("[]", encoding="utf-8")
+        held = lazy("integrations.export_importer").import_lock(db)
+    jobs, mark = sync_jobs(db), len(h.sends)
+    with held:
+        res = h.fire()
+        if contender == "outbound_lock":
+            assert res["result"]["live_sync"]["status"] == "busy"
+        else:
+            assert res["result"]["status"] == "busy" and res["result"]["live_sync"] is None
+        assert h.sched.catch_up_at() is None and h.sched.last_decision.why == "already_dispatched"
+        for _ in range(3):
+            T.now += 120
+            h.sched.reconcile()
+            assert h.sched.catch_up_at() is None
+    assert len(h.sends) == mark and sync_jobs(db) == jobs + 1
+
+
+def test_a_failed_attempt_never_resets_the_low_progress_streak(sched, db, T):
+    s = sched.start()
+    for _ in range(3):
+        attempt(db, T, fetched=2)
+        s.reconcile()
+        T.now = retry_at(db) + 120
+    assert catch_up.load_row(db)["streak"] == 3
+    attempt(db, T, status="failed", code="coverage_unverified", fetched=0, retry_in=0)
+    s.reconcile()
+    assert catch_up.load_row(db)["streak"] == 3
+    attempt(db, T, status="failed", code="transport_error", requests=3, fetched=0, retry_in=0)
+    s.reconcile()
+    assert catch_up.load_row(db)["streak"] == 4  # an error stop counts as low progress
+    T.now += HOUR
+    attempt(db, T, fetched=2)
+    assert s.reconcile().why == "low_progress" and s.catch_up_at() is None
+    # A landed attempt that leaves nothing to catch up on resets it.
+    attempt(db, T, status="succeeded", code=None, import_id="imp_done", pending=0, fetched=2, retry_in=0)
+    s.reconcile()
+    assert catch_up.load_row(db)["streak"] == 0 and sched.sends == []
+
+
+@pytest.mark.parametrize(("failure", "code"), [("5xx", "upstream_error"), ("transport", "transport_error")])
+def test_an_error_stop_after_progress_waits_15_minutes_and_ends(h, db, T, failure, code):
+    h.start(first_run_delay=timedelta(hours=12))
+    h.fail_from = ("get_conversation", h.fake.count("get_conversation") + 7, failure)
+    h.tick()
+    s = last_run(db)
+    assert s["issue"]["code"] == code and s["details_fetched"] >= 5 and s["import_id"]
+    assert state(db)["checkpoint"]["pending_details"] > 0 and state(db).get("retry_at") is None
+    starts, gaps = [], []
+    for _ in range(6):
+        at = h.sched.catch_up_at()
+        if at is None:
+            break
+        end = finished(db)
+        gaps.append(at - end)
+        h.heal()
+        h.fail_from = ("get_conversation", h.fake.count("get_conversation") + 7, failure)
+        mark = len(h.sends)
+        h.fire()
+        assert last_run(db)["issue"]["code"] == code
+        starts.append(min(t for _, t in h.sends[mark:]))
+        assert starts[-1] >= end + catch_up.DEFAULT_COOLDOWN_SECONDS
+    assert gaps == [900 + JITTER, 1800 + JITTER, 2700 + JITTER]
+    assert h.sched.last_decision.why == "low_progress" and h.sched.catch_up_at() is None
+
+
+def test_the_daily_cap_with_real_sends_and_the_running_job_not_counting_itself(h, db, T):
+    h.settings.organizer.sync.catch_up_max_runs_per_day = 3
+    rate_limited_once(h, first_run_delay=timedelta(hours=12))
+    crawls = [h.sends[-1][1]]
+    for _ in range(4):
+        if h.sched.catch_up_at() is None:
+            break
+        h.rate_limit = ("get_conversation", h.fake.count("get_conversation") + 7)  # healthy: 6 details each
+        mark = len(h.sends)
+        res = h.fire()
+        assert res["result"] != {"skipped": "catch_up_not_due"}  # the third job, at 2 of 3, runs
+        assert len(h.sends) > mark and last_run(db)["issue"]["code"] == "rate_limited"
+        crawls.append(h.sends[-1][1])
+        h.heal()
+    assert len(crawls) == 3 and sync_jobs(db) == 3
+    assert h.sched.last_decision.why == "daily_cap" and h.sched.catch_up_at() is None
+
+
+def test_the_low_progress_backoff_with_real_sends(h, db, T):
+    rate_limited_once(h, first_run_delay=timedelta(hours=12))
+    h.rate_limit = None
+    firsts = []
+    for _ in range(5):
+        at = h.sched.catch_up_at()
+        if at is None:
+            break
+        cooldown = retry_at(db)
+        h.rate_limit = ("get_conversation", h.fake.count("get_conversation") + 2)  # one detail, then 429
+        mark = len(h.sends)
+        h.fire()
+        firsts.append(min(t for _, t in h.sends[mark:]) - cooldown)
+        h.heal()
+    # The first attempt (the tick) fetched 7: healthy. Then 1 each: streak 1, 2, 3, then hourly only.
+    assert [round(f) for f in firsts] == [JITTER, JITTER, 900 + JITTER, 1800 + JITTER]
+    assert h.sched.last_decision.why == "low_progress" and h.sched.catch_up_at() is None
+
+
+def test_a_backlog_that_does_not_shrink_never_chains(sched, db, T):
+    s = sched.start()
+    kw = {"code": "coverage_unverified", "retry_in": 0, "fetched": 40}
+    attempt(db, T, import_id="imp_a", pending=12, **kw)
+    assert s.reconcile().why == "catch_up"
+    attempt(db, T, import_id="imp_b", pending=12, **kw)
+    assert s.reconcile().why == "backlog_not_shrinking" and s.catch_up_at() is None
+    attempt(db, T, import_id="imp_c", pending=15, **kw)
+    assert s.reconcile().why == "backlog_not_shrinking"
+    attempt(db, T, import_id="imp_d", pending=9, **kw)
+    assert s.reconcile().why == "catch_up" and s.catch_up_at() is not None
+    # A 429 or a used-up budget still chains whatever the backlog did.
+    attempt(db, T, import_id="imp_e", pending=9, retry_in=1800, fetched=40)
+    assert s.reconcile().why == "catch_up"
+    assert sched.sends == []
+
+
+def test_an_interval_tick_merged_into_a_stale_catch_up_keeps_its_inbox_scan(sched, db, T):
+    s = sched.start()
+    attempt(db, T)
+    s.reconcile()
+    release = threading.Event()
+    blocker = sched.runner.submit("chatgpt_sync", lambda _ctx: release.wait(10) and {})
+    T.now = s.catch_up_at()
+    queued = s.dispatch_catch_up()
+    assert s.enqueue_sync() == queued  # the hourly tick merged into it
+    attempt(db, T, status="succeeded", code=None, retry_in=0, fetched=40)  # Sync now landed meanwhile
+    release.set()
+    sched.runner.wait(blocker)
+    res = sched.runner.wait(queued)["result"]
+    assert "files_seen" in res and res["live_sync"] == {"skipped": "min_gap"}
+    assert sched.sends == [] and s.catch_up_at() is None
+
+
+def test_a_refusal_that_sent_nothing_does_not_start_the_min_gap(h, db, T):
+    h.settings.live_sync.max_requests_per_run = 30
+    h.start()
+    h.tick()
+    assert last_run(db)["issue"]["code"] == "budget_exhausted"
+    T.now = finished(db) + GAP + 10
+    refusal = chatgpt_sync.summary(_iso(T()), "failed", issue=chatgpt_sync._issue("not_configured"))
+    record_run(db, refusal, actor="test")
+    T.now += 30
+    mark = len(h.sends)
+    assert "status" in h.tick()["result"]["live_sync"] and len(h.sends) > mark
+
+
+def test_sync_now_and_the_cli_bypass_the_min_gap(h, db, T):
+    from organizer.cli import ACTOR
+
+    h.settings.live_sync.max_requests_per_run = 30
+    h.start()
+    h.tick()
+    T.now = finished(db) + 60
+    mark = len(h.sends)
+    assert h.tick()["result"]["live_sync"] == {"skipped": "min_gap"} and len(h.sends) == mark
+    res = sync_mod.run_sync(db, h.settings, actor=ACTOR, min_file_age=0, live_kwargs=h.live_kwargs())
+    assert res["live_sync"]["status"] in ("succeeded", "partial") and len(h.sends) > mark
+    T.now = finished(db) + 60
+    mark = len(h.sends)
+    res = chatgpt_sync.run_live_ingest(db, h.settings, actor="admin", **h.live_kwargs())
+    assert res["live_sync"]["status"] in ("succeeded", "partial") and len(h.sends) > mark
+
+
+def test_a_real_scheduler_fires_the_one_shot_and_reconciles(db, live):
+    """The real BackgroundScheduler on the real clock, with a short DateTrigger."""
+    live.organizer.sync.catch_up_min_gap_minutes = 0
+    live.live_sync.min_interval_seconds = 0
+    live.live_sync.detail_min_interval_seconds = 0
+    fake, env, sends = FakeChatGPT(), env_with(), []
+    fake.on_request = lambda op, _req: sends.append((op, time.time()))
+    runner = JobRunner(db)
+    s = SyncScheduler(db, runner, lambda: live, env=env, jitter=lambda _a: 1.0,
+                      sync_kwargs={"min_file_age": 0, "live_kwargs": {"transport": fake.transport(), "env": env}})
+    run = chatgpt_sync.summary(_iso(time.time() - 60), "partial", requests=10, details_fetched=2,
+                               issue=chatgpt_sync._issue("rate_limited"))
+    record_run(db, run, actor="test", retry_at=time.time() + 1.0)  # stored by another process
+    t0 = time.time()
+    s.start(first_run_delay=timedelta(hours=1))
+    try:
+        at = s.catch_up_at()
+        assert at is not None and 1.0 <= at - t0 <= 4.0, s.last_decision
+        deadline, job = time.time() + 60, None
+        while time.time() < deadline:
+            row = db.one("SELECT id, status FROM jobs WHERE kind = 'sync' ORDER BY created_at DESC LIMIT 1")
+            if row is not None and row["status"] in ("succeeded", "failed"):
+                job = runner.get(row["id"])
+                break
+            time.sleep(0.05)
+        assert job is not None and job["status"] == "succeeded", job
+        assert job["result"]["live_sync"]["status"] == "succeeded"
+        assert sends and sends[0][1] >= at - DUE_TOLERANCE_SECONDS
+        assert s.catch_up_at() is None and s.last_decision.why == "no_trigger"
+        assert s._sched.get_job(SYNC_FOLLOWUP_ID) is None
+    finally:
+        s.shutdown()
+        runner.stop()
