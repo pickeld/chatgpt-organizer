@@ -276,3 +276,59 @@ cd frontend && npm ci && npm run lint && npm run typecheck && npm test && npm ru
 - Compare provisional with final changes in Review, and check that reviewed, unchanged chats do not reopen.
 - This rollout does not resolve encryption at rest or secure erasure.
 - No implementation decision blocks the three branches.
+
+## Changes from the plan
+
+Piece A (branch `feat/live-classify-a`). Where the plan left a choice open, or the code needed more than it said:
+
+- **Preview analysis uses the configured analyzer.** `run_live_batch` analyses with `make_llm(settings)`, the
+  same analyzer as the final pass, and stores the result. Only classification uses the heuristic scorer. A
+  heuristic analysis stored mid-run would otherwise be reused by the final pass (it is keyed by content hash) and
+  silently replace the LLM analysis. With an LLM configured, batch content therefore goes to it during the sync.
+  This is the same data the final pass would send, sent earlier.
+- **Keyword model.** The worker builds it once, before its first batch, from every conversation then in the
+  database, one conversation at a time (`stream_keyword_model`). That is the published baseline plus the first
+  batch; on a cold start, it is the first batch alone. Later batches are not added.
+- **Provisional retrieval anchors.** "Without rebuilding corpus anchors" is read as "no member messages". Only
+  the semantic and intent features are anchored, from stored member conversation vectors and cached intent
+  vectors. The other features are clamped, `representative_similarity` is 0 (no member kNN), and the lexical
+  document has no member terms. A project "contains" the chat when it is a member now, in the latest snapshot, or
+  a representative or outlier in the project's profile.
+- **Bounded drain.** The plan does not bound the drain. After `DRAIN_LIMIT_SECONDS` (1800 s), batches not started
+  are dropped. After a further `DRAIN_GRACE_SECONDS` (30 s), the import goes on without the batch still running;
+  the pipeline guard keeps it apart from the final pass, and a late preview never replaces a current result. A
+  dropped batch is an import warning.
+- **Guard wait.** A preview batch waits `LIVE_BATCH_GUARD_TIMEOUT` (60 s) for the pipeline guard. `run_pipeline`
+  waits without a limit; that cannot deadlock, because no pipeline path takes the import lock.
+- **In-memory databases** (`:memory:`, tests only) get no preview worker, because a single shared connection
+  cannot serve two threads.
+- **Planner.** A latest result from a provisional run is skipped entirely (skip reason `provisional`). This
+  includes a human decision made on it: that decision is planned after the final pass replaces the preview, and
+  it carries over through the existing same-content rule. Executor checks are unchanged, and a preview latest at
+  apply time can only make an auto item `STALE`.
+- **API review queue.** For decisions that carry a `result_id`, the timestamp rule is replaced by the
+  same-content rule, which matches `evaluation.labels.review_queue`. A late decision on an older result no
+  longer hides a newer result whose content changed. Decisions without a `result_id` keep the timestamp rule.
+- **First-detail flush** applies whether or not previews run. Batch boundaries are now "first accepted detail
+  alone, then `batch_size`". The batching and hardening tests were updated for the new boundaries.
+- **Job message** gains `; N classified` once N > 0.
+- **Status defaults for B.** `chatgpt_sync.live_sync_status` returns `next_run: null` and `backlog: null`, and
+  the `services.get_status` fallback scheduler returns `next_run_reason: null`. B's routes overwrite them. The
+  schemas declare all three. `tests/test_service_chatgpt_sync.py::test_api_status_contract` now lists the new
+  keys; B may touch the same assertion.
+- **`classification_revision`** is `r<max rowid>.<count>` of `classification_results`. It is opaque to clients.
+- **Chunker.** `build_chunks` still writes chunk rows when called, but no pipeline stage calls it. The `chunks`
+  table stays empty after migration 0005.
+- **No preview kill switch.** Adding one would mean config and Compose changes, which B owns. If one is wanted,
+  it should be a B follow-up (see Open risks).
+
+### Open risks
+
+- On 2 CPUs with 3 GiB, measure time to first classification, drain time, peak RSS and swap. The worker's
+  embedding competes with nothing on the reader thread (it mostly sleeps between paced requests), but it
+  competes with any concurrent request work.
+- The import lock can be held through the drain, at most about 30.5 minutes. An export upload in that window
+  gets `ImportBusy`.
+- After an unexpected error, the batch that was running finishes on its daemon thread after the import lock is
+  released. The pipeline guard serializes it with the final pass.
+- `stream_keyword_model` reads the whole corpus once per run on the worker thread.
