@@ -9,7 +9,8 @@ interface ProgressProps extends ComponentPropsWithoutRef<typeof ProgressPrimitiv
 
 /**
  * Determinate for a number 0–100. `value={null}` is indeterminate: Radix then omits aria-valuenow (no made-up
- * percentage), and the bar slides, or holds still and dimmed under prefers-reduced-motion.
+ * percentage), and the bar slides, or under prefers-reduced-motion holds still as a full-width striped fill, which
+ * does not read as "almost done".
  */
 export const Progress = forwardRef<ElementRef<typeof ProgressPrimitive.Root>, ProgressProps>(
   ({ className, value, indicatorClassName, ...props }, ref) => {
@@ -20,7 +21,7 @@ export const Progress = forwardRef<ElementRef<typeof ProgressPrimitive.Root>, Pr
           className={cn(
             "h-full rounded-full bg-primary",
             indeterminate
-              ? "w-1/3 animate-progress-indeterminate motion-reduce:w-full motion-reduce:animate-none motion-reduce:opacity-40"
+              ? "w-1/3 animate-progress-indeterminate motion-reduce:w-full motion-reduce:animate-none motion-reduce:bg-transparent motion-reduce:bg-progress-stripes"
               : "w-full flex-1 transition-transform duration-500",
             indicatorClassName,
           )}

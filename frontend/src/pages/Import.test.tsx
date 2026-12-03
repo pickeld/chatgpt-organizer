@@ -166,17 +166,26 @@ describe("Import page: live sync progress", () => {
     const line = await screen.findByTestId("live-sync-run");
     expect(line).toHaveTextContent("Scheduled sync");
     expect(line).toHaveTextContent("Listing conversations");
-    expect(line).toHaveTextContent("Started by the hourly schedule");
+    // The interval comes from /api/status (the mock's sync.interval_minutes), not a hard-coded "hourly".
+    await waitFor(() => expect(line).toHaveTextContent("Started by the schedule (every 60 min)"));
     expect(line).toHaveTextContent(/appear in Organizer as each batch is imported; analysis runs once, after the last batch/);
     const bar = within(line).getByRole("progressbar");
     expect(bar).toHaveAttribute("data-state", "indeterminate");
     expect(bar).not.toHaveAttribute("aria-valuenow");
     expect(bar).toHaveAttribute("aria-valuetext", "Listing conversations");
+    // Still under reduced motion: a static striped fill, not a dim bar that reads as nearly done.
+    expect(bar.firstElementChild).toHaveClass("motion-reduce:animate-none", "motion-reduce:w-full", "motion-reduce:bg-progress-stripes");
     expect(syncButton()).toBeDisabled();
     expect(probeButton()).toBeDisabled();
     expect(syncButton()).toHaveAttribute("aria-describedby", "live-sync-running");
     expect(screen.getByText("Previous attempt")).toBeInTheDocument();
+    expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Running");
     expect(screen.queryByTestId("live-sync-job")).not.toBeInTheDocument();
+    // One polite region for the card, mounted before the run line and kept after it goes.
+    const announcer = screen.getByTestId("live-sync-announcer");
+    expect(announcer).toHaveAttribute("aria-live", "polite");
+    expect(announcer).toHaveTextContent("Scheduled sync: listing conversations.");
+    expect(line.querySelector("[aria-live]")).toBeNull();
 
     await reread(2300); // live fraction 0.5: 3 of 8 fetched, first batch committed
     await waitFor(() => expect(screen.getByTestId("live-sync-counts")).toHaveTextContent("3 of 8 details fetched · 3 imported"));
@@ -184,14 +193,43 @@ describe("Import page: live sync progress", () => {
     expect(fetching).toHaveAttribute("data-state", "loading");
     expect(fetching).toHaveAttribute("aria-valuenow", "37.5");
     expect(fetching).toHaveAttribute("aria-valuetext", "3 of 8 details fetched");
-    expect(screen.getByTestId("live-sync-run")).toHaveTextContent("38%");
+    expect(screen.getByTestId("live-sync-run")).toHaveTextContent("38% of details");
+    expect(announcer).toHaveTextContent("Scheduled sync: reading from chatgpt. 3 conversations imported so far.");
 
     await reread(8001);
     await waitFor(() => expect(screen.queryByTestId("live-sync-run")).not.toBeInTheDocument());
     expect(screen.queryByText("Previous attempt")).not.toBeInTheDocument();
     expect(within(screen.getByTestId("live-sync-last-run")).getByText("Imported").nextSibling).toHaveTextContent("8");
     expect(syncButton()).toBeEnabled();
+    expect(screen.getByTestId("live-sync-announcer")).toBe(announcer);
+    expect(announcer).toHaveTextContent("Scheduled sync finished. 8 conversations imported.");
     for (const t of Object.values(toasts)) expect(t).not.toHaveBeenCalled();
+  });
+
+  it("labels the run's own fresh summary as the last attempt while its pipeline runs, and does not poll the job during its live step", async () => {
+    // The seeded summary is from 50 minutes ago; Sync now's 10 s job has its live step 1–6.5 s, then the pipeline.
+    const { user, reread, queryClient } = await setupAt("succeeded");
+    await user.click(syncButton());
+    await waitFor(() => expect(toasts.info).toHaveBeenCalled());
+    await reread(500); // queued, no `running` yet: the summary on screen is the previous one
+    expect(screen.getByText("Previous attempt")).toBeInTheDocument();
+    expect(screen.getByTestId("live-sync-announcer")).toHaveTextContent(/^Live sync: (waiting|listing conversations)\./);
+
+    await reread(3500);
+    await waitFor(() => expect(screen.getByTestId("live-sync-counts")).toHaveTextContent("3 imported"));
+    expect(screen.getByText("Previous attempt")).toBeInTheDocument();
+    const jobQuery = queryClient.getQueryCache().findAll({ queryKey: ["jobs"] }).find((q) => q.queryKey.length === 2 && q.queryKey[1]);
+    expect(jobQuery?.isDisabled()).toBe(true); // the status carries this step
+
+    await reread(7000); // the live step finalized this run; its job is in `analyze`
+    await act(() => queryClient.refetchQueries({ queryKey: qk.jobs }));
+    await waitFor(() => expect(screen.getByTestId("live-sync-job")).toHaveTextContent("Analysing conversations"));
+    expect(jobQuery?.isDisabled()).toBe(false);
+    expect(screen.queryByText("Previous attempt")).not.toBeInTheDocument();
+    const lastRun = screen.getByTestId("live-sync-last-run");
+    expect(within(lastRun).getByText("Last attempt")).toBeInTheDocument();
+    expect(within(lastRun).getByText("Imported").nextSibling).toHaveTextContent("8");
+    expect(screen.getByTestId("live-sync-announcer")).toHaveTextContent("Live sync: analysing conversations.");
   });
 
   it("shows its own run's batches in a single line, then the pipeline, then a toast with the imported count", async () => {
@@ -209,6 +247,7 @@ describe("Import page: live sync progress", () => {
     await act(() => queryClient.refetchQueries({ queryKey: qk.jobs }));
     await waitFor(() => expect(screen.getByTestId("live-sync-job")).toHaveTextContent("Analysing conversations"));
     expect(screen.queryByTestId("live-sync-counts")).not.toBeInTheDocument();
+    expect(screen.queryByText("Previous attempt")).not.toBeInTheDocument(); // the summary on screen is this run's
 
     vi.setSystemTime(t0 + 10_001);
     await act(() => queryClient.refetchQueries({ queryKey: qk.jobs }));
@@ -249,6 +288,15 @@ describe("Import page: live sync progress", () => {
 });
 
 describe("Import page: live sync outcomes and older servers", () => {
+  it("shows no kept line when a partial stop kept nothing", async () => {
+    const api = createMockApi({ latencyMs: 0, liveSync: "rate_limited_partial" });
+    const real = await api.liveSyncStatus();
+    vi.spyOn(api, "liveSyncStatus").mockResolvedValue({ ...real, last_run: { ...(real.last_run as NonNullable<typeof real.last_run>), conversations_imported: 0 } });
+    renderWithProviders(<ImportPage />, { api, route: "/import" });
+    expect(await screen.findByTestId("live-sync-issue")).toHaveTextContent("Rate limited");
+    expect(screen.queryByTestId("live-sync-kept")).not.toBeInTheDocument();
+  });
+
   it("shows a partial stop with its hint and the count that landed", async () => {
     await setup("rate_limited_partial");
     expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Cooling down");

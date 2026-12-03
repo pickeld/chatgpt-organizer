@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { errorMessage, isApiError, parseRetryAfter } from "@/api/errors";
-import { isJobActive, liveSyncRunOf, useLiveSyncJob, useLiveSyncStatus, useStartLiveSync, useStartLiveSyncProbe } from "@/api/queries";
+import { isJobActive, liveSyncRunOf, useLiveSyncJob, useLiveSyncStatus, useStartLiveSync, useStartLiveSyncProbe, useStatus } from "@/api/queries";
 import {
   AUTH_MODES,
   type AuthMode,
@@ -40,8 +40,10 @@ import {
   issueHint,
   issueLabel,
   keptText,
+  LIVE_STAGE_LABELS,
   liveAnnouncement,
   liveCountsText,
+  liveEndAnnouncement,
   liveProgressFraction,
   liveRunLabel,
   liveStageLabel,
@@ -112,15 +114,24 @@ function useDoneToast(job: Job | undefined, notify: (j: Job) => void) {
   }, [job, notify]);
 }
 
+/** A sync job's live stages read as the run line does; the rest (inbox, pipeline, probe) use the job labels. */
+function jobStageLabel(job: Job): string {
+  const live = (job.kind === "chatgpt_sync" || job.kind === "sync") && job.stage !== null && job.stage in LIVE_STAGE_LABELS;
+  return live ? liveStageLabel(job.stage) : stageLabel(job.stage);
+}
+
+function jobState(job: Job): string {
+  if (isJobActive(job)) return jobStageLabel(job);
+  return job.status === "failed" ? "Failed" : "Finished";
+}
+
+/** The message can carry per-detail counts; only the stage or outcome is announced. */
+const jobAnnouncement = (job: Job, label: string) => `${label}: ${jobState(job).toLowerCase()}.`;
+
 function JobLine({ job, label }: { job: Job; label: string }) {
-  const active = isJobActive(job);
-  const state = active ? stageLabel(job.stage) : job.status === "failed" ? "Failed" : "Finished";
+  const state = jobState(job);
   return (
     <div className="space-y-1.5 rounded-lg border p-3" data-testid="live-sync-job">
-      {/* The message can carry per-detail counts; only the stage or outcome is announced. */}
-      <p className="sr-only" aria-live="polite">
-        {`${label}: ${state.toLowerCase()}.`}
-      </p>
       <div className="flex items-center gap-2 text-sm">
         <JobStatusIcon status={job.status} />
         <span className="font-medium">{label}</span>
@@ -133,9 +144,7 @@ function JobLine({ job, label }: { job: Job; label: string }) {
         indicatorClassName={job.status === "failed" ? "bg-destructive" : job.status === "succeeded" ? "bg-success" : undefined}
       />
       {job.error ? (
-        <p className="text-xs text-destructive" role="status">
-          {job.error}
-        </p>
+        <p className="text-xs text-destructive">{job.error}</p>
       ) : (
         job.message && <p className="text-xs text-muted-foreground">{job.message}</p>
       )}
@@ -143,17 +152,16 @@ function JobLine({ job, label }: { job: Job; label: string }) {
   );
 }
 
-function startedBy(run: LiveSyncProgress): string {
+/** Who started a run this card is not following. Sync now may be this tab's own run after navigating back, so it is not called "another tab". */
+function StartedBy({ run }: { run: LiveSyncProgress }) {
+  const minutes = useStatus().data?.scheduler.interval_minutes;
   const when = fmtRelative(run.started_at);
-  if (run.job_kind === "sync") return `Started by the hourly schedule ${when}.`;
-  if (run.job_kind === null) return `Started from the command line (organizer sync) ${when}.`;
-  return `Started from another tab or window ${when}.`;
+  if (run.job_kind === "sync") return <>{`Started by the schedule${minutes ? ` (every ${fmtCount(minutes)} min)` : ""} ${when}. `}</>;
+  if (run.job_kind === null) return <>{`Started from the command line (organizer sync) ${when}. `}</>;
+  return <>{`Started with Sync now ${when}. `}</>;
 }
 
-/**
- * The live read/import step in progress, from the status (so it also shows runs this card did not start). Only a
- * stage change or a committed batch is announced, never each fetched detail.
- */
+/** The live read/import step in progress, from the status (so it also shows runs this card did not start). */
 function RunLine({ run, own }: { run: LiveSyncProgress; own: boolean }) {
   const label = own ? "Live sync" : liveRunLabel(run);
   const fraction = liveProgressFraction(run);
@@ -165,7 +173,8 @@ function RunLine({ run, own }: { run: LiveSyncProgress; own: boolean }) {
         <JobStatusIcon status="running" />
         <span className="font-medium">{label}</span>
         <span className="truncate text-muted-foreground">· {stage}</span>
-        {fraction !== null && <span className="tabular ml-auto text-xs text-muted-foreground">{Math.round(fraction * 100)}%</span>}
+        {/* "of details": the job's own percentage, shown after the live step, also covers the pipeline. */}
+        {fraction !== null && <span className="tabular ml-auto whitespace-nowrap text-xs text-muted-foreground">{Math.round(fraction * 100)}% of details</span>}
       </div>
       <Progress
         value={fraction === null ? null : fraction * 100}
@@ -174,11 +183,8 @@ function RunLine({ run, own }: { run: LiveSyncProgress; own: boolean }) {
       />
       {counts && <p className="tabular text-xs text-muted-foreground" data-testid="live-sync-counts">{counts}</p>}
       <p className="text-xs text-muted-foreground">
-        {own ? "" : `${startedBy(run)} `}
+        {!own && <StartedBy run={run} />}
         {BATCH_NOTE}
-      </p>
-      <p className="sr-only" aria-live="polite">
-        {liveAnnouncement(run)}
       </p>
     </div>
   );
@@ -197,6 +203,7 @@ function LastRun({ run, retryAt, previous }: { run: RunSummary; retryAt: string 
   const issue = run.issue;
   // The snapshot decides what the inventory proves; an import id alone can mean batches landed before a failure.
   const published = Boolean(run.snapshot_id);
+  // `credential_echo` outranks `budget_exhausted`, so a budget stop that also skipped an echoing chat shows no kept line.
   const kept = run.import_id && run.status !== "succeeded" && issue && !NOT_A_STOP.has(issue.code) ? keptText(run.conversations_imported) : null;
   return (
     <div className="space-y-3" data-testid="live-sync-last-run">
@@ -327,7 +334,11 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
   const [syncJobId, setSyncJobId] = useState<string | null>(null);
   const [probeJobId, setProbeJobId] = useState<string | null>(null);
   const [mode, setMode] = useState<AuthMode | null>(null);
-  const syncJob = useLiveSyncJob(syncJobId);
+  // Whoever started it (this card, another tab, the scheduler or the CLI). Older servers omit it: the own job still shows.
+  const running = status.running ?? null;
+  const ownRun = Boolean(running && syncJobId && running.job_id === syncJobId);
+  // During our own live step the status already carries its progress, so the job is polled before and after it only.
+  const syncJob = useLiveSyncJob(syncJobId, !ownRun);
   const probeJob = useLiveSyncJob(probeJobId);
   const startSync = useStartLiveSync();
   const startProbe = useStartLiveSyncProbe();
@@ -348,10 +359,28 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
     mode && probeModes.includes(mode) ? mode : probeModes.includes(status.auth_mode) ? status.auth_mode : (probeModes[0] ?? null);
   const cooling = coolingDown(status);
   const run = status.last_run;
-  // Whoever started it (this card, another tab, the scheduler or the CLI). Older servers omit it: the own job still shows.
-  const running = status.running ?? null;
   const syncJobActive = isJobActive(syncJob.data);
-  const ownRun = Boolean(running && syncJobId && running.job_id === syncJobId);
+  // With no `running` (before or after its live step, or an older server), our active job's summary is the one that began after it was queued.
+  const runIsOwn = Boolean(run && syncJob.data && Date.parse(run.started_at) >= Date.parse(syncJob.data.created_at));
+  const previous = Boolean(running) || (syncJobActive && !runIsOwn);
+
+  // A run we watched but did not follow ends silently otherwise: its line just goes away.
+  const [endedRun, setEndedRun] = useState<LiveSyncProgress | null>(null);
+  const lastRunning = useRef<LiveSyncProgress | null>(null);
+  useEffect(() => {
+    const prev = lastRunning.current;
+    lastRunning.current = running;
+    if (prev && prev.run_id !== running?.run_id && !(prev.job_id && prev.job_id === syncJobId)) setEndedRun(prev);
+  }, [running, syncJobId]);
+  const syncAnnouncement = running
+    ? liveAnnouncement(running)
+    : syncJob.data && syncJobActive
+      ? jobAnnouncement(syncJob.data, "Live sync")
+      : endedRun
+        ? liveEndAnnouncement(endedRun, run)
+        : syncJob.data
+          ? jobAnnouncement(syncJob.data, "Live sync")
+          : "";
   // Off or unconfigured; a cooldown is explained by its own note (or the rate-limit issue it came from).
   const blocked = !status.enabled || !status.configured ? syncBlockedReason(status) : null;
   const syncing = startSync.isPending || syncJobActive || Boolean(running);
@@ -365,6 +394,7 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
     startSync.mutate(undefined, {
       onSuccess: ({ job_id }) => {
         setSyncJobId(job_id);
+        setEndedRun(null);
         toast.info("Live sync started", { description: `Reading from ChatGPT. ${BATCH_NOTE}` });
       },
       onError: (e) => startErrorToast(e, "Live sync"),
@@ -389,7 +419,7 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
           <CardDescription>
             {run ? (
               <>
-                {running || syncJobActive ? "Previous attempt" : "Last attempt"} <span title={fmtDateTime(run.started_at)}>{fmtRelative(run.started_at)}</span>
+                {previous ? "Previous attempt" : "Last attempt"} <span title={fmtDateTime(run.started_at)}>{fmtRelative(run.started_at)}</span>
                 {run.finished_at ? ` · took ${Math.max(1, Math.round((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000))} s` : ""}
               </>
             ) : status.enabled ? (
@@ -425,6 +455,10 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        {/* One region that stays mounted (a region inserted with its text is usually not read): stages, batches and outcomes only. */}
+        <p className="sr-only" aria-live="polite" data-testid="live-sync-announcer">
+          <span>{syncAnnouncement}</span> <span>{probeJob.data ? jobAnnouncement(probeJob.data, "Connection check") : ""}</span>
+        </p>
         {blocked && (
           <Alert variant={status.enabled ? "warning" : "info"}>
             <ShieldCheck />
@@ -454,13 +488,14 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
             {PAUSED_HINT}
           </p>
         )}
-        {running && <RunLine run={running} own={ownRun} />}
+        {/* Our own job's line replaces the run line once the job is seen ended, even if the status still says running. */}
+        {running && !(ownRun && syncJob.data && !syncJobActive) && <RunLine run={running} own={ownRun} />}
         {/* While the run line covers our own job's live step, its job line would only repeat it. */}
         {syncJob.data && !(ownRun && syncJobActive) && <JobLine job={syncJob.data} label="Live sync" />}
         {syncJob.isError && <ErrorState error={syncJob.error} onRetry={() => void syncJob.refetch()} />}
         {probeJob.data && <JobLine job={probeJob.data} label="Connection check" />}
         {probeJob.isError && <ErrorState error={probeJob.error} onRetry={() => void probeJob.refetch()} />}
-        {run && <LastRun run={run} retryAt={cooling ? status.retry_at : null} previous={Boolean(running) || syncJobActive} />}
+        {run && <LastRun run={run} retryAt={cooling ? status.retry_at : null} previous={previous} />}
         <ProbeMatrix lastProbe={status.last_probe} />
         <p className="text-xs text-muted-foreground">
           Read-only: live sync never writes to ChatGPT. Moves and renames still go through the reviewed plan, as before, and credentials

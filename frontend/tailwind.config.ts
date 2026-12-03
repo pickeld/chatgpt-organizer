@@ -38,6 +38,9 @@ const config: Config = {
           6: "hsl(var(--chart-6))",
         },
       },
+      backgroundImage: {
+        "progress-stripes": "repeating-linear-gradient(-45deg, hsl(var(--primary)) 0 6px, hsl(var(--primary) / 0.25) 6px 12px)",
+      },
       borderRadius: {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
