@@ -75,6 +75,39 @@ def test_review_quit(tmp_path):
     assert r.exit_code == 0 and "Stock options question" in r.stdout
 
 
+def test_review_marks_previews_and_never_decides_on_a_replaced_suggestion(tmp_path, monkeypatch):
+    import typer
+    from organizer.config import Settings
+    from organizer.storage.db import open_db
+    from service_seed import add_result
+
+    args = base_args(tmp_path)
+    path = Settings(data_dir=tmp_path / "data").db_path
+    db = open_db(path)
+    with db.tx() as c:
+        c.execute("UPDATE classification_runs SET provisional = 1 WHERE id = 'run-1'")
+    labels = db.scalar("SELECT COUNT(*) FROM labels")
+    db.close()
+    keys = iter(["a", "q"])
+
+    def prompt(*_a, **_k):
+        key = next(keys)
+        if key == "a":  # a full pass replaces the shown preview while the prompt waits
+            other = open_db(path)
+            add_result(other, "c-un-1", None, "REVIEW", raw=0.5, created_at="2026-02-03T10:00:00Z", rid="r-final")
+            other.close()
+        return key
+
+    monkeypatch.setattr(typer, "prompt", prompt)
+    r = runner.invoke(app, [*args, "review"])
+    assert r.exit_code == 0, r.output
+    assert "(provisional)" in r.stdout and "suggestion changed" in r.output
+    db = open_db(path)
+    assert db.scalar("SELECT COUNT(*) FROM review_decisions") == 0
+    assert db.scalar("SELECT COUNT(*) FROM labels") == labels
+    db.close()
+
+
 def test_mcp_requires_stdio_flag(tmp_path):
     assert runner.invoke(app, [*base_args(tmp_path), "mcp"]).exit_code == 2
 

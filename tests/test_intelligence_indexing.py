@@ -349,3 +349,21 @@ def test_migration_0005_drops_only_chunk_data(tmp_path, emb):
     assert left == [("conversation", "c-a", "m1"), ("conversation", "c-b", "m2"), ("project", "p", "m1")]
     assert d.scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = 'c-a'") == 6
     d.close()
+
+
+def test_chunk_data_written_after_0005_is_purged_by_the_next_full_embed(db, emb):
+    """An older image (it still builds chunks and chunk vectors) ran after 0005; this image's migrations are then a
+    no-op, so the full-scope embed removes the chunk data again. Scoped runs leave it to the full pass."""
+    insert_simple_conversation(db, "c-a", "A", None, _long_turns(6))
+    build_chunks(db, "c-a")
+    vs = VectorStore(db)
+    vs.upsert("chunk", "c-a:0", np.array([1.0, 0.0]), model="old-model", content_hash="h")
+    vs.upsert("project", "p", np.array([1.0, 1.0]), model="old-model", content_hash="h")
+    assert db.migrate() == []
+    embed_conversations(db, emb, conversation_ids=["c-a"])
+    assert db.scalar("SELECT COUNT(*) FROM chunks") > 0
+    embed_conversations(db, emb)
+    assert db.scalar("SELECT COUNT(*) FROM chunks") == 0
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'chunk'") == 0
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'project'") == 1
+    assert db.scalar("SELECT COUNT(*) FROM embeddings WHERE owner_type = 'conversation'") == 1

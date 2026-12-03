@@ -764,7 +764,7 @@ def test_every_committed_batch_is_previewed_and_counted(db, live):
     assert len(previews(db)) == 38
     assert db.scalar("SELECT COUNT(*) FROM classification_results WHERE confidence IS NOT NULL") == 0  # uncalibrated
     assert db.scalar("SELECT COUNT(*) FROM classification_results WHERE decision = 'AUTO_MOVE'") == 0
-    assert any(m.endswith("38 of 38 details fetched; 38 imported; 38 classified") for m in messages)
+    assert messages[-1] == "Finishing live classification: 38 of 38 imported classified"
     assert no_canary(dump_db(db))
 
 
@@ -872,6 +872,8 @@ def test_a_slow_preview_never_delays_fetching_and_the_drain_keeps_the_heartbeat(
         def observe():
             seen["requests"] = detail_requests(fake)
             seen["previews"] = len(read_other(lambda: previews(db)))
+            seen["recorded"] = read_other(lambda: (chatgpt_sync.load_state(db).get("last_run", {}).get("status"),
+                                                   db.scalar("SELECT COUNT(*) FROM snapshots")))
             first = read_other(lambda: chatgpt_sync.load_state(db)["current_run"])
             time.sleep(2.2)
             seen["markers"] = (first, read_other(lambda: chatgpt_sync.load_state(db)["current_run"]))
@@ -887,11 +889,13 @@ def test_a_slow_preview_never_delays_fetching_and_the_drain_keeps_the_heartbeat(
     monkeypatch.setattr(chatgpt_sync, "_drain", observed_drain)
     res = chatgpt_sync.run_live_sync(db, live, actor="test", **kw(fake, wall=time.time))
     assert seen["requests"] == 38 and seen["previews"] == 0  # every detail fetched while no preview had finished
+    assert seen["recorded"] == ("succeeded", 1)  # snapshot and summary are stored before the drain
     first, later = seen["markers"]
-    assert first["stage"] == later["stage"] == "fetch" and later["updated_at"] > first["updated_at"]
-    assert seen["running"] is not None and seen["running"]["stage"] == "fetch"
+    assert first["stage"] == later["stage"] == "verify" and later["updated_at"] > first["updated_at"]
+    assert seen["running"] is not None and seen["running"]["stage"] == "verify"
     s = res["summary"]
     assert s["status"] == "succeeded" and s["details_fetched"] == 38 and len(previews(db)) == 38
+    assert "current_run" not in chatgpt_sync.load_state(db)
 
 
 def test_a_held_pipeline_guard_turns_previews_into_a_warning(db, live, monkeypatch):
@@ -1028,10 +1032,14 @@ def test_pipeline_guard_is_reentrant_and_excludes_other_threads_and_processes(db
     assert box["out"]["order"] == ["analyze"]
 
 
-def test_provisional_retrieval_never_uses_a_chat_as_evidence_for_its_own_project(seeded_db, settings):
+def test_provisional_retrieval_never_uses_a_chat_as_evidence_for_its_own_project(seeded_db, settings, monkeypatch):
     from conftest import FIN as SEED_FIN
     from conftest import P3D as SEED_P3D
-    from organizer.classification.candidate_retrieval import RetrievalContext, _cos
+    from organizer.classification.candidate_retrieval import (
+        RetrievalContext,
+        _cos,
+        _unit,
+    )
     from organizer.llm.factory import make_embedder
     from organizer.models import NO_MATCH
 
@@ -1041,14 +1049,70 @@ def test_provisional_retrieval_never_uses_a_chat_as_evidence_for_its_own_project
     assert all(not m for m in ctx._member_ids.values())  # no member messages were loaded
     ctx.prefetch(["c-fin-1"])
     vec = ctx._cache["c-fin-1"].vec
-    ctx._project_vec[SEED_FIN] = vec  # worst case: the stored profile vector is this very chat
+    ctx._project_vec[SEED_FIN] = vec  # worst case: the stored profile vectors are this very chat
+    ctx._profile_vec[SEED_FIN] = vec
     ctx._project_vec[SEED_P3D] = vec
     own = ctx._raw("c-fin-1", SEED_FIN)
-    assert own["semantic_alignment"] == pytest.approx(_cos(vec, ctx._static_vec.get(SEED_FIN)))
-    assert own["semantic_alignment"] < 0.99 and own["representative_similarity"] == 0.0
+    others = _unit(sum(ctx._stored[m].vec for m in ("c-fin-2", "c-fin-3")))
+    assert own["semantic_alignment"] == pytest.approx(_cos(vec, others))  # leave-one-out: the other members
+    assert own["semantic_alignment"] < 0.99 and own["representative_similarity"] < 0.99
     assert ctx._raw("c-fin-1", SEED_P3D)["semantic_alignment"] == pytest.approx(1.0, abs=1e-5)  # not its project
     cands = ctx.candidates("c-fin-1")
     assert cands[-1].project_id == NO_MATCH and any(c.is_current for c in cands)
+
+    # The chat's own stored data changes nothing about its own project: the same features without it.
+    real = RetrievalContext._load_stored_members
+
+    def without_the_chat(self):
+        real(self)
+        self._stored.pop("c-fin-1", None)
+
+    monkeypatch.setattr(RetrievalContext, "_load_stored_members", without_the_chat)
+    blind = RetrievalContext(seeded_db, emb, provisional=True)
+    blind.prefetch(["c-fin-1"])
+    unaware, aware = blind._raw("c-fin-1", SEED_FIN), RetrievalContext._raw(ctx, "c-fin-1", SEED_FIN)
+    for f in ("semantic_alignment", "intent_alignment", "representative_similarity", "title_similarity"):
+        assert aware[f] == pytest.approx(unaware[f], abs=1e-6), f
+    assert aware["unique_entities"] == pytest.approx(unaware["unique_entities"], abs=0.05)  # idf moves slightly
+
+
+def test_in_project_previews_agree_with_the_final_pass(settings, tmp_path):
+    """Previews of chats in named projects score their own project from the other members' stored data: mostly not
+    NO_MATCH, and the same leader as the final pass where the final pass finds the chat already well placed."""
+    from collections import Counter
+
+    from fixtures.make_fixture_export import PROJECT_NAMES
+    from organizer.classification.pipeline import classify_conversations
+    from organizer.llm.factory import make_embedder
+    from organizer.storage.db import open_db
+
+    db = open_db(tmp_path / "agree.sqlite")
+    import_export(db, make_fixture_export(tmp_path / "export.zip"), actor="test")
+    with db.tx() as c:
+        for k, pid in PROJECT_IDS.items():
+            if PROJECT_NAMES.get(k):
+                c.execute("UPDATE projects SET current_name = ?, name_known = 1 WHERE id = ?", (PROJECT_NAMES[k], pid))
+    pipeline_mod.run_pipeline(db, settings)
+    ids = [r[0] for r in db.query("SELECT id FROM conversations WHERE current_project_id IS NOT NULL "
+                                  "AND missing_in_source = 0 ORDER BY id")]
+    final = {r["conversation_id"]: (r["decision"], r["target_project_id"]) for r in db.query(
+        "SELECT conversation_id, decision, target_project_id FROM classification_results WHERE is_latest = 1")}
+    with db.tx() as c:  # as if these chats had just changed: no current result, the stored vectors stay
+        c.execute("UPDATE classification_results SET is_latest = 0")
+    run_id = pipeline_mod.call_maybe_async(classify_conversations, db, settings, None, make_embedder(settings),
+                                           conversation_ids=ids,
+                                           provisional={"live_run_id": "live_x", "import_id": None})
+    preview = {r["conversation_id"]: (r["decision"], r["target_project_id"]) for r in db.query(
+        "SELECT conversation_id, decision, target_project_id FROM classification_results WHERE run_id = ?",
+        (run_id,))}
+    assert set(preview) == set(ids)
+    decisions = Counter(d for d, _t in preview.values())
+    assert decisions["NO_MATCH"] <= len(ids) // 2, decisions
+    clear = [cid for cid in ids if final[cid][0] == "ALREADY_CORRECT"]
+    assert len(clear) >= 5
+    agree = [cid for cid in clear if preview[cid] == final[cid]]
+    assert len(agree) >= 0.9 * len(clear), (preview, final)
+    db.close()
 
 
 def test_a_first_sync_preview_uses_known_metadata_and_may_abstain(db, settings):
@@ -1102,4 +1166,574 @@ def test_api_serves_the_provisional_flag_and_refuses_a_stale_review(settings):
         assert legacy.status_code == 200
         status = api.get("/api/status").json()
         assert status["live_sync"]["classification_revision"] and status["scheduler"]["next_run_reason"] is None
+    db.close()
+
+
+# --------------------------------------------------------------------------- review fixes: provisional run lookups
+
+
+def _vm_steps(db, fn) -> int:
+    """SQLite virtual machine steps (in thousands) `fn` costs on this thread's connection: deterministic, unlike
+    wall time."""
+    steps = [0]
+
+    def tick() -> int:
+        steps[0] += 1
+        return 0
+
+    db.conn.set_progress_handler(tick, 1000)
+    try:
+        fn()
+    finally:
+        db.conn.set_progress_handler(None, 0)
+    return steps[0]
+
+
+def _history(db, n_runs: int, n_convs: int = 120) -> None:
+    """`n_convs` conversations (half REVIEW), each with one latest result, and `n_runs` classification runs (every
+    other one a preview) carrying older results: run history grows, the latest results stay the same."""
+    from organizer.storage.repo import insert_simple_conversation, upsert_project
+
+    upsert_project(db, FIN, "Finance")
+    for i in range(n_convs):
+        insert_simple_conversation(db, f"c-{i:04d}", f"Chat {i}", None, [("user", f"question {i}")])
+    hashes = {r["id"]: r["content_hash"] for r in db.query("SELECT id, content_hash FROM conversations")}
+    cols = ("id, run_id, conversation_id, target_project_id, raw_score, candidates, features, evidence, "
+            "contradictions, verification_status, decision, decision_reasons, content_hash, is_latest, created_at")
+    with db.tx() as c:
+        for i in range(n_runs):
+            prov = i % 2
+            stats = json.dumps({"provisional": True, "fingerprint": "provisional:x"} if prov else {"fingerprint": "x"})
+            c.execute("INSERT INTO classification_runs (id, started_at, status, stats, provisional) VALUES (?,?,?,?,?)",
+                      (f"crun-{i:05d}", utcnow(), "succeeded", stats, prov))
+            for k in range(4):
+                cid = f"c-{(4 * i + k) % n_convs:04d}"
+                c.execute(f"INSERT INTO classification_results ({cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (f"res-{i:05d}-{k}", f"crun-{i:05d}", cid, FIN, 0.5, "[]", "{}", "[]", "[]", "SKIPPED",
+                           "REVIEW", "[]", hashes[cid], 0, "2026-01-01T00:00:00Z"))
+        for n, cid in enumerate(sorted(hashes)):
+            c.execute(f"INSERT INTO classification_results ({cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (f"res-latest-{n:04d}", f"crun-{n % max(1, n_runs):05d}", cid, FIN, 0.5, "[]", "{}", "[]",
+                       "[]", "SKIPPED", "REVIEW" if n % 2 else "NO_MATCH", "[]", hashes[cid], 1,
+                       "2026-02-01T00:00:00Z"))
+
+
+def test_provisional_lookups_do_not_grow_with_the_run_history(tmp_path):
+    from organizer.storage.db import open_db
+
+    costs = {}
+    for n_runs in (40, 4000):
+        d = open_db(tmp_path / f"h{n_runs}.sqlite")
+        _history(d, n_runs)
+        costs[n_runs] = (
+            _vm_steps(d, lambda d=d: services.review_queue(d, limit=200, preview=True)),
+            _vm_steps(d, lambda d=d: services.list_conversations(d, services.ConversationFilters())),
+            _vm_steps(d, lambda d=d: services.conversation_detail(d, "c-0001")),
+        )
+        assert services.review_queue(d, limit=200, preview=True)["total"] == 60
+        d.close()
+    small, big = costs[40], costs[4000]
+    assert all(b <= 2 * s + 5 for s, b in zip(small, big, strict=True)), costs
+
+
+def test_migration_0006_backfills_the_provisional_flag(tmp_path):
+    from organizer.storage.db import Database
+
+    d = Database(tmp_path / "old.sqlite")
+    d.migrate()
+    with d.tx() as c:  # back to the 0005 schema: no provisional column yet
+        c.execute("DROP INDEX idx_runs_provisional")
+        c.execute("DROP INDEX idx_results_run")
+        c.execute("DROP INDEX idx_results_latest")
+        c.execute("ALTER TABLE classification_runs DROP COLUMN provisional")
+        c.execute("DELETE FROM schema_migrations WHERE version = '0006_provisional_runs'")
+        for rid, stats in (("crun-prev", '{"provisional": true}'), ("crun-final", '{"fingerprint": "x"}'),
+                           ("crun-legacy", None), ("crun-odd", "not json")):
+            c.execute("INSERT INTO classification_runs (id, started_at, status, stats) VALUES (?,?,?,?)",
+                      (rid, utcnow(), "succeeded", stats))
+    assert d.migrate() == ["0006_provisional_runs"]
+    flags = {r[0]: r[1] for r in d.query("SELECT id, provisional FROM classification_runs")}
+    assert flags == {"crun-prev": 1, "crun-final": 0, "crun-legacy": 0, "crun-odd": 0}
+    d.close()
+
+
+# --------------------------------------------------------------------------- review fixes: previews whose import did not land
+
+
+def test_previews_of_a_run_whose_import_failed_are_replaced_in_the_same_tick(db, live, monkeypatch):
+    monkeypatch.setattr(pipeline_mod, "LIVE_KEYWORD_MIN_DOCS", 0)  # previews store their analyses
+    live.live_sync.batch_size = 10
+
+    def boom(*_a, **_k):
+        raise RuntimeError("snapshot exploded")
+
+    monkeypatch.setattr(export_importer, "create_snapshot", boom)
+    out = run_sync(db, live, actor="test", min_file_age=0, live_kwargs=kw(FakeChatGPT()))
+    assert out["live_sync"]["issue"]["code"] == "import_failed" and db.scalar("SELECT COUNT(*) FROM snapshots") == 0
+    assert out["pending_before_pipeline"] == 38 and out["pipeline"] is not None
+    assert previews(db) == {} and db.scalar("SELECT COUNT(*) FROM classification_results WHERE is_latest = 1") == 38
+
+
+def test_previews_left_by_a_crash_are_replaced_by_a_tick_that_does_not_land(db, live, monkeypatch):
+    monkeypatch.setattr(pipeline_mod, "LIVE_KEYWORD_MIN_DOCS", 0)
+    live.live_sync.batch_size = 3
+    fake = FakeChatGPT()
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 6:
+            wait_for(lambda: len(previews(db)) >= 4 or None)  # the first chat alone, then a batch of 3
+            raise _Abort()
+
+    fake.on_request = hook
+    with pytest.raises(_Abort):
+        run(db, live, fake)
+    assert len(previews(db)) == 4
+    assert db.scalar("SELECT COUNT(*) FROM conversations WHERE analyzed_hash = content_hash") == 4  # not "changed"
+
+    def cooling(state):
+        state["retry_at"] = _iso(4_000_000_000.0)  # the next tick's live step is skipped: nothing lands
+
+    _update_state(db, cooling)
+    fake.on_request = None
+    out = run_sync(db, live, actor="scheduler", min_file_age=0, live_kwargs=kw(fake))
+    assert out["live_sync"] == {"skipped": "rate_limited"} and out["pending_before_pipeline"] == 4
+    assert out["pipeline"] is not None and previews(db) == {}
+
+
+def test_pending_spares_only_the_previews_of_the_live_run_in_progress(seeded_db, settings):
+    from organizer.classification.pipeline import classify_conversations
+    from organizer.discovery.sync import pending_conversations
+    from organizer.llm.factory import make_embedder
+
+    pipeline_mod.run_pipeline(seeded_db, settings)
+    assert pending_conversations(seeded_db) == 0
+    with seeded_db.tx() as c:
+        c.execute("UPDATE classification_results SET is_latest = 0 WHERE conversation_id = 'c-un-1'")
+    pipeline_mod.call_maybe_async(classify_conversations, seeded_db, settings, None, make_embedder(settings),
+                                  conversation_ids=["c-un-1"],
+                                  provisional={"live_run_id": "live_now", "import_id": None})
+    assert set(previews(seeded_db)) == {"c-un-1"}
+    _set_marker(seeded_db, _marker(run_id="live_now", updated_at=_iso(time.time())))
+    assert pending_conversations(seeded_db) == 0  # the run in progress replaces its own previews when it lands
+    _set_marker(seeded_db, _marker(run_id="live_now", updated_at=_iso(time.time() - 3600)))
+    assert pending_conversations(seeded_db) == 1  # its heartbeat stopped: it died
+    _set_marker(seeded_db, _marker(run_id="live_other", updated_at=_iso(time.time())))
+    assert pending_conversations(seeded_db) == 1
+
+
+# --------------------------------------------------------------------------- review fixes: first-detail flushes
+
+
+@pytest.mark.parametrize("bad", [4, 5, 6])
+def test_rejected_newest_details_stop_the_run_no_sooner_than_whole_batches(db, live, monkeypatch, bad):
+    """The newest details are flushed one by one until one is accepted; like the 50-detail batch they stand in for,
+    a few unstorable ones among them never stop or pause the run."""
+    assert live.live_sync.batch_size == 50
+    real = export_importer._write_provider_detail
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] <= bad:
+            raise ValueError("an odd value in a new chat format")
+        return real(*a, **k)
+
+    monkeypatch.setattr(export_importer, "_write_provider_detail", flaky)
+    fake = FakeChatGPT()
+    res = run(db, live, fake)
+    s = res["summary"]
+    assert res["landed"] and detail_requests(fake) == 38 and s["conversations_imported"] == 38 - bad
+    assert (s["issue"] or {}).get("code") != "upstream_changed" and not chatgpt_sync.load_state(db).get("paused")
+
+
+def test_a_preview_after_a_stale_first_detail(db, live):
+    from test_live_sync_hardening import _override
+
+    fake = FakeChatGPT()
+    assert run(db, live, fake)["summary"]["status"] == "succeeded"
+    stale, changed = _newest_first(fake)[:2]
+    old = dict(fake.convs[stale], update_time=fake.convs[stale]["update_time"] - 86_400)  # older than stored
+    _override(fake, stale, json.dumps(old))
+    fake.convs[stale]["update_time"] += 20_000  # the listing claims a newer version: fetched first
+    fake.convs[changed].update(title="Renamed chat", update_time=fake.convs[changed]["update_time"] + 10_000)
+    before = {r[0] for r in db.query("SELECT id FROM classification_runs")}
+    res = run(db, live, fake)
+    assert res["summary"]["status"] == "succeeded" and res["import"]["stats"]["conversations_stale"] == 1
+    runs = [r["id"] for r in db.query("SELECT id FROM classification_runs ORDER BY rowid") if r["id"] not in before]
+    first = {r[0] for r in db.query("SELECT conversation_id FROM classification_results WHERE run_id = ?", (runs[0],))}
+    assert first == {changed}  # the stale detail was not accepted: the next usable one went first, alone
+    assert db.scalar("SELECT COUNT(*) FROM classification_results WHERE conversation_id = ? AND run_id IN "
+                     f"({','.join('?' * len(runs))})", (stale, *runs)) == 0
+
+
+# --------------------------------------------------------------------------- review fixes: the drain after the summary
+
+
+@pytest.mark.parametrize("kind", ["none", "429", "401", "cloudflare"])
+def test_a_kill_during_the_preview_drain_keeps_the_snapshot_summary_cooldown_and_pause(db, live, monkeypatch, kind):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+    if kind != "none":
+        response = STOPS[kind][0]
+
+        def hook(op, _req):
+            if op == "get_conversation" and detail_requests(fake) == 8:
+                fake.statuses["get_conversation"] = response
+
+        fake.on_request = hook
+
+    async def dying_drain(prog):  # the process dies (OOM kill, redeploy) while previews are still being made
+        prog.worker.cancel()
+        prog.worker.join(30)
+        raise _Abort()
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", dying_drain)
+    with pytest.raises(_Abort):
+        run(db, live, fake)
+    state = chatgpt_sync.load_state(db)
+    last = state["last_run"]
+    assert db.scalar("SELECT COUNT(*) FROM snapshots") == 1
+    assert db.scalar("SELECT status FROM imports") == "succeeded" and last["snapshot_id"] and "checkpoint" in state
+    assert last["status"] == ("succeeded" if kind == "none" else "partial")
+    assert state.get("retry_at") == (_iso(WALL + 900) if kind == "429" else None)
+    assert bool(state.get("paused")) is (kind in ("401", "cloudflare"))
+    if kind != "none":
+        assert last["issue"]["code"] == STOPS[kind][1] and state.get("pause_code") in (None, STOPS[kind][1])
+
+    # After a restart (the marker's heartbeat expired): the next scheduled run honours the cooldown and the pause.
+    monkeypatch.undo()
+    live.live_sync.enabled = True
+    fake.requests.clear()
+    fake.on_request = None
+    fake.statuses.clear()
+    out = chatgpt_sync.run_live_sync(db, live, actor="scheduler", unattended=True,
+                                     **kw(fake, wall=lambda: WALL + 600))
+    if kind == "none":
+        assert out["summary"]["status"] == "succeeded" and detail_requests(fake) <= 1
+    else:
+        assert out["skipped"] == ("rate_limited" if kind == "429" else "paused") and fake.requests == []
+
+
+def test_a_manual_sync_during_the_drain_after_a_429_is_busy_and_never_replaces_the_summary(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 8:
+            fake.statuses["get_conversation"] = (429, {}, b"{}")
+
+    fake.on_request = hook
+    seen: dict = {}
+    real_drain = chatgpt_sync._drain
+
+    async def contended(prog):
+        seen["contender"] = read_other(lambda: chatgpt_sync.run_live_sync(db, live, actor="owner",
+                                                                          **kw(FakeChatGPT())))
+        await real_drain(prog)
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", contended)
+    res = run(db, live, fake)
+    assert res["summary"]["issue"]["code"] == "rate_limited"
+    contender = seen["contender"]["summary"]
+    assert contender["status"] == "busy" and contender["issue"]["code"] == "busy"
+    assert chatgpt_sync.load_state(db)["last_run"] == res["summary"]
+
+
+def test_each_preview_batch_finished_during_the_drain_is_shown_at_once(db, live, monkeypatch):
+    monkeypatch.setattr(chatgpt_sync, "DRAIN_HEARTBEAT_SECONDS", 1000.0)  # no heartbeat tick in this test
+    live.live_sync.batch_size = 5
+    gate = threading.Semaphore(0)
+    real_batch = pipeline_mod.run_live_batch
+
+    def gated(*a, **k):
+        gate.acquire(timeout=30)
+        return real_batch(*a, **k)
+
+    monkeypatch.setattr(pipeline_mod, "run_live_batch", gated)
+    seen: list[int] = []
+    real_drain = chatgpt_sync._drain
+
+    def classified() -> int:
+        return (chatgpt_sync.load_state(db).get("current_run") or {}).get("conversations_classified", 0)
+
+    async def observed(prog):
+        def observe():
+            for want in (1, 6):
+                gate.release()
+                seen.append(wait_for(lambda w=want: classified() >= w and classified()))
+            for _ in range(20):
+                gate.release()
+
+        t = threading.Thread(target=observe)
+        t.start()
+        await real_drain(prog)
+        t.join(30)
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", observed)
+    res = run(db, live, FakeChatGPT())
+    assert seen == [1, 6] and res["summary"]["status"] == "succeeded" and len(previews(db)) == 38
+
+
+def test_a_drain_that_gives_up_reports_every_batch_it_dropped(db, live, monkeypatch):
+    from organizer.discovery import live_classify
+
+    monkeypatch.setattr(chatgpt_sync, "DRAIN_LIMIT_SECONDS", 0.2)
+    monkeypatch.setattr(chatgpt_sync, "DRAIN_GRACE_SECONDS", 0.2)
+    live.live_sync.batch_size = 5
+    release = threading.Event()
+    real_batch = pipeline_mod.run_live_batch
+    workers: list = []
+
+    def stuck(*a, **k):
+        release.wait(30)
+        return real_batch(*a, **k)
+
+    class Recorded(live_classify.PreviewWorker):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            workers.append(self)
+
+    monkeypatch.setattr(pipeline_mod, "run_live_batch", stuck)
+    monkeypatch.setattr(chatgpt_sync, "PreviewWorker", Recorded)
+    try:
+        res = run(db, live, FakeChatGPT())
+    finally:
+        release.set()
+        for w in workers:
+            w.join(30)
+    batches = 1 + math.ceil(37 / 5)
+    assert res["summary"]["status"] == "succeeded" and res["landed"]
+    assert [w for w in res["import"]["warnings"] if "preview" in w] == [
+        (f"{batches} live classification preview batch(es) were not run or not waited for (the live sync stopped "
+         "waiting); the full pass after the import classifies them")]
+    assert "current_run" not in chatgpt_sync.load_state(db)
+
+
+def test_an_unexpected_error_abandons_the_worker_and_runs_no_queued_batch(db, live, monkeypatch):
+    from organizer.discovery import live_classify
+
+    live.live_sync.batch_size = 5
+    release = threading.Event()
+    calls: list = []
+    workers: list = []
+    real_batch = pipeline_mod.run_live_batch
+
+    def stuck(*a, **k):
+        calls.append(a[2])
+        release.wait(30)
+        return real_batch(*a, **k)
+
+    class Recorded(live_classify.PreviewWorker):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            workers.append(self)
+
+    def broken(*_a, **_k):
+        raise RuntimeError("a bug quoting zebra-canary")
+
+    monkeypatch.setattr(pipeline_mod, "run_live_batch", stuck)
+    monkeypatch.setattr(chatgpt_sync, "PreviewWorker", Recorded)
+    monkeypatch.setattr(chatgpt_sync._Evidence, "anomalies", broken)
+    fake = FakeChatGPT()
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 3:
+            end = time.monotonic() + 30
+            while not calls and time.monotonic() < end:  # the first chat's batch is in progress
+                time.sleep(0.01)
+
+    fake.on_request = hook
+    with pytest.raises(chatgpt_sync.LiveSyncCrashed):
+        run(db, live, fake)
+    [worker] = workers
+    assert worker.cancelled
+    release.set()
+    assert worker.join(30)
+    assert len(calls) == 1  # the batch in progress finished; the 8 queued ones were dropped
+    assert db.scalar("SELECT status FROM imports") == "failed" and db.scalar("SELECT COUNT(*) FROM snapshots") == 0
+    assert "zebra-canary" not in dump_db(db)
+
+
+def test_an_export_upload_during_the_drain_is_not_blocked(db, live, tmp_path, monkeypatch):
+    live.live_sync.batch_size = 5
+    release = threading.Event()
+    real_batch = pipeline_mod.run_live_batch
+
+    def slow(*a, **k):
+        release.wait(30)
+        return real_batch(*a, **k)
+
+    monkeypatch.setattr(pipeline_mod, "run_live_batch", slow)
+    export = make_fixture_export(tmp_path / "export.zip")
+    seen: dict = {}
+    real_drain = chatgpt_sync._drain
+
+    async def observed(prog):
+        seen["upload"] = read_other(lambda: import_export(db, export, actor="owner"))
+        release.set()
+        await real_drain(prog)
+
+    monkeypatch.setattr(chatgpt_sync, "_drain", observed)
+    res = run(db, live, FakeChatGPT())
+    upload = services.as_dict(seen["upload"])
+    assert upload["snapshot_id"] and res["summary"]["status"] == "succeeded"
+    assert db.scalar("SELECT COUNT(*) FROM snapshots") == 2
+
+
+def test_a_full_preview_queue_drops_the_batch_and_reports_it(db, settings):
+    from organizer.discovery.live_classify import PreviewWorker
+
+    inside, gate = threading.Event(), threading.Event()
+
+    def stub(_db, _settings, ids, **_k):
+        inside.set()
+        gate.wait(30)
+        return {"classified": list(ids)}
+
+    worker = PreviewWorker(db, settings, live_run_id="live_x", max_batches=1, run_batch=stub)
+    assert worker.submit(["a"], None)
+    assert inside.wait(30)
+    sent = [worker.submit([cid], None) for cid in ("b", "c", "d")]  # the queue holds max_batches + 1
+    gate.set()
+    worker.close()
+    assert worker.join(30)
+    done = sorted(worker.completions(), key=lambda d: d.seq)
+    assert sent == [True, True, False]
+    assert [(d.seq, d.classified, d.skipped) for d in done] == [
+        (1, ("a",), False), (2, ("b",), False), (3, ("c",), False), (4, (), True)]
+
+
+# --------------------------------------------------------------------------- review fixes: other writers and keywords
+
+
+def test_classify_one_waits_for_a_preview_batch(seeded_db, settings):
+    held, release, box = threading.Event(), threading.Event(), {}
+
+    def holder():
+        with pipeline_mod.pipeline_guard(seeded_db):
+            held.set()
+            release.wait(30)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(10)
+    one = threading.Thread(target=lambda: box.setdefault("r", services.classify_one(seeded_db, settings, "c-un-1")))
+    one.start()
+    time.sleep(0.3)
+    assert "r" not in box
+    release.set()
+    one.join(60)
+    t.join(10)
+    assert box["r"]["provisional"] is False
+
+
+def test_a_preview_never_replaces_a_current_result_that_landed_during_its_batch(seeded_db, settings, monkeypatch):
+    from organizer.classification import candidate_retrieval
+    from organizer.classification.results import (
+        latest_row,
+        result_from_row,
+        write_result,
+    )
+
+    db = seeded_db
+    pipeline_mod.run_pipeline(db, settings)
+    row = latest_row(db, "c-un-1")
+    final, final_run = result_from_row(row), row["run_id"]
+    with db.tx() as c:
+        c.execute("UPDATE classification_results SET is_latest = 0 WHERE conversation_id = 'c-un-1'")
+    real_prefetch = candidate_retrieval.RetrievalContext.prefetch
+
+    def prefetch(self, ids):
+        if self.provisional:  # another writer (no guard) stores a current result while the batch scores
+            landed = final.model_copy(deep=True)
+            landed.id = None
+            write_result(db, final_run, landed)
+        return real_prefetch(self, ids)
+
+    monkeypatch.setattr(candidate_retrieval.RetrievalContext, "prefetch", prefetch)
+    out = pipeline_mod.run_live_batch(db, settings, ["c-un-1"], live_run_id="live_x", import_id=None)
+    assert out["classified"] == [] and previews(db) == {}
+    assert loads(db.scalar("SELECT stats FROM classification_runs WHERE id = ?", (out["run_id"],)))["current"] == 1
+
+
+def test_a_cold_start_keyword_model_grows_per_batch_and_small_models_store_no_analysis(db, live, monkeypatch):
+    from organizer.intelligence.conversation_analyzer import analyze_conversation
+
+    sizes: list[tuple[int, int]] = []
+    real = pipeline_mod.run_live_batch
+
+    def recording(db_, settings_, ids, **k):
+        sizes.append((len(ids), k["keywords"].n_docs))
+        return real(db_, settings_, ids, **k)
+
+    monkeypatch.setattr(pipeline_mod, "run_live_batch", recording)
+    fake, first = _with_new_chats(60)
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 3:
+            wait_for(lambda: previews(db).get(first))  # the first chat's batch ran on a one-conversation model
+
+    fake.on_request = hook
+    res = run(db, live, fake)
+    assert res["summary"]["conversations_imported"] == 98
+    assert sizes == [(1, 1), (50, 51), (47, 98)]
+    assert db.scalar("SELECT analyzed_hash FROM conversations WHERE id = ?", (first,)) is None  # not kept
+    assert db.scalar("SELECT COUNT(*) FROM conversations WHERE analyzed_hash = content_hash") == 97
+    pipeline_mod.run_pipeline(db, live)  # the final pass analyses the first chat on the whole corpus
+    full = pipeline_mod.call_maybe_async(analyze_conversation, db, None, first, write=False)
+    assert loads(db.scalar("SELECT topics FROM conversations WHERE id = ?", (first,))) == full.secondary_topics
+
+
+# --------------------------------------------------------------------------- review fixes: the review queue
+
+
+def test_the_review_queue_keeps_a_decision_across_a_same_content_replacement(settings):
+    from conftest import FIN as SEED_FIN
+    from conftest import seed
+    from fastapi.testclient import TestClient
+    from organizer.api.app import create_app
+    from organizer.classification.results import write_result
+    from organizer.models import Candidate, ClassificationResult, Decision
+    from organizer.storage.db import open_db
+    from organizer.storage.repo import insert_simple_conversation
+
+    db = open_db(settings.db_path)
+    seed(db)
+
+    def review_result(run_id: str, *, provisional: bool) -> str:
+        with db.tx() as c:
+            c.execute("INSERT OR IGNORE INTO classification_runs (id, started_at, status, stats, provisional) "
+                      "VALUES (?,?,?,?,?)", (run_id, utcnow(), "succeeded", "{}", int(provisional)))
+        h = db.scalar("SELECT content_hash FROM conversations WHERE id = 'c-un-1'")
+        rid = write_result(db, run_id, ClassificationResult(
+            conversation_id="c-un-1", current_project_id=None, target_project_id=SEED_FIN, raw_score=0.6,
+            calibrated_confidence=None, decision=Decision.REVIEW, decision_reasons=["test"],
+            model_version="heuristic", content_hash=h,
+            candidates=[Candidate(project_id=SEED_FIN, retrieval_score=0.6, features={}),
+                        Candidate(project_id="NO_MATCH", retrieval_score=0.4, features={})]))
+        with db.tx() as c:  # strictly after every earlier decision
+            c.execute("UPDATE classification_results SET created_at = ? WHERE id = ?",
+                      (f"2099-01-0{1 + len(created)}T00:00:00Z", rid))
+        created.append(rid)
+        return rid
+
+    created: list[str] = []
+    h = {"X-Requested-With": "organizer"}
+    with TestClient(create_app(settings)) as api:
+        def is_open() -> bool:
+            items = api.get("/api/review", params={"limit": 200}).json()["items"]
+            in_queue = "c-un-1" in {i["conversation"]["id"] for i in items}
+            assert api.get("/api/stats").json()["review_open"] == int(in_queue)
+            return in_queue
+
+        preview = review_result("crun-preview", provisional=True)
+        assert is_open()
+        ok = api.post("/api/review/c-un-1", json={"action": "accept", "result_id": preview}, headers=h)
+        assert ok.status_code == 200 and not is_open()
+        review_result("crun-final", provisional=False)  # the full pass: same content, a new REVIEW result
+        assert not is_open()
+        insert_simple_conversation(db, "c-un-1", "Stock options question", None,
+                                   [("user", "What about a different question now?")])
+        review_result("crun-final-2", provisional=False)  # the content changed: the decision no longer applies
+        assert is_open()
     db.close()
