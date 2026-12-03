@@ -284,11 +284,11 @@ points settle what §4 leaves open or go beyond it.
 
 - **`result_id` travels in the review body.** §1 does not say where it goes. The client sends it in the JSON body
   of `POST /api/review/{conversation_id}`, next to `action`, so A's `ReviewRequest` must accept it there. It is
-  left out when the displayed result has no id.
+  left out when the displayed result has no id, or when the server is older (see "After review").
 - **Card texts.** The run line reads `63 of 250 details fetched · 50 imported · 12 classified`, with a known `0`
   shown and nothing from older servers. Idle, one line names the next automatic attempt:
   `Catch-up run at HH:MM · N left`, or `Next scheduled run at HH:MM · …` for the interval. HH:MM is local time,
-  and the full date is in its `title`. The backlog reads `N left`, `nothing left` (known `0`) or
+  with the day added when it is not today and `due now` once it has passed; the full date is in its `title`. The backlog reads `N left`, `nothing left` (known `0`) or
   `backlog unknown` (`null`); an absent field adds nothing. With no attempt due (paused, for example) a positive
   backlog still shows, as `N conversations left to read.`, next to the unchanged pause text. The line is hidden
   while a run is in progress, because the checkpoint's backlog is stale then. The cooldown and pause texts are
@@ -300,8 +300,8 @@ points settle what §4 leaves open or go beyond it.
 - **Overview scheduler row.** It appends `(catch-up)` when `scheduler.next_run_reason` is `catch_up`.
 - **Watcher.** The first `classification_revision` it sees is a baseline and refreshes nothing. An absent field
   (older servers) never triggers a refresh. Each change invalidates Review, `["conversation"]`,
-  `["conversations"]`, `projects` (which covers project details), `["search"]` and stats, without cancelling a
-  fetch already in flight. The batch refresh and the job-terminal refresh are unchanged.
+  `["conversations"]`, `projects` (which covers project details), `["search"]` and stats, and cancels a fetch
+  already in flight (see "After review"). The batch refresh and the job-terminal refresh are unchanged.
 - **Badge.** It uses the `info` variant with a dashed border and an hourglass icon, and only theme tokens and
   logical spacing, so it works in light, dark and right-to-left layouts. Besides Review, the conversation table,
   project conversation lists and the classification summary, it also appears in the search palette and the
@@ -324,3 +324,37 @@ points settle what §4 leaves open or go beyond it.
 - **Flaky test.** `Import.test.tsx` "polls a sync job, then refreshes…" no longer waits for whichever 1 s poll
   tick comes first. It re-reads the status, lets the notification render, then re-reads the job, and counts the
   history refetches as a floor (a batch may add one). It passed 15 of 15 repeated runs.
+
+**Shipping order.** C must ship together with A, or after it. The client sends `result_id` only to a server whose
+review results carry `provisional`, so A must add both in the same change; the badge, the classified count and the
+revision refresh show nothing until A's fields exist, and the catch-up line nothing until B's.
+
+**After review.**
+- **`result_id` only for new servers.** An older server's `ReviewIn` forbids extra fields and would answer 422.
+  The client sends `result_id` only when the shown result has an id and reports `provisional` (A's `ResultOut`
+  always does). A 422 is shown as an error and never retried in another shape.
+- **The decision targets what was shown.** Review pins the selected conversation and the result id it showed;
+  a background refresh can no longer put another conversation under the next key, including at the head of the
+  queue. If the refresh replaces the shown suggestion, the "suggestion changed" note appears and the next
+  decision (key or button) only acknowledges it, with a warning toast; the one after that is sent. If the
+  selected conversation leaves the queue, nothing is selected, a note says it no longer needs review, decision
+  keys do nothing, and `j`/`k` or a click picks again. There is no fallback to the first item.
+- **Stable progress.** "N of M reviewed · K left" counts this session's decisions (saved plus waiting or in
+  flight) against what is left, so a refresh that drops saved items no longer resets it. The visible counter is
+  not a live region; a separate polite region is updated only by decisions, undo and refused saves, so a
+  refresh that moves the totals is not announced.
+- **409 for a conversation that left the queue.** The queue is reloaded before the item reappears. If it is
+  still queued it returns with the replacement and the note; if not, an info toast says it no longer needs
+  review and nothing was saved.
+- **Next run.** The time shows the day when it is not today (`4 Dec, 09:00`) and reads `due now` once it has
+  passed. The line, backlog included, shows only while live sync is enabled and configured.
+- **Revision refresh cancels in-flight fetches.** A fetch that started before the publish could miss it, so the
+  classification refresh uses the default `cancelRefetch`. The batch and end-of-run refreshes still keep one.
+- **Tests added.** Review: `result_id` with and without `provisional`, no retry after a 422, the head pin, a
+  replaced suggestion, a selection that leaves the queue, stable and quiet progress, and the 409 for a
+  conversation no longer queued. App: the watcher's first-revision baseline (also from `null`) and its
+  cancelling refresh, the Overview's `(catch-up)` mark, the detail header's badge and the summary's note, and the
+  search palette's badge. Unit tests for the dated and past next-run times and for live sync off or
+  unconfigured. `Import.test.tsx` asserts that the history refetch count rose after the job ended.
+- **Nits.** `fmtClock` moved to `lib/format.ts`. The Provisional badge sits right before `DecisionBadge` in every
+  view, and after the language badge in Review's queue list, which has no decision badge.
