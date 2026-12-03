@@ -4,19 +4,25 @@ One run (`run_live_sync`):
 
 1. Gates: an unattended run (the scheduler) is skipped while a cooldown is active or after an auth / access /
    schema failure paused it; an explicit run (`Sync now`, `organizer sync`) clears the pause. Credentials are read
-   now, never cached across runs.
-2. Fetch **outside** the import lock, one request at a time, under the request / time / size budget: main list,
-   archived list (if enabled), project sidebar, each project's conversation list, then the selected details
-   (new, changed, previously missing, then unversioned rows oldest-checked first).
-3. Import **under** the import lock (`export_importer.import_conversations`), atomically. A snapshot published
-   by another import during the crawl rejects the run (stale baseline). Hard fetch failures publish nothing.
+   now, never cached across runs. The cooldown is checked again once the outbound lock is held.
+2. Listings **outside** the import lock, one request at a time, under the listing share of the request budget:
+   main list, archived list (if enabled), project sidebar, each project's conversation list.
+3. Details, write batches and the final import **under one** import lock acquisition
+   (`export_importer.ProviderWriter`). A snapshot published by another import during the listings rejects the run
+   (stale baseline) before any detail request. Details are fetched newest first (unversioned rows oldest-checked
+   first, earlier failures last); every `batch_size` validated details (or earlier, before the staged bytes would
+   overflow) are committed in their own transaction, so inventory appears while the run continues. One final
+   transaction carries unobserved rows forward and publishes the run's one snapshot. A controlled stop (budget, or
+   a hard upstream failure after validated details) flushes the staged tail and finalizes a partial snapshot; a
+   hard failure before any validated detail publishes nothing.
 4. Verify plan items with fresh evidence only (memberships observed without conflict, observed provider names,
-   nothing marked after the crawl started).
+   nothing marked after the run started), after the import lock is released.
 
 `sync_state` row `chatgpt_live` keeps `last_run` (a `RunSummary`), the last successful run and its checkpoint,
-the cooldown (`retry_at`), the pause and `deferred` (ids of conversations / project listings that failed, retried
-last). Every change is one read-modify-write transaction. Rows `chatgpt_probe:<mode>` keep the latest sanitized
-probe receipt per auth mode. Nothing here stores a credential, an email, a title, instructions, a body or a cursor.
+the cooldown (`retry_at`), the pause, `deferred` (ids of conversations / project listings that failed, retried
+last) and `current_run` (count-only progress of the active run, exposed as `running` while its heartbeat is fresh).
+Every change is one read-modify-write transaction. Rows `chatgpt_probe:<mode>` keep the latest sanitized probe
+receipt per auth mode. Nothing here stores a credential, an email, a title, instructions, a body or a cursor.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ import httpx
 from ..config import Settings
 from ..integrations.chatgpt_auth import AUTH_MODES, AuthMode, credential_problem, load_credentials
 from ..integrations.chatgpt_reader import (
+    DEFAULT_COOLDOWN_SECONDS,
     OBJECT_FAILURE_CODES,
     OPERATIONS,
     PAUSE_CODES,
@@ -51,11 +58,13 @@ from ..integrations.chatgpt_reader import (
 from ..integrations.export_importer import (
     REMOTE_MEMBERSHIP_SOURCES,
     ImportBusy,
-    ProviderBatch,
+    ImportResult,
+    ProviderEvidence,
     ProviderProject,
+    ProviderWriter,
     _clean_project_name,
     _epoch,
-    import_conversations,
+    import_lock,
     project_membership,
 )
 from ..storage.db import Database, dumps, loads, new_id, utcnow
@@ -79,8 +88,17 @@ OBJECT_FAILURE_LIMIT = 5
 # "in no project". Flip only after the owner verified the endpoints cover every chat and project scope.
 VERIFIED_INVENTORY_COVERAGE = False
 VERIFIED_PROJECT_COVERAGE = False
+HEARTBEAT_TTL_SECONDS = 120.0  # `running` is shown only while its heartbeat is this fresh (display, never a lock)
+PROGRESS_INTERVAL_SECONDS = 1.0  # routine progress writes at most this often (stage changes and commits at once)
+PROGRESS_FIELDS = ("run_id", "job_id", "job_kind", "started_at", "updated_at", "stage", "conversations_seen",
+                   "details_total", "details_fetched", "conversations_imported", "batches_committed", "requests",
+                   "import_id")
+# Share of the live step's job progress per stage (the caller scales the live step into its own bar).
+STAGE_SPANS = {"list": (0.0, 0.15), "fetch": (0.15, 0.9), "import": (0.9, 0.95), "verify": (0.95, 1.0)}
 
 Progress = Callable[[float, str], None] | None
+OnStage = Callable[[str], None] | None
+Events = Callable[[str], None] | None
 
 
 class LiveSyncBusy(RuntimeError):
@@ -97,7 +115,7 @@ _OUT_HELD: set[str] = set()
 def outbound_lock(settings: Settings) -> Iterator[None]:
     """At most one outbound ChatGPT run (sync or probe) per data directory, across threads and processes.
 
-    Separate from the import lock: a long fetch must never block an export upload.
+    Separate from the import lock: listings and probes never block an export upload (details do, see above).
     """
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     path = settings.data_dir / ".chatgpt-outbound.lock"
@@ -142,6 +160,10 @@ def _parse_iso(value: Any) -> float | None:
         return None
 
 
+def _now() -> float:
+    return datetime.now(UTC).timestamp()
+
+
 def load_state(db: Database) -> dict[str, Any]:
     row = db.one("SELECT details FROM sync_state WHERE id = ?", (STATE_ID,))
     state = loads(row["details"], {}) if row is not None else {}
@@ -183,12 +205,54 @@ def last_probe(db: Database, mode: AuthMode) -> dict[str, Any] | None:
     return report if isinstance(report, dict) else None
 
 
+def _fresh_marker(marker: Any, now: float) -> bool:
+    """A `current_run` marker whose heartbeat is valid and at most HEARTBEAT_TTL_SECONDS old (or ahead)."""
+    if not isinstance(marker, dict) or not isinstance(marker.get("run_id"), str):
+        return False
+    ts = _parse_iso(marker.get("updated_at"))
+    return ts is not None and abs(now - ts) <= HEARTBEAT_TTL_SECONDS
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def running_progress(db: Database, state: dict[str, Any], *, now: float) -> dict[str, Any] | None:
+    """`LiveSyncProgress` of the active run, or None (no marker, stale heartbeat, or its job is no longer running).
+
+    A local read: it never recovers imports or changes the state.
+    """
+    marker = state.get("current_run")
+    if not _fresh_marker(marker, now):
+        return None
+    job_id = marker.get("job_id")
+    if job_id is not None:
+        if not isinstance(job_id, str) or db.scalar("SELECT status FROM jobs WHERE id = ?", (job_id,)) != "running":
+            return None
+    total = marker.get("details_total")
+    import_id = marker.get("import_id")
+    return {
+        "run_id": marker["run_id"], "job_id": job_id,
+        "job_kind": marker.get("job_kind") if marker.get("job_kind") in ("chatgpt_sync", "sync") else None,
+        "started_at": str(marker.get("started_at") or marker["updated_at"]), "updated_at": marker["updated_at"],
+        "stage": marker.get("stage") if marker.get("stage") in STAGE_SPANS else "list",
+        "conversations_seen": _count(marker.get("conversations_seen")),
+        "details_total": None if total is None else _count(total),
+        "details_fetched": _count(marker.get("details_fetched")),
+        "conversations_imported": _count(marker.get("conversations_imported")),
+        "batches_committed": _count(marker.get("batches_committed")),
+        "requests": _count(marker.get("requests")),
+        "import_id": import_id if isinstance(import_id, str) else None,
+    }
+
+
 def live_sync_status(db: Database, settings: Settings, *, env: Any = None, now: float | None = None) -> dict[str, Any]:
     """`LiveSyncStatus` (docs/API.md). Local state only: never contacts ChatGPT, never shows a credential."""
     cfg = settings.live_sync
     creds = load_credentials(env)
     state = load_state(db)
-    retry_at, _ = cooldown(db, now=now if now is not None else datetime.now(UTC).timestamp())
+    now = now if now is not None else _now()
+    retry_at, _ = cooldown(db, now=now)
     return {
         "enabled": cfg.enabled,
         "configured": creds.configured(cfg.auth_mode),
@@ -198,18 +262,20 @@ def live_sync_status(db: Database, settings: Settings, *, env: Any = None, now: 
         "retry_at": retry_at,
         "last_probe": {m: last_probe(db, m) for m in AUTH_MODES},
         "paused": bool(state.get("paused")),
+        "running": running_progress(db, state, now=now),
     }
 
 
 def summary(started_at: str, status: str, *, requests: int = 0, inventory_complete: bool = False,
-            conversations_seen: int = 0, details_fetched: int = 0, projects_seen: int = 0,
-            import_id: str | None = None, snapshot_id: str | None = None,
+            conversations_seen: int = 0, details_fetched: int = 0, conversations_imported: int = 0,
+            projects_seen: int = 0, import_id: str | None = None, snapshot_id: str | None = None,
             issue: dict[str, Any] | None = None) -> dict[str, Any]:
     """A `RunSummary` (docs/API.md): counts, ids and an allowlisted issue. No upstream text."""
     return {"started_at": started_at, "finished_at": utcnow(), "status": status,
             "inventory_complete": inventory_complete, "requests": requests,
             "conversations_seen": conversations_seen, "details_fetched": details_fetched,
-            "projects_seen": projects_seen, "import_id": import_id, "snapshot_id": snapshot_id, "issue": issue}
+            "conversations_imported": conversations_imported, "projects_seen": projects_seen,
+            "import_id": import_id, "snapshot_id": snapshot_id, "issue": issue}
 
 
 def _issue(code: str, operation: str | None = None, http_status: int | None = None) -> dict[str, Any]:
@@ -244,23 +310,47 @@ class Deferral:
 
 def record_run(db: Database, run: dict[str, Any], *, actor: str, checkpoint: dict[str, Any] | None = None,
                retry_at: float | None = None, pause_code: str | None = None,
-               deferral: Deferral | None = None) -> None:
+               deferral: Deferral | None = None, run_id: str | None = None, contender: bool = False,
+               if_import_id: str | None = None) -> None:
+    """Store a run's terminal summary, cooldown, pause and deferral in one read-modify-write.
+
+    `run_id` clears that run's `current_run` marker (never another run's). A `contender` (refused because another
+    run holds the outbound lock) never replaces the summary while that run's marker is fresh. `if_import_id`
+    replaces the summary only while it still describes that import (a late pipeline failure of an older run). A
+    cooldown never shortens one already stored.
+    """
     def change(state: dict[str, Any]) -> str:
-        state["last_run"] = run
-        if run["status"] in ("succeeded", "partial") and run["import_id"]:
-            state["last_success"] = run
-            if checkpoint is not None:
-                state["checkpoint"] = checkpoint  # a later failed attempt keeps this one
+        current = state.get("current_run")
+        keep = (contender and _fresh_marker(current, _now())) or (
+            if_import_id is not None and (state.get("last_run") or {}).get("import_id") != if_import_id)
+        if not keep:
+            state["last_run"] = run
+            if run["status"] in ("succeeded", "partial") and run["import_id"]:
+                state["last_success"] = run
+                if checkpoint is not None:
+                    state["checkpoint"] = checkpoint  # a later failed attempt keeps this one
         if retry_at is not None:
-            state["retry_at"] = _iso(retry_at)
+            stored = _parse_iso(state.get("retry_at"))
+            state["retry_at"] = _iso(max(retry_at, stored or 0.0))
         if pause_code is not None:
             state["paused"], state["pause_code"] = True, pause_code
         if deferral is not None:
             deferral.apply(state)
-        return str(run["status"])
+        if run_id is not None and isinstance(current, dict) and current.get("run_id") == run_id:
+            state.pop("current_run", None)
+        return str((state.get("last_run") or run)["status"])
 
     _update_state(db, change)
     db.audit(actor, "live_sync.run", "sync", STATE_ID, {k: v for k, v in run.items()})
+
+
+def _clear_marker(db: Database, run_id: str) -> None:
+    def change(state: dict[str, Any]) -> None:
+        current = state.get("current_run")
+        if isinstance(current, dict) and current.get("run_id") == run_id:
+            state.pop("current_run", None)
+
+    _update_state(db, change)
 
 
 def _resume(db: Database, actor: str) -> None:
@@ -278,7 +368,162 @@ def _resume(db: Database, actor: str) -> None:
         db.audit(actor, "live_sync.resumed", "sync", STATE_ID, {"previous_pause": previous["code"]})
 
 
-# --------------------------------------------------------------------------- crawl
+# --------------------------------------------------------------------------- progress
+
+
+class _Progress:
+    """Count-only progress of one run: the `current_run` marker, the job's stage / progress / message, CLI events.
+
+    Never a title, id from ChatGPT, credential or upstream text. Routine updates are written at most once per
+    PROGRESS_INTERVAL_SECONDS; stage changes and committed batches at once (a commit inside its batch transaction).
+    """
+
+    def __init__(self, db: Database, *, run_id: str, job_id: str | None, job_kind: str | None, started_at: str,
+                 wall: Callable[[], float], clock: Callable[[], float], progress: Progress, on_stage: OnStage,
+                 events: Events):
+        self.db, self.wall, self.clock = db, wall, clock
+        self._progress, self._on_stage, self._events = progress, on_stage, events
+        self.marker: dict[str, Any] = {
+            "run_id": run_id, "job_id": job_id, "job_kind": job_kind, "started_at": started_at,
+            "updated_at": _iso(wall()), "stage": "list", "conversations_seen": 0, "details_total": None,
+            "details_fetched": 0, "conversations_imported": 0, "batches_committed": 0, "requests": 0,
+            "import_id": None}
+        self.seen: set[str] = set()
+        self.attempts = 0  # logical finished detail attempts (read, 404 or skipped object; a 429 retry is not one)
+        self.reader: ChatGPTReader | None = None
+        self.listing_cap = 1
+        self._written: float | None = None
+        self._fraction = 0.0
+        self._retry_seen = 0
+
+    # -- outputs ---------------------------------------------------------------
+    def _write(self, marker: dict[str, Any]) -> None:
+        def change(state: dict[str, Any]) -> None:
+            state["current_run"] = dict(marker)  # we hold the outbound lock: any other marker is a dead run's
+
+        try:
+            _update_state(self.db, change)
+        except Exception:  # noqa: BLE001 - progress is best effort outside a batch transaction
+            log.debug("live sync progress write failed", exc_info=True)
+
+    def _message(self) -> str:
+        m = self.marker
+        if m["stage"] == "list":
+            return f"Listing ChatGPT conversations: {m['conversations_seen']} seen"
+        if m["stage"] == "fetch":
+            return (f"{m['details_fetched']} of {m['details_total']} details fetched; "
+                    f"{m['conversations_imported']} imported")
+        if m["stage"] == "import":
+            return f"Finishing the import: {m['conversations_imported']} imported"
+        return "Verifying plan items"
+
+    def _job(self, message: str | None = None) -> None:
+        if self._progress is None:
+            return
+        lo, hi = STAGE_SPANS[self.marker["stage"]]
+        if self.marker["stage"] == "list":
+            done = min(1.0, self.marker["requests"] / max(1, self.listing_cap))
+        elif self.marker["stage"] == "fetch":
+            total = self.marker["details_total"] or 0
+            done = min(1.0, self.attempts / total) if total else 1.0
+        else:
+            done = 0.0
+        self._fraction = max(self._fraction, lo + (hi - lo) * done)
+        try:
+            self._progress(self._fraction, message or self._message())
+        except Exception:  # noqa: BLE001 - a progress sink must never break the run
+            log.debug("live sync progress callback failed", exc_info=True)
+
+    def event(self, message: str) -> None:
+        if self._events is not None:
+            try:
+                self._events(message)
+            except Exception:  # noqa: BLE001
+                log.debug("live sync event callback failed", exc_info=True)
+
+    def tick(self, *, force: bool = False, message: str | None = None) -> None:
+        if self.reader is not None:
+            self.marker["requests"] = self.reader.requests
+        now = self.clock()
+        if not force and self._written is not None and now - self._written < PROGRESS_INTERVAL_SECONDS:
+            return
+        self._written = now
+        self.marker["updated_at"] = _iso(self.wall())
+        self._write(self.marker)
+        self._job(message)
+
+    # -- inputs ----------------------------------------------------------------
+    def start(self) -> None:
+        self.stage("list")
+
+    def attach(self, reader: ChatGPTReader) -> None:
+        self.reader = reader
+        cap = reader.cfg.max_requests_per_run
+        self.listing_cap = max(1, cap - max(1, cap // DETAIL_RESERVE_SHARE))  # the listing share (see `crawl`)
+        reader.on_wait = self.waiting
+
+    def stage(self, name: str, *, details_total: int | None = None) -> None:
+        self.marker["stage"] = name
+        if name == "fetch":
+            self.marker["details_total"] = details_total
+        if self._on_stage is not None:
+            try:
+                self._on_stage(name)
+            except Exception:  # noqa: BLE001
+                log.debug("live sync stage callback failed", exc_info=True)
+        self.tick(force=True)
+        self.event({"list": "live sync: listing ChatGPT conversations",
+                    "fetch": f"live sync: fetching {details_total} conversation detail(s)",
+                    "import": "live sync: finishing the import",
+                    "verify": "live sync: verifying plan items"}[name])
+
+    def page(self, items: list[Listed]) -> None:
+        self.seen.update(i.id for i in items if not i.echo)
+        self.marker["conversations_seen"] = len(self.seen)
+        self.tick()
+
+    def listed(self, count: int) -> None:
+        self.marker["conversations_seen"] = count
+        self.seen.clear()
+
+    def attempt(self, *, fetched: bool = False) -> None:
+        self.attempts += 1
+        if fetched:
+            self.marker["details_fetched"] += 1
+        self.tick()
+
+    def waiting(self, kind: str, left: float) -> None:
+        if kind == "retry":
+            retries = self.reader.retries if self.reader is not None else 0
+            if retries != self._retry_seen:
+                self._retry_seen = retries
+                self.event(f"live sync: ChatGPT rate-limited the run; waiting {int(left + 0.999)} s to retry")
+                self.tick(force=True, message="Waiting to retry ChatGPT")
+                return
+            self.tick(message="Waiting to retry ChatGPT")
+        else:
+            self.tick()
+
+    def publish_commit(self, import_id: str, imported: int, batches: int) -> None:
+        """Inside the batch transaction: the committed counters and import id commit with the data."""
+        if self.reader is not None:
+            self.marker["requests"] = self.reader.requests
+        marker = {**self.marker, "import_id": import_id, "conversations_imported": imported,
+                  "batches_committed": batches, "updated_at": _iso(self.wall())}
+
+        def change(state: dict[str, Any]) -> None:
+            state["current_run"] = marker
+
+        _update_state(self.db, change)
+
+    def committed(self, import_id: str, imported: int, batches: int) -> None:
+        self.marker.update(import_id=import_id, conversations_imported=imported, batches_committed=batches)
+        self._written = self.clock()
+        self._job()
+        self.event(f"live sync: batch {batches} committed; {imported} conversation(s) imported so far")
+
+
+# --------------------------------------------------------------------------- listings
 
 
 @dataclass(frozen=True)
@@ -308,6 +553,8 @@ def _stored_index(db: Database) -> dict[str, _Stored]:
 
 @dataclass
 class Crawl:
+    """What one run read: the listings, then which details were read, missing or skipped (ids only, no bodies)."""
+
     main: ScanResult = field(default_factory=ScanResult)
     archived: ScanResult | None = None
     archive_verdict: str = "disabled"  # disabled | plausible | filter_ignored | unknown_shape | unsupported | partial
@@ -317,7 +564,7 @@ class Crawl:
     project_scans: dict[str, ScanResult] = field(default_factory=dict)
     project_unsupported: set[str] = field(default_factory=set)
     project_failed: dict[str, str] = field(default_factory=dict)  # project id -> issue code (403, shape, echo)
-    details: dict[str, dict[str, Any]] = field(default_factory=dict)
+    fetched: set[str] = field(default_factory=set)  # validated details read in this run
     detail_missing: set[str] = field(default_factory=set)
     detail_failed: dict[str, str] = field(default_factory=dict)  # conversation id -> issue code (403, shape, echo)
     selected: int = 0
@@ -328,10 +575,13 @@ class Crawl:
         return [self.main, *([self.archived] if self.archived else []), *self.project_scans.values()]
 
     @property
+    def echo_details(self) -> set[str]:
+        return {cid for cid, code in self.detail_failed.items() if code == "credential_echo"}
+
+    @property
     def echo_conversations(self) -> set[str]:
         """Conversations skipped because a listing item or the detail contained the credential."""
-        out = {cid for s in self._scans() for cid in s.echo}
-        return out | {cid for cid, code in self.detail_failed.items() if code == "credential_echo"}
+        return {cid for s in self._scans() for cid in s.echo} | self.echo_details
 
     @property
     def echo_projects(self) -> set[str]:
@@ -354,10 +604,10 @@ class Crawl:
 
     @property
     def pending_details(self) -> int:
-        return max(0, self.selected - len(self.details) - len(self.detail_missing) - len(self.detail_failed))
+        return max(0, self.selected - len(self.fetched) - len(self.detail_missing) - len(self.detail_failed))
 
     def deferral(self, at: str) -> Deferral:
-        return Deferral(at, frozenset(self.details), frozenset(self.detail_missing | set(self.detail_failed)),
+        return Deferral(at, frozenset(self.fetched), frozenset(self.detail_missing | set(self.detail_failed)),
                         frozenset(self.project_scans), frozenset(self.project_unsupported | set(self.project_failed)))
 
 
@@ -369,29 +619,31 @@ def _last(ids: list[str], deferred: dict[str, str]) -> list[str]:
 
 def select_details(listed: dict[str, Listed], stored: dict[str, _Stored],
                    deferred: dict[str, str] | None = None) -> list[str]:
-    """Detail fetch order: new, previously missing, changed (newest first), then unversioned oldest-checked first;
-    conversations whose detail failed in an earlier run (404, 403, odd shape, credential) come last, oldest first.
+    """Detail fetch order: new, previously missing and changed conversations newest first (one order across the
+    three, ties by id), then unversioned ones oldest-checked first; conversations whose detail failed in an earlier
+    run (404, 403, odd shape, credential) come last, oldest failure first.
 
     A body is skipped only with comparable version evidence: the stored provider update time (full precision),
     else the stored `updated_at` (whole seconds, the importer's normalisation).
     """
-    new, missing, changed, unversioned = [], [], [], []
+    versioned: list[tuple[float, str]] = []
+    unversioned: list[tuple[str, str]] = []
     for cid, item in listed.items():
         s = stored.get(cid)
-        key = -(item.update_epoch or 0.0)
-        if s is None:
-            new.append((key, cid))
-        elif s.missing:
-            missing.append((key, cid))
-        elif item.update_epoch is None or (s.live_update is None and s.updated_epoch is None):
+        if item.update_epoch is None:
+            unversioned.append(("" if s is None else s.live_checked or "", cid))
+            continue
+        key = -item.update_epoch
+        if s is None or s.missing:
+            versioned.append((key, cid))
+        elif s.live_update is None and s.updated_epoch is None:
             unversioned.append((s.live_checked or "", cid))
         elif s.live_update is not None:
             if item.update_epoch > s.live_update:
-                changed.append((key, cid))
+                versioned.append((key, cid))
         elif int(item.update_epoch) > int(s.updated_epoch or 0):
-            changed.append((key, cid))
-    queue = [c for _, c in sorted(new)] + [c for _, c in sorted(missing)] + [c for _, c in sorted(changed)] + \
-        [c for _, c in sorted(unversioned)]
+            versioned.append((key, cid))
+    queue = [c for _, c in sorted(versioned)] + [c for _, c in sorted(unversioned)]
     return _last(queue, deferred or {})
 
 
@@ -401,28 +653,29 @@ def _object_failure(e: LiveSyncError, operation: str) -> bool:
 
 
 async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Settings,
-                deferred: dict[str, Any] | None = None) -> Crawl:
-    """All reads of one run. Hard failures (`LiveSyncError` with a stop code) propagate: nothing is imported.
+                deferred: dict[str, Any] | None = None,
+                on_page: Callable[[list[Listed]], None] | None = None) -> Crawl:
+    """The listings of one run, under the listing share of the request cap. Hard failures (`LiveSyncError` with a
+    stop code) propagate: nothing is imported.
 
-    A 403, an unexpected shape or a credential echo on one detail or one project listing skips that object
-    (like a detail 404); `deferred` (the state's failed ids) moves earlier failures to the end of the queue.
+    A 403, an unexpected shape or a credential echo on one project listing skips that project; `deferred` (the
+    state's failed ids) moves earlier failures to the end. `on_page` sees every decoded listing page (progress).
     """
     cfg = settings.live_sync
     deferred = deferred or {}
-    deferred_convs = deferred.get("conversations") if isinstance(deferred.get("conversations"), dict) else {}
     deferred_projects = deferred.get("projects") if isinstance(deferred.get("projects"), dict) else {}
     out = Crawl()
     reserve = max(1, cfg.max_requests_per_run // DETAIL_RESERVE_SHARE)
     reader.cap = max(1, cfg.max_requests_per_run - reserve)
     try:
-        out.main = await reader.scan_offset()
+        out.main = await reader.scan_offset(on_page=on_page)
     except NotFoundError:
         raise LiveSyncError("upstream_changed", operation="list_conversations", http_status=404) from None
     out.budget_exhausted |= out.main.reason == "budget_exhausted"
 
     if cfg.include_archived and not out.budget_exhausted:
         try:
-            out.archived = await reader.scan_offset(archived=True)
+            out.archived = await reader.scan_offset(archived=True, on_page=on_page)
         except NotFoundError:
             out.archive_verdict = "unsupported"
         else:
@@ -439,7 +692,7 @@ async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Set
 
     if not out.budget_exhausted:
         try:
-            out.projects, out.sidebar = await reader.scan_sidebar()
+            out.projects, out.sidebar = await reader.scan_sidebar(on_page=on_page)
         except NotFoundError:
             out.sidebar_unsupported = True
         else:
@@ -451,7 +704,7 @@ async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Set
         if out.budget_exhausted:
             break
         try:
-            scan = await reader.scan_project(pid)
+            scan = await reader.scan_project(pid, on_page=on_page)
         except NotFoundError:
             out.project_unsupported.add(pid)
             continue
@@ -464,47 +717,11 @@ async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Set
         out.budget_exhausted |= scan.reason == "budget_exhausted"
 
     reader.cap = cfg.max_requests_per_run
-    queue = select_details(out.listed(), stored, deferred_convs)
-    out.selected = len(queue)
-    streak = 0
-    for cid in queue:
-        if reader.detail_bytes > cfg.max_staged_bytes:
-            out.budget_exhausted = True
-            break
-        try:
-            out.details[cid] = await reader.conversation(cid)
-        except BudgetExhausted:
-            out.budget_exhausted = True
-            break
-        except NotFoundError:
-            out.detail_missing.add(cid)  # listed, then gone: an incompleteness warning, never deletion evidence
-        except LiveSyncError as e:
-            if not _object_failure(e, "get_conversation"):
-                raise
-            out.detail_failed[cid] = e.code
-            if cid not in deferred_convs and e.code != "credential_echo":
-                streak += 1
-                if streak >= OBJECT_FAILURE_LIMIT:
-                    raise
-        else:
-            streak = 0
     out.requests = reader.requests
     return out
 
 
-# --------------------------------------------------------------------------- crawl -> importer batch
-
-
-@dataclass
-class _Resolved:
-    batch: ProviderBatch
-    fresh_ids: set[str]
-    provider_names: dict[str, str]
-    discrepancies: int
-    ambiguous: int
-    anomalies: list[str]
-    complete: bool
-    echo: int  # conversations and projects skipped because they contained the credential
+# --------------------------------------------------------------------------- evidence per conversation
 
 
 def _merge_archived(values: list[bool | None]) -> bool | None:
@@ -512,144 +729,304 @@ def _merge_archived(values: list[bool | None]) -> bool | None:
     return stated.pop() if len(stated) == 1 else None
 
 
-def resolve(crawl_result: Crawl, run_id: str, now: str, stored: dict[str, _Stored] | None = None,
-            observed_at: str | None = None) -> _Resolved:
-    """Turn what the run observed into fresh facts, keeping conflicts out of plan verification.
+class _Evidence:
+    """The finished listings of one run, indexed once, turning each conversation into fresh facts on demand.
 
     A listing item's positive project id is evidence. Its null project is not (listings may send every key as
-    null): it says "in no project" only when this run scanned the chat's last remotely known project to a
-    proven end without it, or when project coverage is verified. A detail fetched in this run is evidence
-    either way.
+    null): it says "in no project" only when this run scanned the chat's last remotely known project to a proven
+    end without it, or when project coverage is verified. A detail fetched in this run is evidence either way.
+    Conflicts are kept out of plan verification. Run-wide counters accumulate as conversations are resolved (each
+    once, whether in a batch, the first batch's listed-only observations or the final listed fallback).
     """
-    cr = crawl_result
-    stored = stored or {}
-    listed = cr.listed()
-    in_projects: dict[str, set[str]] = {}
-    for pid, scan in cr.project_scans.items():
-        for cid in scan.items:
-            in_projects.setdefault(cid, set()).add(pid)
-    exhaustive = (VERIFIED_PROJECT_COVERAGE and cr.sidebar is not None and cr.sidebar.clean
-                  and not cr.project_unsupported and not cr.project_failed
-                  and all(s.clean for s in cr.project_scans.values()))
 
-    def left_its_project(cid: str) -> bool:
-        prev = stored.get(cid)
+    def __init__(self, cr: Crawl, stored: dict[str, _Stored]):
+        self.cr, self.stored = cr, stored
+        self.listed = cr.listed()
+        self.in_projects: dict[str, set[str]] = {}
+        for pid, scan in cr.project_scans.items():
+            for cid in scan.items:
+                self.in_projects.setdefault(cid, set()).add(pid)
+        self.exhaustive = (VERIFIED_PROJECT_COVERAGE and cr.sidebar is not None and cr.sidebar.clean
+                           and not cr.project_unsupported and not cr.project_failed
+                           and all(s.clean for s in cr.project_scans.values()))
+        scans = [cr.main, *([cr.archived] if cr.archived else []), *cr.project_scans.values()]
+        self.archived: dict[str, bool] = {}
+        for cid in self.listed:
+            v = _merge_archived([s.items[cid].is_archived for s in scans if cid in s.items])
+            if v is not None:
+                self.archived[cid] = v
+        self.projects: dict[str, ProviderProject] = {
+            p.id: ProviderProject(p.id, p.name, p.instructions) for p in cr.projects.values()}
+        for pid in cr.project_scans:
+            self.projects.setdefault(pid, ProviderProject(pid))
+        self.names = {p.id: n for p in cr.projects.values() if (n := _clean_project_name(p.name))}
+        self.membership: dict[str, str | None] = {}
+        self.unverifiable: set[str] = set()
+        self.discrepancies = 0
+        self.ambiguous = 0
+        self._done: dict[str, ProviderEvidence] = {}
+
+    def _left_its_project(self, cid: str) -> bool:
+        prev = self.stored.get(cid)
         if prev is None or not prev.remote_membership or prev.project_id is None:
             return False
-        scan = cr.project_scans.get(prev.project_id)
+        scan = self.cr.project_scans.get(prev.project_id)
         return scan is not None and scan.clean and cid not in scan.items
 
-    membership: dict[str, str | None] = {}
-    unverifiable: set[str] = set()
-    discrepancies = ambiguous = 0
-    for cid in set(listed) | set(cr.details):
+    def resolve(self, cid: str, detail: dict[str, Any] | None = None) -> ProviderEvidence:
+        if cid in self._done:
+            return self._done[cid]
+        listed = self.listed
         explicit: tuple[bool, str | None] = (False, None)
-        if cid in cr.details:
-            pid, known, _ = project_membership(cr.details[cid])
+        live_meta = None
+        if detail is not None:
+            pid, known, _ = project_membership(detail)
             explicit = (known, pid)
+            raw = detail.get("update_time")
+            live_meta = {"update_time": precise_epoch(raw) if raw is not None else None, "checked_at": utcnow()}
         if not explicit[0] and cid in listed and listed[cid].membership_known:
             item = listed[cid]
             if item.project_id is not None:
                 explicit = (True, item.project_id)
-            elif exhaustive or left_its_project(cid):
+            elif self.exhaustive or self._left_its_project(cid):
                 explicit = (True, None)
-        positive = in_projects.get(cid, set())
+        membership: tuple[bool, str | None] = (False, None)
+        unverifiable = False
+        positive = self.in_projects.get(cid, set())
         if len(positive) > 1:
-            ambiguous += 1
-            unverifiable.add(cid)  # conflicting project listings: keep previous facts, claim nothing
-            continue
-        if positive:
+            self.ambiguous += 1
+            unverifiable = True  # conflicting project listings: keep previous facts, claim nothing
+        elif positive:
             pid = next(iter(positive))
-            membership[cid] = pid
+            membership = (True, pid)
             if explicit[0] and explicit[1] != pid:
-                discrepancies += 1
-                unverifiable.add(cid)
-            continue
-        if explicit[0]:
-            membership[cid] = explicit[1]
-            scan = cr.project_scans.get(explicit[1]) if explicit[1] else None
+                self.discrepancies += 1
+                unverifiable = True
+        elif explicit[0]:
+            membership = explicit
+            scan = self.cr.project_scans.get(explicit[1]) if explicit[1] else None
             if scan is not None and scan.clean:
-                discrepancies += 1  # the project's own complete listing does not contain it
-                unverifiable.add(cid)
-            continue
-        if exhaustive:
-            membership[cid] = None
+                self.discrepancies += 1  # the project's own complete listing does not contain it
+                unverifiable = True
+        elif self.exhaustive:
+            membership = (True, None)
+        if membership[0]:
+            self.membership[cid] = membership[1]
+        if unverifiable:
+            self.unverifiable.add(cid)
+        ev = ProviderEvidence(membership, unverifiable, self.archived.get(cid), live_meta)
+        self._done[cid] = ev
+        return ev
 
-    archived: dict[str, bool] = {}
-    scans = [cr.main, *([cr.archived] if cr.archived else []), *cr.project_scans.values()]
-    for cid in listed:
-        v = _merge_archived([s.items[cid].is_archived for s in scans if cid in s.items])
-        if v is not None:
-            archived[cid] = v
+    @property
+    def fresh_ids(self) -> set[str]:
+        return {cid for cid in self.membership if cid not in self.unverifiable}
 
-    live_meta: dict[str, dict[str, Any]] = {}
-    for cid, obj in cr.details.items():
-        raw = obj.get("update_time")
-        detail_epoch = precise_epoch(raw) if raw is not None else None
-        live_meta[cid] = {"update_time": detail_epoch, "checked_at": now}
+    def anomalies(self) -> list[str]:
+        cr = self.cr
+        out: list[str] = []
+        if not cr.main.clean:
+            out.append(f"main conversation list did not reach a proven end ({cr.main.reason})")
+        if cr.archive_verdict in ("filter_ignored", "unknown_shape", "unsupported", "partial"):
+            out.append(f"archived conversation list: {cr.archive_verdict.replace('_', ' ')}")
+        if cr.sidebar_unsupported:
+            out.append("project sidebar is not supported: project names and empty projects are unavailable")
+        elif cr.sidebar is not None and not cr.sidebar.clean:
+            out.append(f"project sidebar did not reach a proven end ({cr.sidebar.reason})")
+        if cr.project_unsupported:
+            out.append(f"{len(cr.project_unsupported)} project conversation list(s) not supported")
+        failed_projects = sum(1 for code in cr.project_failed.values() if code != "credential_echo")
+        if failed_projects:
+            out.append(f"{failed_projects} project conversation list(s) could not be read (403 or an unexpected "
+                       "shape); kept as they were, scanned last next time")
+        unclean = sum(1 for s in cr.project_scans.values() if not s.clean)
+        if unclean:
+            out.append(f"{unclean} project conversation list(s) did not reach a proven end")
+        if cr.detail_missing:
+            out.append(f"{len(cr.detail_missing)} listed conversation(s) could not be read (404); kept as they were")
+        failed_details = sum(1 for code in cr.detail_failed.values() if code != "credential_echo")
+        if failed_details:
+            out.append(f"{failed_details} listed conversation(s) could not be read (403 or an unexpected shape); "
+                       "kept as they were, retried last next time")
+        if self.echo:
+            out.append(f"{len(cr.echo_conversations)} conversation(s) and {len(cr.echo_projects)} project(s) "
+                       "contain the configured ChatGPT credential and were skipped, not stored: remove it from "
+                       "the chat or project, or rotate the credential")
+        if self.discrepancies:
+            out.append(f"{self.discrepancies} conversation(s) with conflicting project evidence; listing preferred, "
+                       "excluded from plan verification")
+        if self.ambiguous:
+            out.append(f"{self.ambiguous} conversation(s) listed in more than one project; previous membership kept")
+        return out
 
-    projects: dict[str, ProviderProject] = {
-        p.id: ProviderProject(p.id, p.name, p.instructions) for p in cr.projects.values()}
-    for pid in cr.project_scans:
-        projects.setdefault(pid, ProviderProject(pid))
-    names = {p.id: n for p in cr.projects.values() if (n := _clean_project_name(p.name))}
+    @property
+    def echo(self) -> int:
+        """Conversations and projects skipped because they contained the credential."""
+        return len(self.cr.echo_conversations) + len(self.cr.echo_projects)
 
-    anomalies: list[str] = []
-    if not cr.main.clean:
-        anomalies.append(f"main conversation list did not reach a proven end ({cr.main.reason})")
-    if cr.archive_verdict in ("filter_ignored", "unknown_shape", "unsupported", "partial"):
-        anomalies.append(f"archived conversation list: {cr.archive_verdict.replace('_', ' ')}")
-    if cr.sidebar_unsupported:
-        anomalies.append("project sidebar is not supported: project names and empty projects are unavailable")
-    elif cr.sidebar is not None and not cr.sidebar.clean:
-        anomalies.append(f"project sidebar did not reach a proven end ({cr.sidebar.reason})")
-    if cr.project_unsupported:
-        anomalies.append(f"{len(cr.project_unsupported)} project conversation list(s) not supported")
-    failed_projects = sum(1 for code in cr.project_failed.values() if code != "credential_echo")
-    if failed_projects:
-        anomalies.append(f"{failed_projects} project conversation list(s) could not be read (403 or an unexpected "
-                         "shape); kept as they were, scanned last next time")
-    unclean = sum(1 for s in cr.project_scans.values() if not s.clean)
-    if unclean:
-        anomalies.append(f"{unclean} project conversation list(s) did not reach a proven end")
-    if cr.detail_missing:
-        anomalies.append(f"{len(cr.detail_missing)} listed conversation(s) could not be read (404); kept as they were")
-    failed_details = sum(1 for code in cr.detail_failed.values() if code != "credential_echo")
-    if failed_details:
-        anomalies.append(f"{failed_details} listed conversation(s) could not be read (403 or an unexpected shape); "
-                         "kept as they were, retried last next time")
-    echo = len(cr.echo_conversations) + len(cr.echo_projects)
-    if echo:
-        anomalies.append(f"{len(cr.echo_conversations)} conversation(s) and {len(cr.echo_projects)} project(s) "
-                         "contain the configured ChatGPT credential and were skipped, not stored: remove it from "
-                         "the chat or project, or rotate the credential")
-    if discrepancies:
-        anomalies.append(f"{discrepancies} conversation(s) with conflicting project evidence; listing preferred, "
-                         "excluded from plan verification")
-    if ambiguous:
-        anomalies.append(f"{ambiguous} conversation(s) listed in more than one project; previous membership kept")
-    complete = (VERIFIED_INVENTORY_COVERAGE and not anomalies and not cr.budget_exhausted
+    def complete(self, anomalies: list[str]) -> bool:
+        cr = self.cr
+        return (VERIFIED_INVENTORY_COVERAGE and not anomalies and not cr.budget_exhausted
                 and cr.archive_verdict == "plausible" and cr.sidebar is not None and cr.sidebar.clean)
-    warnings = list(anomalies)
-    listing_scans = [cr.main, cr.archived, cr.sidebar, *cr.project_scans.values()]
-    if any(s is not None and s.reason == "budget_exhausted" for s in listing_scans):
-        warnings.append("listing pages alone used up their share of the request budget: raise "
-                        "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN or import an export; this run is not a full sync")
-    if cr.budget_exhausted:
-        warnings.append(f"request budget used up: {cr.pending_details} selected conversation(s) not fetched yet")
-    batch = ProviderBatch(run_id=run_id, details=list(cr.details.values()), seen=set(listed) | set(cr.details),
-                          membership=membership, unverifiable=unverifiable, archived=archived, live_meta=live_meta,
-                          projects=list(projects.values()), complete=complete, warnings=warnings,
-                          observed_at=observed_at)
-    fresh = {cid for cid in membership if cid not in unverifiable}
-    return _Resolved(batch, fresh, names, discrepancies, ambiguous, anomalies, complete, echo)
+
+    def warnings(self, anomalies: list[str], stop: LiveSyncError | None) -> list[str]:
+        cr = self.cr
+        out = list(anomalies)
+        listing_scans = [cr.main, cr.archived, cr.sidebar, *cr.project_scans.values()]
+        if any(s is not None and s.reason == "budget_exhausted" for s in listing_scans):
+            out.append("listing pages alone used up their share of the request budget: raise "
+                       "ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN or import an export; this run is not a full sync")
+        if cr.budget_exhausted:
+            out.append(f"request budget used up: {cr.pending_details} selected conversation(s) not fetched yet")
+        if stop is not None:
+            out.append(f"stopped early ({stop.code}): {cr.pending_details} selected conversation(s) not fetched "
+                       "yet; what was read is kept")
+        return out
 
 
-def _checkpoint(cr: Crawl) -> dict[str, Any]:
-    newest = max((i.update_epoch for i in cr.listed().values() if i.update_epoch is not None), default=None)
+def _checkpoint(cr: Crawl, listed: dict[str, Listed]) -> dict[str, Any]:
+    newest = max((i.update_epoch for i in listed.values() if i.update_epoch is not None), default=None)
     return {"main_pages": cr.main.pages, "main_last_offset": cr.main.last_offset,
             "high_water": _iso(newest) if newest is not None else None, "archive": cr.archive_verdict,
             "projects_scanned": len(cr.project_scans), "pending_details": cr.pending_details}
+
+
+# --------------------------------------------------------------------------- details and write batches
+
+
+class _WriteFailed(Exception):
+    """A write batch or the final import failed locally (the database, not ChatGPT)."""
+
+    def __init__(self, error: Exception):
+        super().__init__(type(error).__name__)
+        self.error = error
+
+
+@dataclass
+class _Outcome:
+    cr: Crawl | None = None
+    ev: _Evidence | None = None
+    writer: ProviderWriter | None = None
+    stop: LiveSyncError | None = None  # a hard upstream stop (listings or details)
+    busy: bool = False  # the import lock was taken or the listing baseline went stale: no detail was requested
+    result: ImportResult | None = None  # the finalized import (one snapshot)
+    write_error: Exception | None = None  # a local batch / finalize failure
+    anomalies: list[str] = field(default_factory=list)
+
+
+async def _live_run(db: Database, reader: ChatGPTReader, settings: Settings, prog: _Progress, *, baseline: str | None,
+                    stored: dict[str, _Stored], deferred: dict[str, Any] | None, run_id: str, started: str,
+                    actor: str) -> _Outcome:
+    """Listings, then (under one import lock acquisition) details, write batches and the final import.
+
+    Runs on one thread and event loop: the reader's client, the lock owner and the thread-local connection.
+    """
+    out = _Outcome()
+    try:
+        out.cr = cr = await crawl(reader, stored, settings, deferred, on_page=prog.page)
+    except LiveSyncError as e:
+        out.stop = e
+        return out
+    try:
+        with import_lock(db):
+            writer = ProviderWriter(db, run_id=run_id, actor=actor, observed_at=started)
+            writer.open(baseline)
+            out.writer = writer
+            try:
+                await _details(db, reader, settings, prog, cr, writer, out, deferred)
+            except _WriteFailed as wf:
+                log.error("live sync import failed", extra={"error_type": type(wf.error).__name__})
+                writer.fail(wf.error)
+                out.write_error = wf.error
+            except Exception as e:
+                writer.fail(e)
+                raise
+    except ImportBusy:
+        if out.writer is not None:
+            raise
+        out.busy = True
+    return out
+
+
+async def _details(db: Database, reader: ChatGPTReader, settings: Settings, prog: _Progress, cr: Crawl,
+                   writer: ProviderWriter, out: _Outcome, deferred: dict[str, Any] | None) -> None:
+    cfg = settings.live_sync
+    deferred_convs = (deferred or {}).get("conversations")
+    deferred_convs = deferred_convs if isinstance(deferred_convs, dict) else {}
+    out.ev = ev = _Evidence(cr, _stored_index(db))  # refreshed under the lock: committed rows count as stored
+    prog.listed(len(ev.listed))
+    queue = select_details(ev.listed, ev.stored, deferred_convs)
+    cr.selected = len(queue)
+    prog.stage("fetch", details_total=len(queue))
+    queued = set(queue)
+    never_selected = [cid for cid in sorted(ev.listed) if cid not in queued]
+    first = True  # project metadata and never-selected observations go with the first batch
+    buffer: list[tuple[str, dict[str, Any]]] = []
+    staged = 0
+
+    def flush() -> None:
+        nonlocal first, buffer, staged
+        details = [(obj, ev.resolve(cid, obj)) for cid, obj in buffer]
+        listed = [(cid, ev.resolve(cid)) for cid in never_selected] if first else []
+        projects = list(ev.projects.values()) if first else []
+        if not details and not listed and not projects:
+            return
+        try:
+            writer.flush(details=details, listed=listed, projects=projects, publish=prog.publish_commit)
+        except Exception as e:
+            raise _WriteFailed(e) from None
+        first, buffer, staged = False, [], 0
+        assert writer.import_id is not None
+        prog.committed(writer.import_id, writer.imported, writer.batches)
+
+    streak = 0
+    for cid in queue:
+        try:
+            obj = await reader.conversation(cid)
+        except BudgetExhausted:
+            cr.budget_exhausted = True  # includes one response over the staging limit: the tail is still kept
+            break
+        except NotFoundError:
+            cr.detail_missing.add(cid)  # listed, then gone: an incompleteness warning, never deletion evidence
+            prog.attempt()
+            continue
+        except LiveSyncError as e:
+            if not _object_failure(e, "get_conversation"):
+                out.stop = e
+                break
+            cr.detail_failed[cid] = e.code
+            prog.attempt()
+            if cid not in deferred_convs and e.code != "credential_echo":
+                streak += 1
+                if streak >= OBJECT_FAILURE_LIMIT:
+                    out.stop = e
+                    break
+            continue
+        streak = 0
+        size = reader.last_detail_bytes
+        if buffer and staged + size > cfg.max_staged_bytes:
+            flush()
+        buffer.append((cid, obj))
+        staged += size
+        cr.fetched.add(cid)
+        prog.attempt(fetched=True)
+        if len(buffer) >= cfg.batch_size:
+            flush()
+    cr.requests = reader.requests
+    if out.stop is not None and not buffer and writer.batches == 0:
+        return  # a hard stop before anything validated: publish nothing (not even listing metadata)
+    flush()
+    prog.stage("import")
+    out.anomalies = ev.anomalies()
+    # Selected conversations no batch wrote (unfetched, 404, skipped): their listing evidence only, never a detail
+    # that echoed the credential (carried forward instead).
+    skip = cr.echo_details | set(never_selected) | set(writer.run.status_by_id)
+    fallback = [(cid, ev.resolve(cid)) for cid in queue if cid not in skip]
+    try:
+        out.result = writer.finalize(listed=fallback, warnings=ev.warnings(out.anomalies, out.stop),
+                                     complete=ev.complete(out.anomalies) and out.stop is None)
+    except Exception as e:
+        raise _WriteFailed(e) from None
 
 
 # --------------------------------------------------------------------------- one run
@@ -672,24 +1049,26 @@ class LiveSyncCrashed(RuntimeError):
 
 def _contained(what: str, e: Exception) -> LiveSyncCrashed:
     log.error(f"{what} failed unexpectedly", extra={"error_type": type(e).__name__})
-    return LiveSyncCrashed(f"{what} failed unexpectedly ({type(e).__name__}); nothing was imported")
+    return LiveSyncCrashed(f"{what} failed unexpectedly ({type(e).__name__}); no snapshot was published")
 
 
 def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: bool = False,
                   progress: Progress = None, transport: httpx.AsyncBaseTransport | None = None, env: Any = None,
                   clock: Callable[[], float] | None = None, sleep: Any = None,
-                  wall: Callable[[], float] | None = None) -> dict[str, Any]:
+                  wall: Callable[[], float] | None = None, job_id: str | None = None, job_kind: str | None = None,
+                  on_stage: OnStage = None, events: Events = None) -> dict[str, Any]:
     """One live sync run. Returns `{"summary": RunSummary | None, "skipped": reason | None, "import",
-    "verification", "landed": bool}`. Never raises for upstream problems: they become the summary's `issue`."""
+    "verification", "landed": bool}`. Never raises for upstream problems: they become the summary's `issue`.
+
+    `job_id` / `job_kind` (None for the CLI) go into the `running` progress; `progress` gets this step's 0..1
+    fraction and a count-only message, `on_stage` the stage (`list`, `fetch`, `import`, `verify`), `events`
+    significant count-only lines (stage changes, committed batches, retry waits) for the CLI.
+    """
     import time
 
     wall = wall or time.time
     cfg = settings.live_sync
     out: dict[str, Any] = {"summary": None, "skipped": None, "import": None, "verification": None, "landed": False}
-
-    def report(f: float, msg: str) -> None:
-        if progress is not None:
-            progress(max(0.0, min(1.0, f)), msg)
 
     state = load_state(db)
     retry_at, _ = cooldown(db, now=wall())
@@ -715,107 +1094,146 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
     counter = _Counter()
     try:
         with outbound_lock(settings):
+            if cooldown(db, now=wall())[0] is not None:  # a run that held the lock may have just set one
+                if unattended:
+                    out["skipped"] = "rate_limited"
+                    return out
+                out["summary"] = summary(started, "failed", issue=_issue("rate_limited"))
+                record_run(db, out["summary"], actor=actor)
+                return out
             baseline = db.scalar("SELECT id FROM snapshots ORDER BY created_at DESC, rowid DESC LIMIT 1")
             stored = _stored_index(db)
             deferred = load_state(db).get("deferred")
             run_id = new_id("live")
-            report(0.02, "live sync: reading ChatGPT")
+            prog = _Progress(db, run_id=run_id, job_id=job_id, job_kind=job_kind, started_at=started, wall=wall,
+                             clock=clock or time.monotonic, progress=progress, on_stage=on_stage, events=events)
+            prog.start()
 
-            async def fetch() -> Crawl:
+            async def go() -> _Outcome:
                 kw: dict[str, Any] = {"transport": transport, "wall": wall}
                 if clock is not None:
                     kw["clock"] = clock
                 if sleep is not None:
                     kw["sleep"] = sleep
                 reader = ChatGPTReader(creds, cfg.auth_mode, cfg, **kw)
+                reader.live_run = True
                 try:
-                    return await crawl(reader, stored, settings, deferred if isinstance(deferred, dict) else None)
+                    prog.attach(reader)
+                    return await _live_run(db, reader, settings, prog, baseline=baseline, stored=stored,
+                                           deferred=deferred if isinstance(deferred, dict) else None,
+                                           run_id=run_id, started=started, actor=actor)
                 finally:
                     counter.requests = reader.requests
                     await reader.aclose()
 
             try:
-                cr: Crawl = _run_async(fetch())
-                resolved = resolve(cr, run_id, utcnow(), stored, observed_at=started)
-            except LiveSyncError as e:
-                log.warning("live sync stopped", extra={"code": e.code, "operation": e.operation,
-                                                        "http_status": e.http_status})
-                out["summary"] = summary(started, "failed", requests=counter.requests, issue=e.issue())
-                record_run(db, out["summary"], actor=actor, retry_at=e.retry_at,
-                           pause_code=e.code if e.code in PAUSE_CODES else None)
-                return out
+                res: _Outcome = _run_async(go())
             except Exception as e:
+                _clear_marker(db, run_id)
                 raise _contained("live sync", e) from None
-
-            deferral = cr.deferral(utcnow())
-            counts = {"requests": cr.requests, "conversations_seen": len(resolved.batch.seen),
-                      "details_fetched": len(cr.details), "projects_seen": len(resolved.batch.projects)}
-            report(0.6, "live sync: importing")
-            try:
-                result = import_conversations(db, resolved.batch, actor=actor, expected_snapshot_id=baseline)
-            except ImportBusy:
-                out["summary"] = summary(started, "busy", **counts, issue=_issue("busy"))
-                record_run(db, out["summary"], actor=actor, deferral=deferral)
-                return out
-            except Exception as e:  # noqa: BLE001 - reported as import_failed; the error type is logged only
-                log.error("live sync import failed", extra={"error_type": type(e).__name__})
-                out["summary"] = summary(started, "failed", **counts, issue=_issue("import_failed"))
-                record_run(db, out["summary"], actor=actor, deferral=deferral)
-                return out
+            _finish(db, out, res, prog, actor=actor, started=started, run_id=run_id, requests=counter.requests,
+                    wall=wall)
     except LiveSyncBusy:
         out["summary"] = summary(started, "busy", issue=_issue("busy"))
-        record_run(db, out["summary"], actor=actor)
+        record_run(db, out["summary"], actor=actor, contender=True)
         return out
+    return out
 
+
+def _finish(db: Database, out: dict[str, Any], res: _Outcome, prog: _Progress, *, actor: str, started: str,
+            run_id: str, requests: int, wall: Callable[[], float]) -> None:
+    """Verification (import lock already released) and the run's terminal summary, under the outbound lock."""
+    cr, ev, writer, stop = res.cr, res.ev, res.writer, res.stop
+    listed = ev.listed if ev is not None else (cr.listed() if cr is not None else {})
+    counts = {"requests": requests,
+              "conversations_seen": len(listed) if cr is not None else prog.marker["conversations_seen"],
+              "details_fetched": len(cr.fetched) if cr is not None else 0,
+              "conversations_imported": writer.imported if writer is not None else 0,
+              "projects_seen": len(ev.projects) if ev is not None else (
+                  len(cr.projects) if cr is not None else 0)}
+    deferral = cr.deferral(utcnow()) if cr is not None else None
+    retry_at = pause_code = None
+    if stop is not None:
+        log.warning("live sync stopped", extra={"code": stop.code, "operation": stop.operation,
+                                                "http_status": stop.http_status})
+        if stop.code == "rate_limited":
+            retry_at = max(wall() + DEFAULT_COOLDOWN_SECONDS, stop.retry_at or 0.0)
+        pause_code = stop.code if stop.code in PAUSE_CODES else None
+    terminal = {"actor": actor, "retry_at": retry_at, "pause_code": pause_code, "deferral": deferral,
+                "run_id": run_id}
+    if res.busy:
+        out["summary"] = summary(started, "busy", **counts, issue=_issue("busy"))
+        record_run(db, out["summary"], **terminal)
+        return
+    if res.write_error is not None:
+        out["summary"] = summary(started, "failed", **counts, issue=_issue("import_failed"),
+                                 import_id=writer.import_id if writer is not None else None)
+        record_run(db, out["summary"], **terminal)
+        return
+    if res.result is None:
+        assert stop is not None
+        out["summary"] = summary(started, "failed", **counts, issue=stop.issue())
+        record_run(db, out["summary"], **terminal)
+        return
+    assert cr is not None and ev is not None
+    result = res.result
     out["import"], out["landed"] = result, True
-    report(0.7, "live sync: verifying plan items")
+    prog.stage("verify")
     try:
         from ..execution.executor import verify_against_snapshot
 
         out["verification"] = verify_against_snapshot(
-            db, result["snapshot_id"], actor=actor, conversation_ids=resolved.fresh_ids,
-            provider_names=resolved.provider_names, observed_at=started)
+            db, result["snapshot_id"], actor=actor, conversation_ids=ev.fresh_ids,
+            provider_names=ev.names, observed_at=started)
     except Exception as e:  # noqa: BLE001 - verification problems must not lose the import
         out["verification"] = {"error": type(e).__name__}
-    if resolved.provider_names:
+    if ev.names:
         from ..services import _retire_stale_names
 
-        _retire_stale_names(db, list(resolved.provider_names))
+        _retire_stale_names(db, list(ev.names))
     issue = None
-    if resolved.echo:
+    if stop is not None:
+        issue = stop.issue()  # the owner has to act on a hard stop first; what was read is kept
+    elif ev.echo:
         issue = _issue("credential_echo")  # the owner has to act: say it before budget or coverage
     elif cr.budget_exhausted:
         issue = _issue("budget_exhausted")
-    elif resolved.anomalies:
+    elif res.anomalies:
         issue = _issue("coverage_unverified")
     out["summary"] = summary(started, "partial" if issue else "succeeded", **counts,
-                             inventory_complete=resolved.complete, import_id=result["import_id"],
-                             snapshot_id=result["snapshot_id"], issue=issue)
-    record_run(db, out["summary"], actor=actor, checkpoint=_checkpoint(cr), deferral=deferral)
-    report(0.75, "live sync: imported")
-    return out
+                             inventory_complete=bool(result["stats"].get("export_complete")),
+                             import_id=result["import_id"], snapshot_id=result["snapshot_id"], issue=issue)
+    record_run(db, out["summary"], checkpoint=_checkpoint(cr, listed), **terminal)
 
 
 def mark_pipeline_failed(db: Database, run: dict[str, Any], *, actor: str) -> dict[str, Any]:
-    """The import landed but the pipeline after it failed: say so in the run summary."""
-    run = {**run, "status": "partial", "finished_at": utcnow(), "issue": _issue("pipeline_failed")}
-    record_run(db, run, actor=actor)
+    """The import landed but the pipeline after it failed: say so in the run summary.
+
+    A primary upstream stop (e.g. `rate_limited`) stays the issue; the pipeline failure is then reported only in
+    the job / pipeline error. Never replaces the summary of a newer run.
+    """
+    issue = run.get("issue") if (run.get("issue") or {}).get("code") in STOP_CODES else _issue("pipeline_failed")
+    run = {**run, "status": "partial", "finished_at": utcnow(), "issue": issue}
+    record_run(db, run, actor=actor, if_import_id=run.get("import_id"))
     return run
 
 
 def run_live_ingest(db: Database, settings: Settings, *, actor: str, progress: Progress = None,
-                    **kw: Any) -> dict[str, Any]:
-    """`Sync now`: the live step and, when it imported something, the incremental pipeline (no inbox scan)."""
+                    on_stage: OnStage = None, **kw: Any) -> dict[str, Any]:
+    """`Sync now`: the live step and, when it imported something, the incremental pipeline (no inbox scan).
+
+    The live step gets 0-65 % of the job's progress, the pipeline the rest; `on_stage` sees both stage sequences.
+    """
     from ..pipeline import run_pipeline
 
     res = run_live_sync(db, settings, actor=actor, unattended=False,
-                        progress=(lambda f, m: progress(0.4 * f, m)) if progress else None, **kw)
+                        progress=(lambda f, m: progress(0.65 * f, m)) if progress else None, on_stage=on_stage, **kw)
     out: dict[str, Any] = {"live_sync": res["summary"], "import": res["import"], "verification": res["verification"],
                            "pipeline": None}
     if res["landed"]:
         try:
-            out["pipeline"] = run_pipeline(db, settings, only_changed=True, actor=actor,
-                                           progress=(lambda f, m: progress(0.4 + 0.6 * f, m)) if progress else None)
+            out["pipeline"] = run_pipeline(db, settings, only_changed=True, actor=actor, on_stage=on_stage,
+                                           progress=(lambda f, m: progress(0.65 + 0.35 * f, m)) if progress else None)
         except Exception as e:  # noqa: BLE001 - the import stays; the summary says processing failed
             log.error("pipeline after live sync failed", extra={"error_type": type(e).__name__})
             out["live_sync"] = mark_pipeline_failed(db, res["summary"], actor=actor)

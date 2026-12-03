@@ -580,7 +580,7 @@ def live_sync_status(db: Database, settings: Settings) -> dict[str, Any]:
     """`LiveSyncStatus` (docs/API.md): local state only, never a credential."""
     fallback = {"enabled": settings.live_sync.enabled, "configured": False, "auth_mode": settings.live_sync.auth_mode,
                 "probe_modes": [], "last_run": None, "retry_at": None,
-                "last_probe": {"bearer_only": None, "session_context": None}, "paused": False}
+                "last_probe": {"bearer_only": None, "session_context": None}, "paused": False, "running": None}
     try:
         return as_dict(lazy("discovery.chatgpt_sync").live_sync_status(db, settings))
     except Unavailable:
