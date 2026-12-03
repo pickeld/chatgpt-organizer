@@ -176,6 +176,16 @@ export function liveSyncBadge(s: LiveSyncStatus, now: number = Date.now()): { la
 // ------------------------------------------------------------------ the run in progress
 
 export const BATCH_NOTE = "Conversations appear in Organizer as each batch is imported; analysis runs once, after the last batch.";
+/** For servers that classify each committed batch (they report `conversations_classified` or a classification revision). */
+export const LIVE_CLASSIFY_NOTE =
+  "Conversations appear in Organizer as each batch is imported, with a provisional classification soon after; the final analysis replaces it after the last batch.";
+
+/** Whether the server classifies batches during the run; older servers omit both fields. */
+export function classifiesLive(s: Pick<LiveSyncStatus, "classification_revision" | "running"> | undefined): boolean {
+  return s?.classification_revision !== undefined || typeof s?.running?.conversations_classified === "number";
+}
+
+export const batchNote = (live: boolean) => (live ? LIVE_CLASSIFY_NOTE : BATCH_NOTE);
 
 /** Status poll interval: fast while a run is active, slower while one could start (scheduler, CLI), slow otherwise. */
 export function liveSyncPollMs(s: Pick<LiveSyncStatus, "enabled" | "configured" | "running"> | undefined): number {
@@ -221,12 +231,45 @@ export function detailsText(r: Pick<LiveSyncProgress, "details_total" | "details
   return `${fmtCount(r.details_fetched)} of ${fmtCount(total)} ${plural(total, "detail", "details")} fetched`;
 }
 
-/** The counts after the stage label, e.g. "63 of 250 details fetched · 50 imported". */
+/** The counts after the stage label, e.g. "63 of 250 details fetched · 50 imported · 12 classified" (no classified count from older servers). */
 export function liveCountsText(r: LiveSyncProgress): string {
   if (r.stage === "list" && r.details_total === null) {
     return r.conversations_seen > 0 ? `${fmtCount(r.conversations_seen)} ${plural(r.conversations_seen, "conversation", "conversations")} listed` : "";
   }
-  return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported`;
+  const classified = typeof r.conversations_classified === "number" ? ` · ${fmtCount(r.conversations_classified)} classified` : "";
+  return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported${classified}`;
+}
+
+/** "14:05", local time; the full date goes in a title next to it. */
+export function fmtClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(d);
+}
+
+/** "42 left", "nothing left", "backlog unknown"; `undefined` (an older server) says nothing. */
+export function backlogText(backlog: number | null | undefined): string | null {
+  if (backlog === undefined) return null;
+  if (backlog === null || !Number.isFinite(backlog)) return "backlog unknown";
+  if (backlog <= 0) return "nothing left";
+  return `${fmtCount(backlog)} left`;
+}
+
+/**
+ * The next automatic live attempt with the backlog, e.g. "Catch-up run at 14:05 · 42 left" or "Next scheduled run at
+ * 15:00 · nothing left". With no attempt due, a known backlog still shows ("42 conversations left to read"); `null`
+ * when there is nothing to say (older servers, or no run and no known backlog).
+ */
+export function nextRunText(s: Pick<LiveSyncStatus, "next_run" | "backlog">): string | null {
+  const next = s.next_run;
+  const left = backlogText(s.backlog);
+  if (next) {
+    const when = `${next.reason === "catch_up" ? "Catch-up run" : "Next scheduled run"} at ${fmtClock(next.at)}`;
+    return left ? `${when} · ${left}` : when;
+  }
+  const n = s.backlog;
+  if (typeof n === "number" && n > 0) return `${fmtCount(n)} ${plural(n, "conversation", "conversations")} left to read.`;
+  return null;
 }
 
 /** One-line summary, e.g. "Reading from ChatGPT · 63 of 250 details fetched · 50 imported". */

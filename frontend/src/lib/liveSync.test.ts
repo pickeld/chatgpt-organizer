@@ -3,10 +3,16 @@ import { describe, expect, it } from "vitest";
 import { parseRetryAfter } from "../api/errors";
 import type { LiveSyncProgress, LiveSyncStatus, RunSummary } from "../api/types";
 import {
+  BATCH_NOTE,
   COOKIE_FILE_VAR,
+  LIVE_CLASSIFY_NOTE,
   TOKEN_FILE_VAR,
+  backlogText,
+  batchNote,
+  classifiesLive,
   credentialVarsFor,
   detailsText,
+  fmtClock,
   issueHint,
   keptText,
   liveAnnouncement,
@@ -16,6 +22,7 @@ import {
   liveRunLabel,
   liveSyncBadge,
   liveSyncPollMs,
+  nextRunText,
   syncBlockedReason,
 } from "./liveSync";
 
@@ -156,6 +163,57 @@ describe("live run progress", () => {
   it("no longer claims nothing changed when a batch fails to import", () => {
     expect(issueHint({ code: "import_failed" })).not.toMatch(/nothing changed/);
     expect(issueHint({ code: "import_failed" })).toMatch(/Batches imported before it were kept/);
+  });
+});
+
+describe("live classification", () => {
+  const run: LiveSyncProgress = {
+    run_id: "live_1", job_id: null, job_kind: null, started_at: "2026-12-03T10:00:00Z", updated_at: "2026-12-03T10:03:00Z", stage: "fetch",
+    conversations_seen: 1840, details_total: 2500, details_fetched: 1063, conversations_imported: 1050, batches_committed: 21, requests: 1084, import_id: "imp_1",
+  };
+
+  it("puts the classified count after fetched and imported, a known 0 included, and nothing from older servers", () => {
+    expect(liveProgressText({ ...run, conversations_classified: 1000 })).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported · 1,000 classified");
+    expect(liveProgressText({ ...run, conversations_classified: 0 })).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported · 0 classified");
+    expect(liveProgressText(run)).toBe("Reading from ChatGPT · 1,063 of 2,500 details fetched · 1,050 imported");
+    const listing = { ...run, stage: "list" as const, details_total: null, conversations_classified: 0 };
+    expect(liveProgressText(listing)).toBe("Listing conversations · 1,840 conversations listed");
+  });
+
+  it("tells a known empty backlog from an unknown one, and says nothing for older servers", () => {
+    expect(backlogText(42)).toBe("42 left");
+    expect(backlogText(1234)).toBe("1,234 left");
+    expect(backlogText(0)).toBe("nothing left");
+    expect(backlogText(null)).toBe("backlog unknown");
+    expect(backlogText(undefined)).toBeNull();
+  });
+
+  it("names a catch-up run with its time and backlog", () => {
+    const at = "2026-12-03T14:05:00Z";
+    const clock = fmtClock(at);
+    expect(clock).toMatch(/^\d{2}:\d{2}$/);
+    expect(nextRunText({ next_run: { at, reason: "catch_up" }, backlog: 42 })).toBe(`Catch-up run at ${clock} · 42 left`);
+    expect(nextRunText({ next_run: { at, reason: "catch_up" }, backlog: null })).toBe(`Catch-up run at ${clock} · backlog unknown`);
+    expect(nextRunText({ next_run: { at, reason: "catch_up" } })).toBe(`Catch-up run at ${clock}`);
+    expect(nextRunText({ next_run: { at, reason: "interval" }, backlog: 0 })).toBe(`Next scheduled run at ${clock} · nothing left`);
+  });
+
+  it("shows a known backlog with no run due, and nothing when there is nothing to say", () => {
+    expect(nextRunText({ next_run: null, backlog: 42 })).toBe("42 conversations left to read.");
+    expect(nextRunText({ next_run: null, backlog: 1 })).toBe("1 conversation left to read.");
+    expect(nextRunText({ next_run: null, backlog: 0 })).toBeNull();
+    expect(nextRunText({ next_run: null, backlog: null })).toBeNull();
+    expect(nextRunText({})).toBeNull(); // an older server
+  });
+
+  it("explains per-batch classification only to servers that do it", () => {
+    expect(classifiesLive({ classification_revision: "r1" })).toBe(true);
+    expect(classifiesLive({ classification_revision: null })).toBe(true); // a new server before any result
+    expect(classifiesLive({ running: { ...run, conversations_classified: 0 } })).toBe(true);
+    expect(classifiesLive({ running: run })).toBe(false);
+    expect(classifiesLive(undefined)).toBe(false);
+    expect(batchNote(true)).toBe(LIVE_CLASSIFY_NOTE);
+    expect(batchNote(false)).toBe(BATCH_NOTE);
   });
 });
 
