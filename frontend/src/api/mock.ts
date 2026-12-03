@@ -134,7 +134,7 @@ const JOB_STAGES: Record<string, string[]> = {
   import: ["upload", "parse", "import", "analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   pipeline: ["analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
   evaluate: ["split", "fit", "evaluate", "gate"],
-  chatgpt_sync: ["fetch", "import", "analyze", "embed", "profile", "name", "overlap", "classify", "plan"],
+  chatgpt_sync: ["fetch", "import", "analyze", "embed", "profile", "name", "overlap", "classify"],
   chatgpt_probe: ["probe"],
 };
 

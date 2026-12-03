@@ -7,6 +7,12 @@ type Variant = NonNullable<BadgeProps["variant"]>;
 
 export const ENABLE_VAR = "ORGANIZER_LIVE_SYNC_ENABLED";
 export const TOKEN_FILE_VAR = "ORGANIZER_CHATGPT_ACCESS_TOKEN_FILE";
+export const COOKIE_FILE_VAR = "ORGANIZER_CHATGPT_SESSION_COOKIE_FILE";
+
+/** Which secret file(s) can configure an auth mode: session_context needs the session cookie. */
+export function credentialVarsFor(mode: string | null | undefined): string {
+  return mode === "session_context" ? COOKIE_FILE_VAR : `${TOKEN_FILE_VAR} (or ${COOKIE_FILE_VAR})`;
+}
 
 /** Server configuration (environment only; none of it is editable in the dashboard). */
 export const LIVE_SYNC_CONFIG: Array<{ name: string; what: string; secret?: boolean }> = [
@@ -61,7 +67,7 @@ export function probeReasonLabel(reason: string | null | undefined): string | nu
 export const ISSUE_META: Record<LiveSyncIssueCode, { label: string; hint: string; variant: Variant }> = {
   token_expired: {
     label: "Token expired",
-    hint: "ChatGPT rejected the credential. Refresh the token secret on srv3 (see DEPLOY.md), then sync again.",
+    hint: "ChatGPT rejected the credential. Refresh the configured secret (access token or session cookie) on srv3 (see DEPLOY.md), then sync again.",
     variant: "destructive",
   },
   blocked_cloudflare: {
@@ -89,7 +95,7 @@ export const ISSUE_META: Record<LiveSyncIssueCode, { label: string; hint: string
   },
   budget_exhausted: {
     label: "Request budget used up",
-    hint: "The run stopped at its request cap and imported what it read. Sync again, raise ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN, or use the export.",
+    hint: "The run stopped at its request, time or size budget and imported what it read. Sync again, raise ORGANIZER_LIVE_SYNC_MAX_REQUESTS_PER_RUN, or use the export.",
     variant: "warning",
   },
   busy: { label: "Busy", hint: "Another sync or import was running. Try again in a moment.", variant: "secondary" },
@@ -101,7 +107,7 @@ export const ISSUE_META: Record<LiveSyncIssueCode, { label: string; hint: string
   },
   not_configured: {
     label: "Not configured",
-    hint: `No credential is provisioned for this auth mode. Set ${TOKEN_FILE_VAR} (see Settings → Live sync).`,
+    hint: "No credential is provisioned for this auth mode (see Settings → Live sync).",
     variant: "warning",
   },
 };
@@ -123,12 +129,12 @@ export function retryText(iso: string): string {
 export const coolingDown = (s: Pick<LiveSyncStatus, "retry_at">, now: number = Date.now()): boolean =>
   Boolean(s.retry_at && Date.parse(s.retry_at) > now);
 
-export const DISABLED_HINT = `Live sync is off. To enable it, provision a credential file and set ${ENABLE_VAR}=true on the server (see DEPLOY.md).`;
+export const DISABLED_HINT = `Live sync is off. It reads ChatGPT's internal web endpoints (not a supported OpenAI API), so confirm that use is permitted for your account and run Check connection first. To enable it, provision a credential file and set ${ENABLE_VAR}=true on the server (see DEPLOY.md).`;
 
 /** Why "Sync now" cannot run, or null when it can. */
 export function syncBlockedReason(s: LiveSyncStatus, now: number = Date.now()): string | null {
   if (!s.enabled) return DISABLED_HINT;
-  if (!s.configured) return `Live sync is on, but no credential is provisioned for ${authModeLabel(s.auth_mode).toLowerCase()} mode. Set ${TOKEN_FILE_VAR} (see DEPLOY.md).`;
+  if (!s.configured) return `Live sync is on, but no credential is provisioned for ${authModeLabel(s.auth_mode).toLowerCase()} mode. Set ${credentialVarsFor(s.auth_mode)} (see DEPLOY.md).`;
   if (coolingDown(s, now) && s.retry_at) return `ChatGPT asked for a cooldown. Retry after ${retryText(s.retry_at)}.`;
   return null;
 }

@@ -128,7 +128,7 @@ describe("mock API", () => {
       expect(["queued", "running"]).toContain((await api.getJob(job_id)).status);
       expect(await api.startLiveSync()).toEqual({ job_id }); // deduped while running
       const done = await settle(api, job_id);
-      expect(done).toMatchObject({ kind: "chatgpt_sync", status: "succeeded", stage: "plan" });
+      expect(done).toMatchObject({ kind: "chatgpt_sync", status: "succeeded", stage: "classify" });
       const run = (done.result as { live_sync: RunSummary }).live_sync;
       expect(run).toMatchObject({ status: "partial", inventory_complete: false, issue: { code: "coverage_unverified" } });
       const imports = await api.listImports();

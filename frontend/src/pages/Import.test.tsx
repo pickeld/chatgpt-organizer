@@ -72,14 +72,15 @@ describe("Import page: live sync", () => {
 
   it("refreshes after a failed sync job and shows the token hint", async () => {
     const { user, status, imports } = await setup("token_expired");
-    expect(screen.getByTestId("live-sync-issue")).toHaveTextContent(/Refresh the token secret on srv3 \(see DEPLOY\.md\)/);
+    expect(screen.getByTestId("live-sync-issue")).toHaveTextContent(/Refresh the configured secret \(access token or session cookie\) on srv3 \(see DEPLOY\.md\)/);
     await waitFor(() => expect(imports).toHaveBeenCalledTimes(1));
     const calls = status.mock.calls.length;
     await user.click(syncButton());
     await waitFor(() => expect(screen.getByTestId("live-sync-job")).toHaveTextContent("Failed"), POLL);
     expect(screen.getByTestId("live-sync-job")).toHaveTextContent("ChatGPT rejected the credential (token_expired)");
     await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(calls));
-    expect(imports).toHaveBeenCalledTimes(1); // nothing landed, so the inventory is not refetched
+    // a failed sync job may still have committed an import (pipeline_failed), so the inventory is refetched anyway
+    await waitFor(() => expect(imports).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Failed");
   });
 

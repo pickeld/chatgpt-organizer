@@ -91,10 +91,12 @@ export function useLiveSyncJob(id: string | null | undefined) {
   useEffect(() => {
     if (!doneId) return;
     for (const key of [qk.liveSync, qk.status, qk.jobs]) void qc.invalidateQueries({ queryKey: key });
-    if (!landedImport) return;
+    // A failed sync job can still have committed an import (e.g. pipeline_failed), so any finished sync refreshes inventory.
+    if (!landedImport && j?.kind !== "chatgpt_sync") return;
     for (const key of [qk.imports, qk.projects, qk.stats, qk.review, qk.names, qk.overlaps]) void qc.invalidateQueries({ queryKey: key });
-    void qc.invalidateQueries({ queryKey: ["conversations"] });
-  }, [doneId, landedImport, qc]);
+    // Imports also verify marked plan items against the new snapshot.
+    for (const key of [["conversations"], ["plans"], ["operations"], ["audit"]]) void qc.invalidateQueries({ queryKey: key });
+  }, [doneId, landedImport, j?.kind, qc]);
 
   return job;
 }

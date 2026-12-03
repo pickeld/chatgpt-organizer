@@ -183,11 +183,12 @@ function ProbeCell({ row }: { row: ProbeRow | undefined }) {
       </span>
     );
   }
-  const parts = [row.ok ? "OK" : "Failed", http, row.ok && row.schema_ok === false ? "unexpected shape" : null, !row.ok ? reason : null];
+  const shapeNote = row.ok && row.schema_ok === false ? "unexpected shape" : row.ok && row.schema_ok === null ? "shape not checked" : null;
+  const parts = [row.ok ? "OK" : "Failed", http, shapeNote, !row.ok ? reason : null];
   return (
     <span className="inline-flex items-center gap-1.5">
       {row.ok ? (
-        <CheckCircle2 className={cn("size-4 shrink-0", row.schema_ok === false ? "text-warning" : "text-success")} aria-hidden="true" />
+        <CheckCircle2 className={cn("size-4 shrink-0", row.schema_ok === true ? "text-success" : "text-warning")} aria-hidden="true" />
       ) : (
         <XCircle className="size-4 shrink-0 text-destructive" aria-hidden="true" />
       )}
@@ -327,11 +328,11 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
               </SelectContent>
             </Select>
           )}
-          <Button variant="outline" onClick={onProbe} disabled={!probeMode || cooling || probing} aria-describedby={probeNote}>
+          <Button variant="outline" onClick={onProbe} disabled={!probeMode || cooling || probing || syncing} aria-describedby={probeNote}>
             {probing ? <Loader2 className="animate-spin" /> : <PlugZap />}
             Check connection
           </Button>
-          <Button onClick={onSync} disabled={Boolean(blocked) || cooling || syncing} aria-describedby={syncNote}>
+          <Button onClick={onSync} disabled={Boolean(blocked) || cooling || syncing || probing} aria-describedby={syncNote}>
             {syncing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
             Sync now
           </Button>
@@ -366,11 +367,12 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
         {syncJob.isError && <ErrorState error={syncJob.error} onRetry={() => void syncJob.refetch()} />}
         {probeJob.data && <JobLine job={probeJob.data} label="Connection check" />}
         {probeJob.isError && <ErrorState error={probeJob.error} onRetry={() => void probeJob.refetch()} />}
-        {run && <LastRun run={run} retryAt={status.retry_at} />}
+        {run && <LastRun run={run} retryAt={cooling ? status.retry_at : null} />}
         <ProbeMatrix lastProbe={status.last_probe} />
         <p className="text-xs text-muted-foreground">
-          Read-only: live sync never writes to ChatGPT. Moves and renames still go through the dry-run plan, and credentials never reach this
-          dashboard.
+          Read-only: live sync never writes to ChatGPT. Moves and renames still go through the reviewed plan, as before, and credentials
+          never reach this dashboard. It uses ChatGPT's internal web endpoints, not a supported OpenAI API: they may change without
+          notice. Confirm this use is permitted for your account and run Check connection before enabling it.
         </p>
       </CardContent>
     </Card>
@@ -385,12 +387,16 @@ export function LiveSyncSection() {
       title="Live sync"
       description="Optional: read chats straight from ChatGPT with a credential the server owner provisions, and import them like an export."
     >
-      {status.isPending ? (
-        <Skeleton className="h-40 rounded-xl" />
+      {status.data ? (
+        // Keep the body (and any running job it tracks) mounted when a background refetch fails.
+        <div className="space-y-3">
+          {status.isError && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
+          <LiveSyncBody status={status.data} />
+        </div>
       ) : status.isError ? (
         <ErrorState error={status.error} onRetry={() => void status.refetch()} />
       ) : (
-        <LiveSyncBody status={status.data} />
+        <Skeleton className="h-40 rounded-xl" />
       )}
     </Section>
   );

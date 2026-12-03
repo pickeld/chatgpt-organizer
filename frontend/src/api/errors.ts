@@ -40,7 +40,11 @@ export function isApiError(e: unknown): e is ApiError {
 export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): string | null {
   const v = value?.trim();
   if (!v) return null;
-  if (/^\d+$/.test(v)) return new Date(now + Number(v) * 1000).toISOString();
+  if (/^\d+$/.test(v)) {
+    const secs = Math.min(Number(v), 7 * 24 * 3600); // cap absurd deltas; Date would throw past its range
+    return Number.isFinite(secs) ? new Date(now + secs * 1000).toISOString() : null;
+  }
+  if (/^[\d.]+$/.test(v)) return null; // "1.5" is neither delta-seconds nor an HTTP-date
   const t = Date.parse(v);
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
