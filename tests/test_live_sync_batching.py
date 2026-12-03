@@ -111,12 +111,12 @@ def test_batches_commit_while_the_run_continues(db, live):
 
     fake.on_request = hook
     res = run(db, live, fake)
-    assert mid["convs"] == 10 and mid["snapshots"] == 0
+    assert mid["convs"] == 11 and mid["snapshots"] == 0  # the first chat alone, then two batches of 5
     assert len(mid["imports"]) == 1 and mid["imports"][0]["status"] == "running"
     assert mid["imports"][0]["source_sha256"].startswith("live:")
     running = mid["status"]["running"]
     assert running["stage"] == "fetch" and running["details_total"] == 38 and running["details_fetched"] == 12
-    assert running["conversations_imported"] == 10 and running["batches_committed"] == 2
+    assert running["conversations_imported"] == 11 and running["batches_committed"] == 3
     assert running["import_id"] == mid["imports"][0]["id"] and running["conversations_seen"] == 38
     assert running["job_id"] is None and running["job_kind"] is None and running["requests"] > 0
     assert set(running) == set(chatgpt_sync.PROGRESS_FIELDS) and no_canary(mid["dump"])
@@ -124,26 +124,26 @@ def test_batches_commit_while_the_run_continues(db, live):
     assert s["status"] == "succeeded" and s["conversations_imported"] == s["details_fetched"] == 38
     assert s["import_id"] == mid["imports"][0]["id"]
     assert db.scalar("SELECT COUNT(*) FROM imports") == 1 and db.scalar("SELECT COUNT(*) FROM snapshots") == 1
-    assert res["import"]["stats"]["write_batches"] == math.ceil(38 / 5)
+    assert res["import"]["stats"]["write_batches"] == 1 + math.ceil(37 / 5)
     assert db.scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'import.completed'") == 1
     assert len(snapshot_rows(db, s["snapshot_id"])) == 38
     assert "current_run" not in chatgpt_sync.load_state(db)
     assert chatgpt_sync.live_sync_status(db, live, env=env_with(), now=WALL)["running"] is None
 
 
-def test_default_batch_publishes_first_at_50(db, live):
+def test_default_batch_publishes_the_first_chat_at_once_then_50(db, live):
     assert live.live_sync.batch_size == 50
     fake = FakeChatGPT(convs=synthetic(60), names={})
     counts: dict = {}
 
     def hook(op, _req):
-        if op == "get_conversation" and detail_requests(fake) in (50, 51):
+        if op == "get_conversation" and detail_requests(fake) in (2, 51, 52):
             counts[detail_requests(fake)] = read_other(lambda: db.scalar("SELECT COUNT(*) FROM conversations"))
 
     fake.on_request = hook
     res = run(db, live, fake)
-    assert counts == {50: 0, 51: 50}
-    assert res["summary"]["conversations_imported"] == 60 and res["import"]["stats"]["write_batches"] == 2
+    assert counts == {2: 1, 51: 1, 52: 51}
+    assert res["summary"]["conversations_imported"] == 60 and res["import"]["stats"]["write_batches"] == 3
     order = [r.url.path.rsplit("/", 1)[1] for r in fake.requests if "/conversation/" in r.url.path]
     assert order[:2] == ["synthetic-0059", "synthetic-0058"]  # newest first
 
@@ -226,7 +226,7 @@ def test_controlled_stops_keep_what_was_read(db, live, kind, at):
         assert s["status"] == "partial" and s["import_id"] and s["snapshot_id"] and res["landed"]
         assert db.scalar("SELECT status FROM imports WHERE id = ?", (s["import_id"],)) == "succeeded"
         assert db.scalar("SELECT COUNT(*) FROM imports") == 1 and db.scalar("SELECT COUNT(*) FROM snapshots") == 1
-        assert res["import"]["stats"]["write_batches"] == max(1, math.ceil(read / 5))
+        assert res["import"]["stats"]["write_batches"] == (1 if read == 0 else 1 + math.ceil((read - 1) / 5))
         assert len(snapshot_rows(db, s["snapshot_id"])) == read
     assert db.scalar("SELECT COUNT(*) FROM conversations") == read
     assert db.scalar("SELECT COUNT(*) FROM conversations WHERE missing_in_source = 1") == 0
@@ -391,7 +391,7 @@ def test_local_batch_failure_after_a_commit(db, live, monkeypatch):
 
     def flaky(*a, **k):
         calls["n"] += 1
-        if calls["n"] == 4:
+        if calls["n"] == 5:  # the third batch (the first chat alone, then 3)
             raise RuntimeError("disk on fire with a title in it")
         return real(*a, **k)
 
@@ -399,10 +399,10 @@ def test_local_batch_failure_after_a_commit(db, live, monkeypatch):
     res = run(db, live, FakeChatGPT())
     s = res["summary"]
     assert s["status"] == "failed" and s["issue"]["code"] == "import_failed" and not res["landed"]
-    assert s["import_id"] and s["snapshot_id"] is None and s["conversations_imported"] == 3
+    assert s["import_id"] and s["snapshot_id"] is None and s["conversations_imported"] == 4
     row = db.one("SELECT status, error FROM imports WHERE id = ?", (s["import_id"],))
     assert row["status"] == "failed" and row["error"] == "RuntimeError: import failed"
-    assert db.scalar("SELECT COUNT(*) FROM conversations") == 3 and db.scalar("SELECT COUNT(*) FROM snapshots") == 0
+    assert db.scalar("SELECT COUNT(*) FROM conversations") == 4 and db.scalar("SELECT COUNT(*) FROM snapshots") == 0
     assert res["verification"] is None and "current_run" not in chatgpt_sync.load_state(db)
     assert "fire" not in dump_db(db)
 
@@ -438,14 +438,14 @@ def test_abrupt_interruption_after_a_commit_is_recovered(db, live):
     with pytest.raises(_Abort):
         run(db, live, fake)
     row = db.one("SELECT id, status FROM imports")
-    assert row["status"] == "running" and db.scalar("SELECT COUNT(*) FROM conversations") == 3
+    assert row["status"] == "running" and db.scalar("SELECT COUNT(*) FROM conversations") == 4
     assert db.scalar("SELECT COUNT(*) FROM snapshots") == 0
     assert chatgpt_sync.live_sync_status(db, live, env=env_with(), now=WALL)["running"] is not None
     assert chatgpt_sync.live_sync_status(db, live, env=env_with(), now=WALL + 500)["running"] is None
     fake.on_request = None
     fake.requests.clear()
     s = run(db, live, fake)["summary"]
-    assert s["status"] == "succeeded" and detail_requests(fake) == 38 - 3  # committed comparable bodies skipped
+    assert s["status"] == "succeeded" and detail_requests(fake) == 38 - 4  # committed comparable bodies skipped
     old = db.one("SELECT status, error FROM imports WHERE id = ?", (row["id"],))
     assert old["status"] == "failed" and old["error"] == INTERRUPTED_IMPORT
     assert "current_run" not in chatgpt_sync.load_state(db)
