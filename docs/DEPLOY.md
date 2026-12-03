@@ -99,9 +99,11 @@ their defaults unless tuned after the first probe. Detail requests are spaced at
 run that hits a 429 doubles its spacing. The write kill switch (`ORGANIZER_WEB_ADAPTER_ENABLED: "false"`) and
 dry-run stay as they are.
 
-How a run behaves (useful when watching the first one): listings first (no import lock: an export upload still
-works), then details newest first under the import lock, committed in batches; a CLI `organizer import` or an
-inbox sync in **another process** gets "another import is running" until the run finishes (at most the 900 s
+How a run behaves (useful when watching the first one): listings first, then details newest first under the
+import lock, committed in batches. An export uploaded in this server queues behind the running sync job (one job
+worker) in both phases. An export imported by **another process** during the listings makes the live run stop
+as `busy` before any detail request; during the details, a CLI `organizer import` or an inbox sync in another
+process is refused with "another import or sync is already running…" until the run finishes (at most the 900 s
 fetch deadline plus the final write). A 429 with `Retry-After` up to 120 s is waited out and retried (twice at
 most); otherwise the run stops, keeps every committed batch plus the staged tail as a `partial` import, and
 stores a cooldown of at least 15 minutes. The Import card shows the active run's stage and counts, also for a

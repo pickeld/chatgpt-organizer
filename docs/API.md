@@ -106,7 +106,8 @@ limit is cooling down, without contacting ChatGPT. A queued or running `chatgpt_
 `job_id`); a `chatgpt_probe` job is reused only for the same `auth_mode`. Poll `GET /jobs/{id}`: a
 `chatgpt_sync` job's `result` is `{live_sync: RunSummary, import, verification, pipeline}` (in `import.stats` of
 a live run, `conversations_unobserved` counts known chats this run did not see; `conversations_missing` counts
-only chats actually marked missing, always 0 in v1); a `chatgpt_probe` job's is `{probe: ProbeReport}`. Upstream
+only chats actually marked missing, always 0 in v1; `write_batches` counts the run's committed write batches, 0
+when its only write was the final import); a `chatgpt_probe` job's is `{probe: ProbeReport}`. Upstream
 problems are part of the result (the job still `succeeded`; a diagnostic probe can have failing rows), never an
 Organizer `401`. A job that fails with an unexpected error has a fixed `error` text (the exception type only).
 Refresh the status when a job ends, successfully or not.
@@ -127,8 +128,10 @@ data when the run ends.
 
 **Live progress (`running`).** `LiveSyncStatus.running` describes the active live run, whoever started it (Sync
 now, the scheduler, or `organizer sync` on the host), from local state only: reading it never contacts ChatGPT.
-It is `null` when no run is active, when its heartbeat (`updated_at`) is invalid or more than 120 s old (a run
-that died), or when its job is no longer `running`. It covers listing, details, the final import and
+It is `null` when no run is active, when its heartbeat (`updated_at`) is invalid or more than the run's heartbeat
+TTL old or ahead of the server clock (a run that died), or when its job is no longer `running`. The TTL is 120 s;
+a run configured with a request timeout above 45 s uses twice that timeout plus 30 s (at most 630 s), since one
+request can take that long without a heartbeat. It covers listing, details, the final import and
 verification, not the pipeline that follows (follow the job for that). Ids in it are Organizer ids only.
 
 ```jsonc
@@ -141,7 +144,9 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   "configured": true,               // the current auth_mode has provisioned credentials (not proof they work)
   "auth_mode": "bearer_only",       // AuthMode
   "probe_modes": ["bearer_only"],   // AuthMode[]: modes that have credentials and can be probed
-  "last_run": null,                 // RunSummary | null: the last attempt
+  "last_run": null,                 // RunSummary | null: the last attempt. A `busy` refusal because another
+                                    // live sync or probe holds the lock is never stored here (the active run
+                                    // writes its own): it is only in that job's result / the CLI and the audit
   "retry_at": null,                 // UTC timestamp | null: cooldown end while active
   "last_probe": {"bearer_only": null, "session_context": null},  // Record<AuthMode, ProbeReport | null>
   "paused": false,                  // additional: scheduled runs paused after an auth / access / schema failure
@@ -165,7 +170,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   "conversations_imported": 50,     // details accepted by committed batches (never derived from fetched)
   "batches_committed": 1,           // committed write batches, including a listing-only or tail batch
   "requests": 84,                   // wire requests sent, retries and the session exchange included
-  "import_id": "imp_789"            // string | null: null until the first batch commits
+  "import_id": "imp_789"            // string | null: null until the first batch commits (a run whose only write
+                                    // is the final import keeps null here; its RunSummary has the id)
 }
 
 // RunSummary
@@ -176,7 +182,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   "requests": 212, "conversations_seen": 1840, "details_fetched": 96,
   "conversations_imported": 96,     // int; null or absent in summaries stored before this field existed
   "projects_seen": 14,
-  "import_id": "imp_…",             // null when no batch was committed
+  "import_id": "imp_…",             // null when no import row was written (a run whose only write is the
+                                    // final import, e.g. an empty account, has one with write_batches 0)
   "snapshot_id": "snap_…",          // null when no snapshot was published
   "issue": {"code": "budget_exhausted", "operation": null, "http_status": null}   // or null
 }
@@ -203,8 +210,10 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   review; with `operation: "session_exchange"` the cookie exchange answered 404 or an unknown shape),
   `coverage_unverified` (the run imported, but a listing did not reach a proven end, a route is unsupported, the
   archive filter was ignored, a listed chat or one project's conversation list could not be read (404, 403 or an
-  unexpected shape: skipped and retried last next time), or project evidence conflicted), `budget_exhausted`
-  (the request / time / size budget ran out: a subset was imported), `busy` (another live sync, probe or import),
+  unexpected shape: skipped and retried last next time), a chat's detail is over the response size limit or has
+  a value that cannot be stored, or a project name cannot be stored (skipped, kept as it was, retried last next
+  time), or project evidence conflicted), `budget_exhausted` (the request or time budget ran out, or a listing
+  page was over the size limit: a subset was imported), `busy` (another live sync, probe or import),
   `import_failed`, `pipeline_failed` (the import landed, processing failed), `not_configured`,
   `credential_echo` (**new**: a chat or project contains the configured ChatGPT credential; it was skipped and
   not stored, the rest imported (`partial`). The owner should remove it from that chat and rotate the
@@ -212,7 +221,8 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   pause). When several apply, the order is `credential_echo`, `budget_exhausted`, `coverage_unverified`. A 403
   or an unexpected shape on one chat or one project listing no longer fails the run; five in a row on chats not
   already skipped before still stop it (`permission_denied` / `upstream_changed`, `operation:
-  "get_conversation"`). `operation` is one of the probe operation keys or `null`; `http_status` is `null` when
+  "get_conversation"`), and so do five fresh chats in a row whose details cannot be stored (`upstream_changed`).
+  A lone UTF-16 surrogate in any upstream string is stored as U+FFFD. `operation` is one of the probe operation keys or `null`; `http_status` is `null` when
   no HTTP status applies. No upstream text ever appears.
 - **Stops keep what was read.** An upstream stop (`rate_limited`, `token_expired`, `blocked_cloudflare`,
   five object failures in a row, …) after validated details commits the staged tail and publishes a partial
@@ -220,20 +230,27 @@ verification, not the pipeline that follows (follow the job for that). Ids in it
   the usual pause or cooldown. The stop outranks `credential_echo`, `budget_exhausted` and
   `coverage_unverified`. `conversations_imported` can be 0 when every fetched copy was older than the stored
   one. The same stop **before** any validated detail is `failed` with null ids: listing metadata alone is never
-  published, but `requests` and `conversations_seen` still count the pages read. The budget (requests, the
-  fetch deadline, or one detail larger than a batch's byte limit) is a controlled stop that publishes too,
-  including a valid listing-only run.
+  published, but `requests` and `conversations_seen` still count the pages read (a stop during the listings
+  also keeps the project-listing deferral and `projects_seen`). The budget (the request cap or the fetch
+  deadline; the import warning names which) is a controlled stop that publishes too, including a valid
+  listing-only run. One detail over the response size limit is not a stop: it is skipped and retried last.
 - **A local failure is not an upstream stop.** If writing a batch or the final import fails in the database, the
   run is `failed` / `import_failed`; `import_id` is set when a batch had already committed (that import row is
-  `failed`, its committed rows stay in the inventory), `snapshot_id` is null and nothing is verified. A cooldown
-  or pause from an upstream stop in the same run still applies.
+  `failed`, its committed rows stay in the inventory), `snapshot_id` is null and nothing is verified. One chat or
+  project whose values cannot be stored is not a local failure (see `coverage_unverified`). A cooldown or pause
+  from an upstream stop in the same run still applies, also when marking the import failed fails too, or an
+  unexpected error follows the stop (the job then fails with its fixed text, and `last_run` is `failed` with
+  the stop as `issue`).
 - **Rate limits.** Within a run, a 429 whose `Retry-After` (seconds or an HTTP-date) is at most 120 s is retried
   on the same request, at most twice, after `max(server delay, 5 s × 2^retry, the run's spacing)`; the run's
   request spacing then doubles for the rest of the run. Each retry is a request in `requests` and in the budget.
-  A missing, invalid or longer `Retry-After`, a third 429, or no budget left for the retry stops the run with
-  `rate_limited`. The stored cooldown (`retry_at`) is then at least 15 minutes from the stop (longer when the
-  server asked for longer) and never shortens one already stored. A retried 429 that then succeeds sets no
-  cooldown. The probe never retries.
+  A missing, invalid or longer `Retry-After`, a third 429, or no budget left for the retry (a request, or 5 s
+  before the fetch deadline once the wait is over) stops the run with `rate_limited`, and so does a retry that
+  still runs out of requests or time. The stored cooldown (`retry_at`) is then at least 15 minutes from the stop
+  (longer when the server asked for longer) and never shortens one already stored. A retried 429 that then
+  succeeds sets no cooldown. An HTTP-date without a zone is GMT. The probe never retries; a 429 it gets stores
+  the same shared cooldown (at least 15 minutes, never shortened), and it re-checks the cooldown once it holds
+  the outbound lock.
 - A pipeline failure after a published live import reports `pipeline_failed` in the summary, unless the run had
   already stopped upstream: that stop stays the `issue` and the pipeline error is in the job's `pipeline` result.
 - `organizer sync` exits `3` when its live sync step ended `failed` (the rest of the sync still ran and the
