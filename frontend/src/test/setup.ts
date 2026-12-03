@@ -1,7 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
+
+// waitFor/findBy give up after 1 s by default. On a cold run (CI always starts cold) the first tests in a file can
+// spend most of that transforming modules, so polling assertions failed only on the first run. The longer limit
+// only matters when an assertion would otherwise fail; a passing one still returns as soon as it holds.
+configure({ asyncUtilTimeout: 4000 });
 
 afterEach(() => {
   cleanup();

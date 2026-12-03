@@ -198,7 +198,7 @@ export const LIVE_STAGE_LABELS: Record<LiveSyncStage, string> = {
   list: "Listing conversations",
   fetch: "Reading from ChatGPT",
   import: "Finishing the import",
-  verify: "Verifying marked plan items",
+  verify: "Finishing: classifying the last chats and verifying",
 };
 
 export function liveStageLabel(stage: string | null | undefined): string {

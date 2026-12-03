@@ -76,14 +76,14 @@ describe("Import page: live sync", () => {
     // Then let its (setTimeout 0) notification render, so the job query is enabled again before it is refetched.
     await act(() => queryClient.refetchQueries({ queryKey: qk.liveSync }));
     await act(() => new Promise((r) => setTimeout(r, 0)));
-    // A batch may already have refreshed the history; the job's end must refresh it again.
-    const beforeEnd = imports.mock.calls.length;
     await act(() => queryClient.refetchQueries({ queryKey: qk.jobs }));
     expect(await screen.findByText("Finished", { exact: false, selector: "[data-testid=live-sync-job] span" })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("live-sync-badge")).toHaveTextContent("Partial"));
     expect(status.mock.calls.length).toBeGreaterThan(1);
-    await waitFor(() => expect(imports.mock.calls.length).toBeGreaterThan(beforeEnd));
+    // The run's import row exists only in a history read after the job landed it, so its presence proves the
+    // refresh. (Comparing call counts around the refetch raced the 1 s job poll on a cold, slow start.)
     expect(await screen.findByText("ChatGPT live sync", { selector: "td bdi" })).toBeInTheDocument();
+    expect(imports.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("Partial inventory")).toBeInTheDocument();
   });
 
