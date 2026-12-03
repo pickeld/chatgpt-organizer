@@ -323,3 +323,37 @@ Piece B (branch `feat/live-catch-up-b`), as built:
   `classification_revision` when the branches are joined.
 - **DEPLOY.md and the import-lock hold.** The note about the longer import-lock hold describes A's drain behavior.
   Check its wording when the branches are joined.
+
+After review (the owner's account is never requested faster than today's pace, never in a cooldown, never in a
+loop):
+
+- **Single use per attempt (C1, M1).** A catch-up job that passes its due check stores `dispatched=<attempt>` in
+  the `chatgpt_catch_up` row before `run_sync`; `plan()` returns `already_dispatched` while that matches the latest
+  attempt. A crash after the listings (`_record_crash` writes no summary), a busy outbound lock, a busy import lock
+  or a skipped live step therefore never re-arm the same attempt. `discovery/chatgpt_sync.py` is unchanged.
+- **Any exception suppresses the latest attempt (C1).** `track` no longer requires the attempt to have started
+  inside the failing job: a sync job that raises, or returns a pipeline error, suppresses whatever attempt is
+  latest. `note_attempt` takes `failed: bool` instead of `failed_since`.
+- **Streak rules (M2, M3).** A failed attempt never resets the streak; only healthy progress, or an attempt that
+  did not fail and left nothing to catch up on, resets it. An `upstream_error` or `transport_error` stop always
+  counts as low progress, and its catch-up waits at least `DEFAULT_COOLDOWN_SECONDS` (15 min) after it finished,
+  so a 5xx chain ends after three catch-ups. The interval tick used for `armable` ignores that 15-minute floor.
+- **The daily cap (L1).** The running catch-up job is excluded from the count (`plan(exclude_job=...)`), so the
+  last permitted job no longer vetoes itself.
+- **A non-shrinking backlog (L2).** The row keeps the published backlog at the last counted attempt and the one
+  before it. `pending_details` chains only when the landed backlog is below the previous one (`backlog_not_shrinking`
+  otherwise). The `rate_limited` and `budget_exhausted` triggers are unchanged.
+- **A merged tick (L3).** An interval tick deduplicated into a queued catch-up job that is no longer due runs a
+  plain `run_sync`, so its inbox scan is not lost. A tick merged after the job's due check has already run is not
+  covered; the next tick scans the inbox.
+- **The min-gap after a refusal (L4).** The min-gap runs from the last attempt that sent a request: `last_run` when
+  its `requests > 0`, else `sent_finished_at` in the row. `automatic_floor` takes the row; `discovery/sync.py`
+  calls `catch_up.last_sent_finished`.
+- **The probe reconciles (L5).** The probe job in `api/routes_chatgpt.py` calls `SyncScheduler.reconcile_safely`
+  (renamed from `_reconcile_safely`) when it finishes, so a 429 there moves the one-shot.
+- **DEPLOY.md (L6).** The import-lock paragraph about A's drain stays, because A and B ship in one PR.
+- **Tests (L7).** `tests/test_sync_catch_up.py` adds, with real fake-transport sends: a crash after the listings,
+  a sync job that raises, busy outbound and import locks, a 5xx and a transport stop, the daily cap at its edge,
+  the low-progress backoff, a non-shrinking backlog, a merged tick, a refusal and the min-gap, Sync now and the CLI
+  bypassing the min-gap, the probe moving the one-shot, a GET leaving `sync_state` and `jobs` unchanged, and a real
+  `BackgroundScheduler` firing a short `DateTrigger` on the real clock.

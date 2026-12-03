@@ -111,16 +111,22 @@ stores a cooldown of at least 15 minutes. The Import card shows the active run's
 run started by the scheduler or `organizer sync`.
 
 **Catch-up runs.** When a live run stops with work left over (a 429, also one during the listings; the request or
-time budget; or a landed run that still has selected conversations not fetched), the scheduler arms one extra
-run instead of waiting for the next hourly tick. It starts at `max(cooldown end, now, last run end + 5 min)` plus
-30–120 s of jitter, and only when that is earlier than the next hourly tick allowed to send live requests. The
-hourly grid never moves; a tick during a cooldown still imports the inbox but sends nothing to ChatGPT, and an
-automatic live step within 5 minutes of the previous one is skipped (`min_gap`). Never chained: `busy`,
+time budget; or a landed run whose backlog of selected conversations not fetched fell since the previous
+checkpoint), the scheduler arms one extra run instead of waiting for the next hourly tick. It starts at
+`max(cooldown end, now, last run end + 5 min)` plus 30–120 s of jitter, and only when that is earlier than the
+next hourly tick allowed to send live requests. The 5 minutes run from the last run that sent a request; a refusal
+that sent nothing does not restart them. After a 5xx (`upstream_error`) or network (`transport_error`) stop the
+catch-up waits at least 15 minutes. Each run gets at most one catch-up: once that job starts, a crash, a busy lock
+or a skip never re-arms it, and only a new run's result can chain again. The hourly grid never moves; a tick during
+a cooldown still imports the inbox but sends nothing to ChatGPT, and an automatic live step within 5 minutes of
+the previous one is skipped (`min_gap`). `Sync now` and the CLI ignore the min-gap. Never chained: `busy`,
 `not_configured`, `credential_echo`, a pause (`token_expired`, `blocked_cloudflare`, `permission_denied`,
-`upstream_changed`), `import_failed`, `pipeline_failed` (also behind a kept 429), or `coverage_unverified` alone.
-Limits: no catch-up once 48 sync jobs (hourly, manual and catch-up) started in the last 24 hours; a run that
-fetched fewer than 5 conversations still gets one normal retry, then the next ones wait 15, then 30 more
-minutes, then only the hourly schedule runs until a run makes healthy progress. Defaults live in `config.yaml`
+`upstream_changed`), `import_failed`, `pipeline_failed` (also behind a kept 429), a sync job that raised, or
+`coverage_unverified` alone. Limits: no catch-up once 48 sync jobs (hourly, manual and catch-up) started in the
+last 24 hours; a run that fetched fewer than 5 conversations (and every 5xx or network stop) still gets one normal
+retry, then the next ones wait 15, then 30 more minutes, then only the hourly schedule runs until a run makes
+healthy progress. A failed run never resets that count. A connection check that hits a 429 moves the catch-up
+past its cooldown. Defaults live in `config.yaml`
 (`organizer.sync.catch_up_*`). Status shows the next automatic live attempt and the backlog
 (`live_sync.next_run`, `live_sync.backlog`). The one-shot is rebuilt from the database on every start: a restart
 before the cooldown ends keeps the same start time; after it, the run comes soon after the restart (or the first
