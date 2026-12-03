@@ -55,6 +55,12 @@ class ExecutionCfg(BaseModel):
 class SyncCfg(BaseModel):
     incremental: bool = True
     interval_minutes: int = 60
+    # One-shot live catch-up after a 429, a used-up budget or a backlog (scheduler/catch_up.py). Off: today's
+    # hourly-only behavior, and no automatic min-gap.
+    catch_up_enabled: bool = True
+    catch_up_min_gap_minutes: float = Field(5.0, ge=0, le=24 * 60)  # between automatic live attempts
+    catch_up_max_runs_per_day: int = Field(48, ge=0)  # started sync jobs in 24 h above which no catch-up is armed
+    catch_up_min_progress: int = Field(5, ge=0)  # details fetched for an attempt to count as healthy progress
 
 
 class PrivacyCfg(BaseModel):
@@ -209,6 +215,7 @@ _ENV_MAP: dict[str, str] = {
     "ORGANIZER_EMBED_API_KEY": "organizer.embeddings.api_key",
     "ORGANIZER_REDACT": "organizer.privacy.redact_sensitive_data",
     "ORGANIZER_SYNC_INTERVAL_MINUTES": "organizer.sync.interval_minutes",
+    "ORGANIZER_SYNC_CATCH_UP": "organizer.sync.catch_up_enabled",
     "ORGANIZER_ADMIN_USER": "auth.admin_user",
     "ORGANIZER_ADMIN_PASSWORD_HASH": "auth.admin_password_hash",
     "ORGANIZER_SESSION_SECRET": "auth.session_secret",

@@ -26,6 +26,8 @@ services:
       ORGANIZER_LIVE_SYNC_ENABLED: ${ORGANIZER_LIVE_SYNC_ENABLED:-false}
       ORGANIZER_LIVE_SYNC_AUTH_MODE: ${ORGANIZER_LIVE_SYNC_AUTH_MODE:-bearer_only}
       ORGANIZER_LIVE_SYNC_BATCH_SIZE: ${ORGANIZER_LIVE_SYNC_BATCH_SIZE:-50}
+      # One-shot catch-up run after a 429 or a backlog (docs/DEPLOY.md); "false" restores hourly-only live sync.
+      ORGANIZER_SYNC_CATCH_UP: ${ORGANIZER_SYNC_CATCH_UP:-true}
       ORGANIZER_CHATGPT_ACCESS_TOKEN_FILE: /run/secrets/chatgpt_access_token
       ORGANIZER_CHATGPT_SESSION_COOKIE_FILE: /run/secrets/chatgpt_session_cookie
       # Automated write path: disabled skeleton, kill switch stays off until the owner decides.
