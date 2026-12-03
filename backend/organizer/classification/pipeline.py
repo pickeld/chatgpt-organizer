@@ -189,6 +189,17 @@ def _same_membership(row: Any, live: Any) -> bool:
     return row["current_project_id"] == live["current_project_id"] and stored_unknown == (not live["membership_known"])
 
 
+def _current(db: Database, conv_id: str, row: Any) -> bool:
+    """The latest result `row` is current for the conversation (same content and membership, not an error): a live
+    sync preview never replaces it."""
+    if row is None:
+        return False
+    live = db.one("SELECT content_hash, current_project_id, membership_known FROM conversations WHERE id = ?",
+                  (conv_id,))
+    return (live is not None and row["content_hash"] == live["content_hash"] and _same_membership(row, live)
+            and not any(r.startswith(ERROR_NOTE) for r in loads(row["decision_reasons"], []) or []))
+
+
 def _policy_state(db: Database, conv: _data.ConversationView, result: ClassificationResult,
                   content_available: bool) -> tuple[PolicyState, list[str]]:
     target = result.target_project_id
@@ -445,8 +456,9 @@ async def classify_conversations(
                    "import_id": provisional.get("import_id"),
                    "fingerprint": PROVISIONAL_PREFIX + config_fingerprint(db, settings, None, embedder, w_table)}
     with db.tx() as c:
-        c.execute("INSERT INTO classification_runs (id, started_at, status, snapshot_id, model_version, stats) "
-                  "VALUES (?,?,?,?,?,?)", (run_id, utcnow(), "running", snapshot, model_version, dumps(initial)))
+        c.execute("INSERT INTO classification_runs (id, started_at, status, snapshot_id, model_version, stats, "
+                  "provisional) VALUES (?,?,?,?,?,?,?)", (run_id, utcnow(), "running", snapshot, model_version,
+                                                          dumps(initial), int(provisional is not None)))
     stats: dict[str, Any] = {
         "selected": 0, "classified": 0, "refreshed": 0, "unchanged": 0, "errors": 0,
         "llm_rejected": 0, "evidence_missing": 0, "mode": "llm" if llm is not None else "heuristic",
@@ -479,8 +491,7 @@ async def classify_conversations(
                           (cid,))
             conv_hash = live["content_hash"] if live is not None else None
             if provisional is not None:
-                if (row is not None and row["content_hash"] == conv_hash and _same_membership(row, live)
-                        and not any(r.startswith(ERROR_NOTE) for r in loads(row["decision_reasons"], []) or [])):
+                if _current(db, cid, row):
                     stats["current"] += 1  # never replace a current result just to show a preview
                 else:
                     todo.append(cid)
@@ -550,6 +561,9 @@ async def classify_conversations(
             # A preview batch becomes visible at once (one transaction); the ordinary pass stores result by result.
             with db.tx() if provisional is not None else contextlib.nullcontext():
                 for i, (w, result) in enumerate(built):
+                    if provisional is not None and _current(db, w.conv.id, latest_row(db, w.conv.id)):
+                        stats["current"] += 1  # a current result landed meanwhile (classify_one, another pass)
+                        continue
                     write_result(db, run_id, result)
                     if w.error is not None:
                         stats["errors"] += 1

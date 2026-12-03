@@ -66,7 +66,7 @@ def run_scoring_fingerprint(db: Database, run_id: str | None) -> str | None:
 def current_scoring_fingerprint(db: Database) -> str | None:
     """Fingerprint of the latest succeeded ordinary classification run: the scale today's stored results are on."""
     for r in db.query("SELECT id FROM classification_runs WHERE status = 'succeeded' "
-                      "AND COALESCE(json_extract(stats, '$.provisional'), 0) != 1 "
+                      "AND provisional = 0 "
                       "ORDER BY started_at DESC, rowid DESC LIMIT 1"):
         return run_scoring_fingerprint(db, r["id"])
     return None

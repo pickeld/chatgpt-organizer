@@ -290,8 +290,21 @@ def embed_conversations(db: Database, embedder: Embedder, *, only_changed: bool 
 
     if conversation_ids is None:
         _remove_orphans(db, store)
+        _purge_chunk_data(db)
     report(1.0, f"embedded {len(todo)} conversations")
     return len(todo)
+
+
+def _purge_chunk_data(db: Database) -> None:
+    """Migration 0005's deletes again, when chunk data came back: an older image that still builds chunks may have
+    run on this database after 0005. Two primary-key probes when there is nothing to delete."""
+    if db.scalar("SELECT 1 FROM embeddings WHERE owner_type = 'chunk' LIMIT 1") is None and \
+            db.scalar("SELECT 1 FROM chunks LIMIT 1") is None:
+        return
+    with db.tx() as conn:
+        conn.execute("DELETE FROM embeddings WHERE owner_type = 'chunk'")
+        conn.execute("DELETE FROM chunks")
+    cache.bump(db, "chunk")
 
 
 def _remove_orphans(db: Database, store: VectorStore) -> None:

@@ -98,9 +98,14 @@ def drift_summary(db: Database, old_snapshot_id: str | None, new_snapshot_id: st
 
 
 def pending_conversations(db: Database) -> int:
+    """Unanalysed conversations, and those left with a live sync preview of a run whose import did not land."""
+    from ..classification.results import stale_preview_sql
+    from .chatgpt_sync import active_live_run_id
+
     return int(db.scalar(
-        "SELECT COUNT(*) FROM conversations WHERE missing_in_source = 0 "
-        "AND (analyzed_hash IS NULL OR analyzed_hash != content_hash)") or 0)
+        "SELECT COUNT(*) FROM conversations c WHERE c.missing_in_source = 0 "  # noqa: S608
+        "AND (c.analyzed_hash IS NULL OR c.analyzed_hash != c.content_hash OR " + stale_preview_sql("c.id") + ")",
+        (active_live_run_id(db),)) or 0)
 
 
 def run_sync(db: Database, settings: Settings, *, actor: str = "scheduler", progress: Progress = None,

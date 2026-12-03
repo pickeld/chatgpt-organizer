@@ -315,9 +315,9 @@ def _project_names(db: Database) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- latest results
 
-# A result row `r` from a live sync preview run (classification.results.PROVISIONAL_RUNS_SQL).
-_PROVISIONAL = ("(r.run_id IS NOT NULL AND r.run_id IN (SELECT id FROM classification_runs "
-                "WHERE json_extract(stats, '$.provisional') = 1))")
+# A result row `r` from a live sync preview run (classification.results.provisional_sql: a primary-key lookup).
+_PROVISIONAL = ("(r.run_id IS NOT NULL AND COALESCE((SELECT pr.provisional FROM classification_runs pr "
+                "WHERE pr.id = r.run_id), 0) = 1)")
 
 # One row per conversation: its latest classification result. SQLite returns the bare columns of the row
 # holding MAX(created_at) within each group.
@@ -1090,7 +1090,9 @@ def review_queue(db: Database, *, limit: int = 50, offset: int = 0, preview: boo
     names = _project_names(db)
     items = []
     for r in rows:
-        res = db.one(f"WITH {_LATEST} SELECT * FROM latest WHERE conversation_id = ?", (r["id"],))  # noqa: S608
+        res = db.one(f"SELECT r.*, {_PROVISIONAL} AS _provisional FROM classification_results r "  # noqa: S608
+                     "WHERE r.conversation_id = ? AND r.is_latest = 1 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1",
+                     (r["id"],))
         assert res is not None
         items.append({
             "conversation": {**_conv_row(r), "summary": r["summary"]},
@@ -1500,12 +1502,13 @@ def classify_one(db: Database, settings: Settings, conversation_id: str) -> dict
     """Classify a single conversation now (read-only with respect to the account) and return its result."""
     if db.one("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)) is None:
         raise NotFound(f"conversation {conversation_id} not found")
-    from .pipeline import call_maybe_async
+    from .pipeline import call_maybe_async, pipeline_guard
 
     cls = lazy("classification.pipeline")
     from .llm.factory import make_embedder, make_llm
 
-    call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
-                     conversation_ids=[conversation_id], only_changed=False)
+    with pipeline_guard(db):  # never interleaved with a live sync preview batch or another pass
+        call_maybe_async(cls.classify_conversations, db, settings, make_llm(settings), make_embedder(settings),
+                         conversation_ids=[conversation_id], only_changed=False)
     return conversation_detail(db, conversation_id)["result"]
 
