@@ -256,16 +256,40 @@ describe("mock API", () => {
         expect((await api.listJobs()).find((j) => j.id === running?.job_id)).toMatchObject({ status: "succeeded" });
       });
 
-      it("ends a sync queued behind another run as busy, without touching that run", async () => {
+      it("ends a sync queued behind another run as busy at once, without touching that run", async () => {
         const api = createMockApi({ liveSync: "running_cli", jobDurationMs: 10_000 });
         const cli = (await api.liveSyncStatus()).running;
         const { job_id } = await api.startLiveSync();
-        at(1000);
-        expect((await api.liveSyncStatus()).running?.run_id).toBe(cli?.run_id);
-        at(10_001);
+        at(300);
+        expect(await api.getJob(job_id)).toMatchObject({ status: "running", stage: "list" });
+        at(501);
         const done = await api.getJob(job_id);
+        expect(done).toMatchObject({ status: "succeeded", stage: "list" }); // no detail or pipeline stage
         expect((done.result as { live_sync: RunSummary }).live_sync).toMatchObject({ status: "busy", issue: { code: "busy" } });
+        expect((await api.liveSyncStatus()).running?.run_id).toBe(cli?.run_id);
+        at(10_000);
         expect((await api.liveSyncStatus()).last_run).toMatchObject({ started_at: cli?.started_at, status: "partial" });
+      });
+
+      it("never reports the inbox stage for Sync now, only for the scheduled job", async () => {
+        const api = createMockApi({ liveSync: "never_run", jobDurationMs: 10_000 });
+        const { job_id } = await api.startLiveSync();
+        at(600); // past the queued window, before the live step
+        expect(await api.getJob(job_id)).toMatchObject({ status: "running", stage: "list" });
+        expect((await api.liveSyncStatus()).running).toBeNull();
+      });
+
+      it("puts the run's own summary in its job result, and the scheduled job in /status", async () => {
+        const api = createMockApi({ liveSync: "running_scheduled", jobDurationMs: 10_000 });
+        const running = (await api.liveSyncStatus()).running;
+        expect((await api.status()).scheduler.last_run).toMatchObject({ status: "running" });
+        at(5000); // the live step is over; the job's pipeline is still going
+        const summary = (await api.liveSyncStatus()).last_run;
+        expect(summary).toMatchObject({ started_at: running?.started_at });
+        at(8001);
+        const job = await api.getJob(running?.job_id as string);
+        expect((job.result as { live_sync: RunSummary }).live_sync).toEqual(summary);
+        expect((await api.status()).scheduler.last_run).toEqual({ at: job.created_at, status: "succeeded" });
       });
 
       it("stops after the listing on an expired token: failed, nothing imported, no progress left behind", async () => {

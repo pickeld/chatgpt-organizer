@@ -210,6 +210,8 @@ interface MockLiveRun {
   ended: boolean;
   /** A hard stop at the end of the listing (no detail read, nothing imported). */
   stop: LiveSyncIssue | null;
+  /** This run's own summary once it ended; its job's result carries it, whatever `last_run` holds by then. */
+  summary: RunSummary | null;
 }
 
 function hashString(s: string): number {
@@ -486,6 +488,10 @@ export function createMockApi(options: MockOptions = {}): Api {
   /** The run that holds the (simulated) outbound lock; its progress is `running` in the status. */
   let currentRun: MockLiveRun | null = null;
   const runsByJob = new Map<string, MockLiveRun>();
+  /** Sync jobs that found another run holding the lock: one short `list` stage, then `busy`. */
+  const busyJobs = new Set<string>();
+  /** The scheduler's last `sync` job, for /status `scheduler.last_run`. */
+  let scheduledJob: MockJob | null = null;
   let liveSeq = 0;
   let freshSeq = 0;
   const liveTemplates = SEED_CONVERSATIONS.filter((c) => c.result);
@@ -552,6 +558,7 @@ export function createMockApi(options: MockOptions = {}): Api {
       importId: null,
       ended: false,
       stop,
+      summary: null,
     };
   }
 
@@ -589,7 +596,9 @@ export function createMockApi(options: MockOptions = {}): Api {
     };
   }
 
-  function endLiveRun(run: MockLiveRun) {
+  function endLiveRun(run: MockLiveRun, summary: RunSummary) {
+    run.summary = summary;
+    liveSync.last_run = summary;
     run.ended = true;
     if (currentRun === run) currentRun = null;
   }
@@ -612,17 +621,15 @@ export function createMockApi(options: MockOptions = {}): Api {
         projects_total: projects.size,
       };
     }
-    liveSync.last_run = liveSummary(run, at, complete ? "succeeded" : "partial", complete ? null : coverageGap, snapshotId);
     if (run.importId) log("system", "import.completed", "import", run.importId, { conversations_new: fresh, source: "provider" });
-    endLiveRun(run);
+    endLiveRun(run, liveSummary(run, at, complete ? "succeeded" : "partial", complete ? null : coverageGap, snapshotId));
     // The CLI runs its local analysis right after; a job runs it as its pipeline stages.
     if (!run.job) analyseFresh(run);
   }
 
   /** A hard upstream stop before any detail was read: nothing is published, and the job fails. */
   function stopLiveRun(run: MockLiveRun, issue: LiveSyncIssue, at: string) {
-    liveSync.last_run = liveSummary(run, at, "failed", issue, null);
-    endLiveRun(run);
+    endLiveRun(run, liveSummary(run, at, "failed", issue, null));
     const j = run.job;
     if (!j) return;
     j.status = "failed";
@@ -701,11 +708,11 @@ export function createMockApi(options: MockOptions = {}): Api {
   /** Job end: the pipeline analysed the new conversations; the result carries the run summary. */
   function finishLiveSync(j: MockJob) {
     const run = runsByJob.get(j.id);
-    if (!run || !liveSync.last_run) return;
+    if (!run?.summary) return;
     analyseFresh(run);
-    const complete = liveSync.last_run.status === "succeeded";
+    const complete = run.summary.status === "succeeded";
     j.message = complete ? "Live sync and pipeline finished" : "Live sync finished with unverified coverage; pipeline finished";
-    j.result = { live_sync: structuredClone(liveSync.last_run) };
+    j.result = { live_sync: structuredClone(run.summary) };
   }
 
   /** A queued sync that finds another run holding the lock ends busy, leaving that run's progress and summary alone. */
@@ -725,11 +732,14 @@ export function createMockApi(options: MockOptions = {}): Api {
   function startLiveJob(kind: "chatgpt_sync" | "sync", agoMs = 0): string {
     settleLiveRun();
     const id = startJob(kind);
+    const job = jobs.find((x) => x.id === id) as MockJob;
     if (currentRun && !currentRun.ended) {
+      // A busy run sends no detail request and ends almost at once.
+      job.durationMs = Math.min(jobDuration, 500);
+      busyJobs.add(id);
       jobFinishers.set(id, finishBusySync);
       return id;
     }
-    const job = jobs.find((x) => x.id === id) as MockJob;
     if (agoMs) job.created_at = new Date(Date.now() - agoMs).toISOString();
     const run = createLiveRun(job);
     runsByJob.set(id, run);
@@ -747,7 +757,8 @@ export function createMockApi(options: MockOptions = {}): Api {
 
   // A run this browser did not start is already under way: listing done or nearly so on the first read.
   if (scenario === "running_scheduled") {
-    startLiveJob("sync", 0.2 * jobDuration);
+    const id = startLiveJob("sync", 0.2 * jobDuration);
+    scheduledJob = jobs.find((x) => x.id === id) ?? null;
   } else if (scenario === "running_cli") {
     currentRun = createLiveRun(null, 0.15 * jobDuration);
   }
@@ -1167,7 +1178,7 @@ export function createMockApi(options: MockOptions = {}): Api {
     }
     const { durationMs, ...rest } = j;
     const elapsed = now - new Date(j.created_at).getTime();
-    const stages = JOB_STAGES[j.kind] ?? ["run"];
+    const stages = busyJobs.has(j.id) ? ["list"] : (JOB_STAGES[j.kind] ?? ["run"]);
     if (elapsed >= durationMs) {
       j.status = "succeeded";
       j.progress = 1;
@@ -1199,8 +1210,9 @@ export function createMockApi(options: MockOptions = {}): Api {
       stage = run.stage;
       message = liveJobMessage(run);
     } else if (run && !run.ended) {
-      stage = "inbox";
-      message = "Checking the inbox";
+      // Only the scheduled job has an inbox step before its live step.
+      stage = j.kind === "sync" ? "inbox" : "list";
+      message = j.kind === "sync" ? "Checking the inbox" : "Listing ChatGPT conversations";
     } else {
       // After the live step only the pipeline is left; other jobs walk their stages evenly.
       const [, liveEnd] = run ? (LIVE_SPAN[j.kind] ?? [0, 0]) : [0, 0];
@@ -1271,10 +1283,9 @@ export function createMockApi(options: MockOptions = {}): Api {
           enabled: true,
           interval_minutes: Number(settingsState.sync.interval_minutes),
           next_run: new Date(now + 37 * 60_000).toISOString(),
-          last_run:
-            scenario === "running_scheduled" && currentRun?.job
-              ? { at: currentRun.job.created_at, status: "running" }
-              : { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
+          last_run: scheduledJob
+            ? { at: scheduledJob.created_at, status: jobView(scheduledJob).status }
+            : { at: iso(23 * 60_000), status: "succeeded: no new export in inbox" },
         },
         last_import: imports[0]
           ? { id: imports[0].id, imported_at: imports[0].imported_at, source_name: imports[0].source_name, status: imports[0].status }
