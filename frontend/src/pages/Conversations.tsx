@@ -203,8 +203,8 @@ export default function ConversationsPage() {
                   </TableCell>
                   <TableCell>
                     <span className="flex flex-wrap items-center gap-1">
-                      <DecisionBadge decision={c.decision} />
                       <ProvisionalBadge provisional={c.provisional} />
+                      <DecisionBadge decision={c.decision} />
                     </span>
                   </TableCell>
                   <TableCell className="hidden sm:table-cell">
