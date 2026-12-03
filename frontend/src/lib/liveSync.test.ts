@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { parseRetryAfter } from "../api/errors";
 import type { LiveSyncProgress, LiveSyncStatus, RunSummary } from "../api/types";
+import { fmtClock } from "./format";
 import {
   BATCH_NOTE,
   COOKIE_FILE_VAR,
@@ -12,7 +13,6 @@ import {
   classifiesLive,
   credentialVarsFor,
   detailsText,
-  fmtClock,
   issueHint,
   keptText,
   liveAnnouncement,
@@ -188,22 +188,42 @@ describe("live classification", () => {
     expect(backlogText(undefined)).toBeNull();
   });
 
+  const on = { enabled: true, configured: true };
+  // Local noon, so the same-day check holds in any time zone.
+  const now = new Date(2026, 11, 3, 12, 0).getTime();
+
   it("names a catch-up run with its time and backlog", () => {
-    const at = "2026-12-03T14:05:00Z";
-    const clock = fmtClock(at);
-    expect(clock).toMatch(/^\d{2}:\d{2}$/);
-    expect(nextRunText({ next_run: { at, reason: "catch_up" }, backlog: 42 })).toBe(`Catch-up run at ${clock} · 42 left`);
-    expect(nextRunText({ next_run: { at, reason: "catch_up" }, backlog: null })).toBe(`Catch-up run at ${clock} · backlog unknown`);
-    expect(nextRunText({ next_run: { at, reason: "catch_up" } })).toBe(`Catch-up run at ${clock}`);
-    expect(nextRunText({ next_run: { at, reason: "interval" }, backlog: 0 })).toBe(`Next scheduled run at ${clock} · nothing left`);
+    const at = new Date(2026, 11, 3, 14, 5).toISOString();
+    const clock = fmtClock(at, now);
+    expect(clock).toBe("14:05");
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" }, backlog: 42 }, now)).toBe(`Catch-up run at ${clock} · 42 left`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" }, backlog: null }, now)).toBe(`Catch-up run at ${clock} · backlog unknown`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "catch_up" } }, now)).toBe(`Catch-up run at ${clock}`);
+    expect(nextRunText({ ...on, next_run: { at, reason: "interval" }, backlog: 0 }, now)).toBe(`Next scheduled run at ${clock} · nothing left`);
+  });
+
+  it("adds the day when the run is not today, and says due now once its time has passed", () => {
+    const tomorrow = new Date(2026, 11, 4, 9, 0).toISOString();
+    expect(fmtClock(tomorrow, now)).toBe("4 Dec, 09:00");
+    expect(nextRunText({ ...on, next_run: { at: tomorrow, reason: "interval" }, backlog: 0 }, now)).toBe("Next scheduled run at 4 Dec, 09:00 · nothing left");
+    const past = new Date(now - 60_000).toISOString();
+    expect(nextRunText({ ...on, next_run: { at: past, reason: "catch_up" }, backlog: 42 }, now)).toBe("Catch-up run due now · 42 left");
+    expect(nextRunText({ ...on, next_run: { at: new Date(now).toISOString(), reason: "interval" } }, now)).toBe("Next scheduled run due now");
   });
 
   it("shows a known backlog with no run due, and nothing when there is nothing to say", () => {
-    expect(nextRunText({ next_run: null, backlog: 42 })).toBe("42 conversations left to read.");
-    expect(nextRunText({ next_run: null, backlog: 1 })).toBe("1 conversation left to read.");
-    expect(nextRunText({ next_run: null, backlog: 0 })).toBeNull();
-    expect(nextRunText({ next_run: null, backlog: null })).toBeNull();
-    expect(nextRunText({})).toBeNull(); // an older server
+    expect(nextRunText({ ...on, next_run: null, backlog: 42 })).toBe("42 conversations left to read.");
+    expect(nextRunText({ ...on, next_run: null, backlog: 1 })).toBe("1 conversation left to read.");
+    expect(nextRunText({ ...on, next_run: null, backlog: 0 })).toBeNull();
+    expect(nextRunText({ ...on, next_run: null, backlog: null })).toBeNull();
+    expect(nextRunText(on)).toBeNull(); // an older server
+  });
+
+  it("shows no run and no backlog while live sync is off or not configured", () => {
+    const due = { next_run: { at: new Date(now + 3600_000).toISOString(), reason: "interval" as const }, backlog: 42 };
+    expect(nextRunText({ ...due, enabled: false, configured: true }, now)).toBeNull();
+    expect(nextRunText({ ...due, enabled: true, configured: false }, now)).toBeNull();
+    expect(nextRunText({ next_run: null, backlog: 42, enabled: false, configured: false }, now)).toBeNull();
   });
 
   it("explains per-batch classification only to servers that do it", () => {

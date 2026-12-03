@@ -1,7 +1,7 @@
 /** Display metadata for the read-only ChatGPT live sync (labels, hints, badge state, configuration). */
 import type { AuthMode, LiveSyncIssue, LiveSyncIssueCode, LiveSyncProgress, LiveSyncStage, LiveSyncStatus, ProbeOperation, RunSummary } from "@/api/types";
 import type { BadgeProps } from "@/components/ui/badge";
-import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
+import { fmtClock, fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
 
 type Variant = NonNullable<BadgeProps["variant"]>;
 
@@ -240,13 +240,6 @@ export function liveCountsText(r: LiveSyncProgress): string {
   return `${detailsText(r)} · ${fmtCount(r.conversations_imported)} imported${classified}`;
 }
 
-/** "14:05", local time; the full date goes in a title next to it. */
-export function fmtClock(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(d);
-}
-
 /** "42 left", "nothing left", "backlog unknown"; `undefined` (an older server) says nothing. */
 export function backlogText(backlog: number | null | undefined): string | null {
   if (backlog === undefined) return null;
@@ -256,15 +249,18 @@ export function backlogText(backlog: number | null | undefined): string | null {
 }
 
 /**
- * The next automatic live attempt with the backlog, e.g. "Catch-up run at 14:05 · 42 left" or "Next scheduled run at
- * 15:00 · nothing left". With no attempt due, a known backlog still shows ("42 conversations left to read"); `null`
- * when there is nothing to say (older servers, or no run and no known backlog).
+ * The next automatic live attempt with the backlog, e.g. "Catch-up run at 14:05 · 42 left", "Next scheduled run at
+ * 4 Dec, 09:00 · nothing left" (another day) or "Catch-up run due now" (its time has passed). With no attempt due, a
+ * known backlog still shows ("42 conversations left to read"); `null` when there is nothing to say (live sync off or
+ * not configured, older servers, or no run and no known backlog).
  */
-export function nextRunText(s: Pick<LiveSyncStatus, "next_run" | "backlog">): string | null {
+export function nextRunText(s: Pick<LiveSyncStatus, "enabled" | "configured" | "next_run" | "backlog">, now: number = Date.now()): string | null {
+  if (!s.enabled || !s.configured) return null;
   const next = s.next_run;
   const left = backlogText(s.backlog);
   if (next) {
-    const when = `${next.reason === "catch_up" ? "Catch-up run" : "Next scheduled run"} at ${fmtClock(next.at)}`;
+    const at = Date.parse(next.at);
+    const when = `${next.reason === "catch_up" ? "Catch-up run" : "Next scheduled run"} ${at <= now ? "due now" : `at ${fmtClock(next.at, now)}`}`;
     return left ? `${when} · ${left}` : when;
   }
   const n = s.backlog;
