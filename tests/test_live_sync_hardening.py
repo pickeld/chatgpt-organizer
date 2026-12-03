@@ -7,15 +7,24 @@ Each test names the review finding it guards (M1, M2, L1-L11) or the test gap it
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import math
+import re
+import sqlite3
+import threading
 import time
+import types
 
 import pytest
 from chatgpt_fakes import COOKIE_VALUE, WALL, FakeChatGPT, FakeClock, env_with
 from fixtures.make_fixture_export import PROJECT_IDS
+from organizer import services
+from organizer.api import jobs as jobs_mod
+from organizer.api.jobs import JobContext
 from organizer.config import LiveSyncCfg
 from organizer.discovery import chatgpt_sync
-from organizer.discovery.chatgpt_sync import _parse_iso
+from organizer.discovery.chatgpt_sync import _iso, _parse_iso, _update_state
 from organizer.integrations import export_importer
 from organizer.integrations.chatgpt_auth import load_credentials
 from organizer.integrations.chatgpt_reader import (
@@ -24,6 +33,7 @@ from organizer.integrations.chatgpt_reader import (
     parse_retry_after,
 )
 from organizer.integrations.export_importer import _children
+from organizer.storage.db import utcnow
 from test_live_sync_batching import (
     _newest_first,
     detail_requests,
@@ -204,6 +214,91 @@ def test_every_detail_unstorable_stops_and_pauses_the_run(db, live, monkeypatch)
     assert _state(db)["paused"] is True
 
 
+# --------------------------------------------------------------------------- L1: terminal paths keep the cooldown
+
+
+def _rate_limited_at(fake, n, retry_after):
+    def hook(op, _req):
+        if op == "get_conversation" and fake.count(op) == n:
+            fake.statuses[op] = (429, {"retry-after": retry_after}, b"{}")
+
+    fake.on_request = hook
+
+
+def test_a_retire_failure_after_a_429_keeps_the_cooldown_and_summary(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+    _rate_limited_at(fake, 8, "7200")
+
+    def boom(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(services, "_retire_stale_names", boom)
+    s = run(db, live, fake)["summary"]
+    state = _state(db)
+    assert s["status"] == "partial" and s["issue"]["code"] == "rate_limited" and state["last_run"] == s
+    assert state["retry_at"] == _iso(WALL + 7200) and "current_run" not in state
+    monkeypatch.undo()
+    later = chatgpt_sync.run_live_sync(db, live, actor="scheduler", unattended=True,
+                                       **kw(FakeChatGPT(), wall=lambda: WALL + 3600))
+    assert later["skipped"] == "rate_limited"
+
+
+def test_a_failing_writer_fail_keeps_the_cooldown(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+    _rate_limited_at(fake, 8, "")
+    real = export_importer._write_provider_detail
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 6:  # the first detail of the tail flush
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+
+    def fail_boom(self, error):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(export_importer, "_write_provider_detail", flaky)
+    monkeypatch.setattr(export_importer.ProviderWriter, "fail", fail_boom)
+    s = run(db, live, fake)["summary"]
+    state = _state(db)
+    assert s["status"] == "failed" and s["issue"]["code"] == "import_failed" and s["conversations_imported"] == 5
+    assert state["retry_at"] == _iso(WALL + 900) and state["last_run"] == s and "current_run" not in state
+
+
+def test_a_crash_after_a_stop_keeps_the_cooldown_and_summary(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    fake = FakeChatGPT()
+    _rate_limited_at(fake, 8, "600")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("a bug after the stop")
+
+    monkeypatch.setattr(chatgpt_sync, "_checkpoint", boom)
+    with pytest.raises(chatgpt_sync.LiveSyncCrashed):
+        run(db, live, fake)
+    state = _state(db)
+    assert state["retry_at"] == _iso(WALL + 900) and "current_run" not in state
+    assert state["last_run"]["status"] == "failed" and state["last_run"]["issue"]["code"] == "rate_limited"
+    assert state["last_run"]["import_id"] == db.scalar("SELECT id FROM imports")
+
+
+def test_a_crash_without_a_stop_only_clears_the_marker(db, live, monkeypatch):
+    previous = chatgpt_sync.summary(utcnow(), "succeeded")
+    chatgpt_sync.record_run(db, previous, actor="seed")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(chatgpt_sync, "_checkpoint", boom)
+    with pytest.raises(chatgpt_sync.LiveSyncCrashed):
+        run(db, live, FakeChatGPT())
+    state = _state(db)
+    assert state["last_run"] == previous and "current_run" not in state and "retry_at" not in state
+
+
 # --------------------------------------------------------------------------- L2, L3, L11: the reader's 429 rules
 
 
@@ -306,6 +401,17 @@ def test_conflicts_resolved_in_the_final_fallback_are_reported(db, live):
     assert any("more than one project" in w for w in res["import"]["warnings"])
 
 
+def test_a_listing_stop_keeps_the_project_deferral(db, live):
+    fake = FakeChatGPT()
+    pids = sorted(fake.names)
+    fake.project_override[pids[0]] = (403, JSON_CT, b'{"detail": "forbidden"}')  # skipped
+    fake.project_override[pids[1]] = (429, {}, b"{}")  # a hard stop
+    s = run(db, live, fake)["summary"]
+    assert s["status"] == "failed" and s["issue"]["code"] == "rate_limited" and s["import_id"] is None
+    assert s["projects_seen"] == len(fake.names) and s["conversations_seen"] > 0
+    assert pids[0] in _deferred(db, "projects") and _state(db)["retry_at"] == _iso(WALL + 900)
+
+
 @pytest.mark.parametrize("limit", ["deadline", "requests"])
 def test_a_budget_stop_names_the_limit_that_ended_it(db, live, limit):
     fake = FakeChatGPT()
@@ -323,3 +429,161 @@ def test_a_budget_stop_names_the_limit_that_ended_it(db, live, limit):
     assert s["status"] == "partial" and s["issue"]["code"] == "budget_exhausted"
     expected = "fetch time limit reached" if limit == "deadline" else "request budget used up"
     assert any(w.startswith(expected) for w in res["import"]["warnings"]), res["import"]["warnings"]
+
+
+# --------------------------------------------------------------------------- L5: the probe's cooldown
+
+
+def test_a_probe_429_stores_at_least_the_15_minute_cooldown(db, live):
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "5"}, b"{}")})
+    clock = FakeClock()
+    chatgpt_sync.run_probe(db, live, "bearer_only", actor="t", transport=fake.transport(), env=env_with(),
+                           clock=clock, sleep=clock.sleep, wall=lambda: WALL)
+    assert _state(db)["retry_at"] == _iso(WALL + 900)
+    later = chatgpt_sync.run_live_sync(db, live, actor="scheduler", unattended=True,
+                                       **kw(FakeChatGPT(), wall=lambda: WALL + 6))
+    assert later["skipped"] == "rate_limited"
+
+
+def test_a_probe_rechecks_the_cooldown_under_the_lock(db, live, monkeypatch):
+    real_lock = chatgpt_sync.outbound_lock
+
+    @contextlib.contextmanager
+    def racing_lock(s):
+        # a live run that held the lock stores its 429 cooldown and releases just now
+        chatgpt_sync.record_run(db, chatgpt_sync.summary(utcnow(), "partial"), actor="t", retry_at=WALL + 900)
+        with real_lock(s):
+            yield
+
+    monkeypatch.setattr(chatgpt_sync, "outbound_lock", racing_lock)
+    fake = FakeChatGPT(statuses={"list_conversations": (429, {"retry-after": "5"}, b"{}")})
+    with pytest.raises(services.CoolingDown):
+        chatgpt_sync.run_probe(db, live, "bearer_only", actor="t", transport=fake.transport(), env=env_with(),
+                               wall=lambda: WALL)
+    assert len(fake.requests) == 0 and _state(db)["retry_at"] == _iso(WALL + 900)
+
+
+# --------------------------------------------------------------------------- L6: heartbeat
+
+
+def test_running_stays_visible_through_one_slow_request(db, live):
+    live.live_sync.request_timeout_seconds = 300
+    clock = FakeClock()
+    fake = FakeChatGPT()
+    mid: dict = {}
+
+    def hook(op, _req):
+        if op == "get_conversation" and detail_requests(fake) == 5:
+            clock.now += 150  # a slow body, within the 300 s request timeout
+            mid["running"] = chatgpt_sync.live_sync_status(db, live, env=env_with(),
+                                                           now=WALL + clock.now - 1000.0)["running"]
+
+    fake.on_request = hook
+    s = chatgpt_sync.run_live_sync(db, live, actor="test",
+                                   **kw(fake, clock=clock, wall=lambda: WALL + clock.now - 1000.0))["summary"]
+    assert s["status"] == "succeeded" and mid["running"] is not None
+    assert set(mid["running"]) == set(chatgpt_sync.PROGRESS_FIELDS)
+
+
+def _set_marker(db, **over):
+    marker = {"run_id": "live_x", "job_id": None, "job_kind": None, "started_at": _iso(WALL), "updated_at": _iso(WALL),
+              "stage": "fetch", "conversations_seen": 4, "details_total": 0, "details_fetched": 0,
+              "conversations_imported": 0, "batches_committed": 0, "requests": 3, "import_id": None, **over}
+
+    def change(state):
+        state["current_run"] = marker
+
+    _update_state(db, change)
+
+
+def test_the_marker_ttl_follows_the_run_and_is_bounded(db, live):
+    def running(now):
+        return chatgpt_sync.live_sync_status(db, live, env=env_with(), now=now)["running"]
+
+    assert chatgpt_sync.heartbeat_ttl(30) == 120 and chatgpt_sync.heartbeat_ttl(300) == 630
+    _set_marker(db)
+    assert running(WALL + 120) is not None and running(WALL + 121) is None
+    assert running(WALL - 121) is None  # more than the TTL ahead
+    _set_marker(db, heartbeat_ttl=330.0)
+    assert running(WALL + 300) is not None and running(WALL + 331) is None
+    _set_marker(db, heartbeat_ttl=10**9)  # out of bounds: the default applies
+    assert running(WALL + 121) is None
+
+
+# --------------------------------------------------------------------------- L7: busy contenders
+
+
+@pytest.mark.parametrize("wall_kind", ["real", "injected"])
+def test_a_busy_contender_never_replaces_the_active_runs_summary(db, live, wall_kind):
+    wall = time.time if wall_kind == "real" else (lambda: WALL)
+    previous = chatgpt_sync.summary(utcnow(), "succeeded")
+    chatgpt_sync.record_run(db, previous, actor="seed")
+    fake = FakeChatGPT()
+    seen: dict = {}
+
+    def contender():
+        seen["b"] = chatgpt_sync.run_live_sync(db, live, actor="b", **kw(FakeChatGPT(), wall=wall))["summary"]
+        seen["state"] = _state(db)
+
+    def hook(op, _req):
+        if op == "get_conversation" and "b" not in seen:
+            t = threading.Thread(target=contender)
+            t.start()
+            t.join(10)
+
+    fake.on_request = hook
+    a = chatgpt_sync.run_live_sync(db, live, actor="a", **kw(fake, wall=wall))["summary"]
+    assert a["status"] == "succeeded" and seen["b"]["status"] == "busy"
+    assert seen["state"]["last_run"] == previous and seen["state"]["current_run"] is not None
+    assert _state(db)["last_run"] == a
+    assert db.scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'live_sync.run' AND actor = 'b'") == 1
+
+
+def test_a_contender_before_the_marker_keeps_the_previous_summary(db, live, monkeypatch):
+    previous = chatgpt_sync.summary(utcnow(), "succeeded")
+    chatgpt_sync.record_run(db, previous, actor="seed")
+    real_index = chatgpt_sync._stored_index
+    seen: dict = {}
+
+    def index(db_):
+        if "b" not in seen:  # run A holds the outbound lock, its marker is not written yet
+            t = threading.Thread(target=lambda: seen.setdefault("b", chatgpt_sync.run_live_sync(
+                db, live, actor="b", **kw(FakeChatGPT(), wall=time.time))["summary"]))
+            t.start()
+            t.join(10)
+        return real_index(db_)
+
+    monkeypatch.setattr(chatgpt_sync, "_stored_index", index)
+    fake = FakeChatGPT()
+
+    def hook(op, _req):
+        if op == "get_conversation" and "mid" not in seen:
+            seen["mid"] = chatgpt_sync.live_sync_status(db, live, env=env_with())["last_run"]
+
+    fake.on_request = hook
+    chatgpt_sync.run_live_sync(db, live, actor="a", **kw(fake, wall=time.time))
+    assert seen["b"]["status"] == "busy" and seen["mid"] == previous
+
+
+# --------------------------------------------------------------------------- L8: job message per commit
+
+
+def test_each_committed_batch_reaches_the_job_message(db, live, monkeypatch):
+    live.live_sync.batch_size = 5
+    clock = FakeClock()
+    monkeypatch.setattr(jobs_mod, "time", types.SimpleNamespace(monotonic=clock))
+    with db.tx() as c:
+        c.execute("INSERT INTO jobs (id, kind, status, progress, created_at) VALUES ('job_b', 'chatgpt_sync', "
+                  "'running', 0, ?)", (utcnow(),))
+    ctx = JobContext(db, "job_b")
+    seen: list[tuple[int, str]] = []
+
+    def on_event(m: str) -> None:
+        if (hit := re.search(r"batch \d+ committed; (\d+) conversation", m)) is not None:
+            seen.append((int(hit.group(1)), db.scalar("SELECT message FROM jobs WHERE id = 'job_b'")))
+
+    out = chatgpt_sync.run_live_sync(db, live, actor="t", progress=ctx.progress, on_stage=ctx.set_stage,
+                                     events=on_event, job_id="job_b", job_kind="chatgpt_sync",
+                                     **kw(FakeChatGPT(), clock=clock))
+    assert out["summary"]["status"] == "succeeded" and len(seen) == math.ceil(38 / 5)
+    assert all(f"; {k} imported" in (m or "") for k, m in seen), seen

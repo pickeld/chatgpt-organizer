@@ -91,6 +91,10 @@ OBJECT_FAILURE_LIMIT = 5
 VERIFIED_INVENTORY_COVERAGE = False
 VERIFIED_PROJECT_COVERAGE = False
 HEARTBEAT_TTL_SECONDS = 120.0  # `running` is shown only while its heartbeat is this fresh (display, never a lock)
+# A run whose requests may take longer stores a longer TTL in its marker: one request (and a lazy session exchange
+# before it) can take up to twice the request timeout without a heartbeat.
+HEARTBEAT_MARGIN_SECONDS = 30.0
+MAX_HEARTBEAT_TTL_SECONDS = 2 * 300.0 + HEARTBEAT_MARGIN_SECONDS  # request_timeout_seconds is at most 300
 PROGRESS_INTERVAL_SECONDS = 1.0  # routine progress writes at most this often (stage changes and commits at once)
 PROGRESS_FIELDS = ("run_id", "job_id", "job_kind", "started_at", "updated_at", "stage", "conversations_seen",
                    "details_total", "details_fetched", "conversations_imported", "batches_committed", "requests",
@@ -207,12 +211,24 @@ def last_probe(db: Database, mode: AuthMode) -> dict[str, Any] | None:
     return report if isinstance(report, dict) else None
 
 
+def heartbeat_ttl(request_timeout_seconds: float) -> float:
+    return min(MAX_HEARTBEAT_TTL_SECONDS,
+               max(HEARTBEAT_TTL_SECONDS, 2 * request_timeout_seconds + HEARTBEAT_MARGIN_SECONDS))
+
+
 def _fresh_marker(marker: Any, now: float) -> bool:
-    """A `current_run` marker whose heartbeat is valid and at most HEARTBEAT_TTL_SECONDS old (or ahead)."""
+    """A `current_run` marker whose heartbeat is valid and at most its TTL old (or ahead).
+
+    The TTL is the marker's own `heartbeat_ttl` (bounded), else HEARTBEAT_TTL_SECONDS.
+    """
     if not isinstance(marker, dict) or not isinstance(marker.get("run_id"), str):
         return False
     ts = _parse_iso(marker.get("updated_at"))
-    return ts is not None and abs(now - ts) <= HEARTBEAT_TTL_SECONDS
+    ttl = marker.get("heartbeat_ttl")
+    if not isinstance(ttl, int | float) or isinstance(ttl, bool) or not (
+            HEARTBEAT_TTL_SECONDS <= ttl <= MAX_HEARTBEAT_TTL_SECONDS):
+        ttl = HEARTBEAT_TTL_SECONDS
+    return ts is not None and abs(now - ts) <= ttl
 
 
 def _count(value: Any) -> int:
@@ -312,19 +328,17 @@ class Deferral:
 
 def record_run(db: Database, run: dict[str, Any], *, actor: str, checkpoint: dict[str, Any] | None = None,
                retry_at: float | None = None, pause_code: str | None = None,
-               deferral: Deferral | None = None, run_id: str | None = None, contender: bool = False,
+               deferral: Deferral | None = None, run_id: str | None = None,
                if_import_id: str | None = None) -> None:
     """Store a run's terminal summary, cooldown, pause and deferral in one read-modify-write.
 
-    `run_id` clears that run's `current_run` marker (never another run's). A `contender` (refused because another
-    run holds the outbound lock) never replaces the summary while that run's marker is fresh. `if_import_id`
-    replaces the summary only while it still describes that import (a late pipeline failure of an older run). A
-    cooldown never shortens one already stored.
+    `run_id` clears that run's `current_run` marker (never another run's). `if_import_id` replaces the summary
+    only while it still describes that import (a late pipeline failure of an older run). A cooldown never shortens
+    one already stored. A busy contender never calls this (see `run_live_sync`).
     """
     def change(state: dict[str, Any]) -> str:
         current = state.get("current_run")
-        keep = (contender and _fresh_marker(current, _now())) or (
-            if_import_id is not None and (state.get("last_run") or {}).get("import_id") != if_import_id)
+        keep = if_import_id is not None and (state.get("last_run") or {}).get("import_id") != if_import_id
         if not keep:
             state["last_run"] = run
             if run["status"] in ("succeeded", "partial") and run["import_id"]:
@@ -382,14 +396,14 @@ class _Progress:
 
     def __init__(self, db: Database, *, run_id: str, job_id: str | None, job_kind: str | None, started_at: str,
                  wall: Callable[[], float], clock: Callable[[], float], progress: Progress, on_stage: OnStage,
-                 events: Events):
+                 events: Events, ttl: float = HEARTBEAT_TTL_SECONDS):
         self.db, self.wall, self.clock = db, wall, clock
         self._progress, self._on_stage, self._events = progress, on_stage, events
         self.marker: dict[str, Any] = {
             "run_id": run_id, "job_id": job_id, "job_kind": job_kind, "started_at": started_at,
             "updated_at": _iso(wall()), "stage": "list", "conversations_seen": 0, "details_total": None,
             "details_fetched": 0, "conversations_imported": 0, "batches_committed": 0, "requests": 0,
-            "import_id": None}
+            "import_id": None, "heartbeat_ttl": ttl}
         self.seen: set[str] = set()
         self.attempts = 0  # logical finished detail attempts (read, 404 or skipped object; a 429 retry is not one)
         self.reader: ChatGPTReader | None = None
@@ -408,8 +422,8 @@ class _Progress:
         except Exception:  # noqa: BLE001 - progress is best effort outside a batch transaction
             log.debug("live sync progress write failed", exc_info=True)
 
-    def _message(self) -> str:
-        m = self.marker
+    def _message(self, marker: dict[str, Any] | None = None) -> str:
+        m = marker or self.marker
         if m["stage"] == "list":
             return f"Listing ChatGPT conversations: {m['conversations_seen']} seen"
         if m["stage"] == "fetch":
@@ -507,7 +521,10 @@ class _Progress:
             self.tick()
 
     def publish_commit(self, import_id: str, imported: int, batches: int) -> None:
-        """Inside the batch transaction: the committed counters and import id commit with the data."""
+        """Inside the batch transaction: the committed counters, import id and job message commit with the data.
+
+        The job message is written here, not through `progress`, whose throttle would drop it.
+        """
         if self.reader is not None:
             self.marker["requests"] = self.reader.requests
         marker = {**self.marker, "import_id": import_id, "conversations_imported": imported,
@@ -517,6 +534,10 @@ class _Progress:
             state["current_run"] = marker
 
         _update_state(self.db, change)
+        if self._progress is not None and marker["job_id"] is not None:
+            with self.db.tx() as c:
+                c.execute("UPDATE jobs SET message = ? WHERE id = ? AND status = 'running'",
+                          (self._message(marker), marker["job_id"]))
 
     def committed(self, import_id: str, imported: int, batches: int) -> None:
         self.marker.update(import_id=import_id, conversations_imported=imported, batches_committed=batches)
@@ -665,9 +686,9 @@ def _object_failure(e: LiveSyncError, operation: str) -> bool:
 
 async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Settings,
                 deferred: dict[str, Any] | None = None,
-                on_page: Callable[[list[Listed]], None] | None = None) -> Crawl:
+                on_page: Callable[[list[Listed]], None] | None = None, into: Crawl | None = None) -> Crawl:
     """The listings of one run, under the listing share of the request cap. Hard failures (`LiveSyncError` with a
-    stop code) propagate: nothing is imported.
+    stop code) propagate: nothing is imported, but `into` (when given) keeps what was read before the stop.
 
     A 403, an unexpected shape or a credential echo on one project listing skips that project; `deferred` (the
     state's failed ids) moves earlier failures to the end. `on_page` sees every decoded listing page (progress).
@@ -675,7 +696,7 @@ async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Set
     cfg = settings.live_sync
     deferred = deferred or {}
     deferred_projects = deferred.get("projects") if isinstance(deferred.get("projects"), dict) else {}
-    out = Crawl()
+    out = into if into is not None else Crawl()
     reserve = max(1, cfg.max_requests_per_run // DETAIL_RESERVE_SHARE)
     reader.cap = max(1, cfg.max_requests_per_run - reserve)
     try:
@@ -729,6 +750,7 @@ async def crawl(reader: ChatGPTReader, stored: dict[str, _Stored], settings: Set
 
     reader.cap = cfg.max_requests_per_run
     out.requests = reader.requests
+    out.listings_done = True
     return out
 
 
@@ -829,6 +851,12 @@ class _Evidence:
         self._done[cid] = ev
         return ev
 
+    def reject(self, cid: str) -> None:
+        """A detail that could not be stored: its listing evidence is still observed, but never verifies a plan item."""
+        self.unverifiable.add(cid)
+        if cid in self._done:
+            self._done[cid] = replace(self._done[cid], unverifiable=True, live_meta=None)
+
     @property
     def fresh_ids(self) -> set[str]:
         return {cid for cid in self.membership if cid not in self.unverifiable}
@@ -878,12 +906,6 @@ class _Evidence:
         if self.ambiguous:
             out.append(f"{self.ambiguous} conversation(s) listed in more than one project; previous membership kept")
         return out
-
-    def reject(self, cid: str) -> None:
-        """A detail that could not be stored: its listing evidence is still observed, but never verifies a plan item."""
-        self.unverifiable.add(cid)
-        if cid in self._done:
-            self._done[cid] = replace(self._done[cid], unverifiable=True, live_meta=None)
 
     @property
     def echo(self) -> int:
@@ -943,16 +965,25 @@ class _Outcome:
     anomalies: list[str] = field(default_factory=list)
 
 
+def _fail_writer(writer: ProviderWriter, error: Exception) -> None:
+    """Best effort: a failure to mark the import failed must not lose the run's stop, cooldown or summary."""
+    try:
+        writer.fail(error)
+    except Exception as e:  # noqa: BLE001 - recovery marks the row interrupted later
+        log.error("live sync could not mark its import failed", extra={"error_type": type(e).__name__})
+
+
 async def _live_run(db: Database, reader: ChatGPTReader, settings: Settings, prog: _Progress, *, baseline: str | None,
                     stored: dict[str, _Stored], deferred: dict[str, Any] | None, run_id: str, started: str,
-                    actor: str) -> _Outcome:
+                    actor: str, out: _Outcome) -> _Outcome:
     """Listings, then (under one import lock acquisition) details, write batches and the final import.
 
-    Runs on one thread and event loop: the reader's client, the lock owner and the thread-local connection.
+    Runs on one thread and event loop: the reader's client, the lock owner and the thread-local connection. `out`
+    is the caller's: a known stop stays visible to it even when something unexpected raises afterwards.
     """
-    out = _Outcome()
+    out.cr = cr = Crawl()
     try:
-        out.cr = cr = await crawl(reader, stored, settings, deferred, on_page=prog.page)
+        await crawl(reader, stored, settings, deferred, on_page=prog.page, into=cr)
     except LiveSyncError as e:
         out.stop = e
         return out
@@ -965,10 +996,10 @@ async def _live_run(db: Database, reader: ChatGPTReader, settings: Settings, pro
                 await _details(db, reader, settings, prog, cr, writer, out, deferred)
             except _WriteFailed as wf:
                 log.error("live sync import failed", extra={"error_type": type(wf.error).__name__})
-                writer.fail(wf.error)
+                _fail_writer(writer, wf.error)
                 out.write_error = wf.error
             except Exception as e:
-                writer.fail(e)
+                _fail_writer(writer, e)
                 raise
     except ImportBusy:
         if out.writer is not None:
@@ -1165,8 +1196,10 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
             deferred = load_state(db).get("deferred")
             run_id = new_id("live")
             prog = _Progress(db, run_id=run_id, job_id=job_id, job_kind=job_kind, started_at=started, wall=wall,
-                             clock=clock or time.monotonic, progress=progress, on_stage=on_stage, events=events)
+                             clock=clock or time.monotonic, progress=progress, on_stage=on_stage, events=events,
+                             ttl=heartbeat_ttl(cfg.request_timeout_seconds))
             prog.start()
+            res = _Outcome()
 
             async def go() -> _Outcome:
                 kw: dict[str, Any] = {"transport": transport, "wall": wall}
@@ -1180,23 +1213,49 @@ def run_live_sync(db: Database, settings: Settings, *, actor: str, unattended: b
                     prog.attach(reader)
                     return await _live_run(db, reader, settings, prog, baseline=baseline, stored=stored,
                                            deferred=deferred if isinstance(deferred, dict) else None,
-                                           run_id=run_id, started=started, actor=actor)
+                                           run_id=run_id, started=started, actor=actor, out=res)
                 finally:
                     counter.requests = reader.requests
                     await reader.aclose()
 
             try:
-                res: _Outcome = _run_async(go())
+                _run_async(go())
+                _finish(db, out, res, prog, actor=actor, started=started, run_id=run_id,
+                        requests=counter.requests, wall=wall)
             except Exception as e:
-                _clear_marker(db, run_id)
+                _record_crash(db, res, actor=actor, started=started, run_id=run_id, requests=counter.requests,
+                              wall=wall)
                 raise _contained("live sync", e) from None
-            _finish(db, out, res, prog, actor=actor, started=started, run_id=run_id, requests=counter.requests,
-                    wall=wall)
     except LiveSyncBusy:
+        # The lock holder is alive and writes its own summary: a contender never replaces `last_run`.
         out["summary"] = summary(started, "busy", issue=_issue("busy"))
-        record_run(db, out["summary"], actor=actor, contender=True)
+        db.audit(actor, "live_sync.run", "sync", STATE_ID, dict(out["summary"]))
         return out
     return out
+
+
+def _stop_effects(stop: LiveSyncError | None, wall: Callable[[], float]) -> tuple[float | None, str | None]:
+    """(cooldown until, pause code) a hard upstream stop leaves behind: at least 15 minutes after a 429."""
+    if stop is None:
+        return None, None
+    retry_at = max(wall() + DEFAULT_COOLDOWN_SECONDS, stop.retry_at or 0.0) if stop.code == "rate_limited" else None
+    return retry_at, stop.code if stop.code in PAUSE_CODES else None
+
+
+def _record_crash(db: Database, res: _Outcome, *, actor: str, started: str, run_id: str, requests: int,
+                  wall: Callable[[], float]) -> None:
+    """Best effort after an unexpected error: a known upstream stop still leaves its summary, cooldown and pause;
+    otherwise only our marker is cleared."""
+    try:
+        if res.stop is None:
+            _clear_marker(db, run_id)
+            return
+        retry_at, pause_code = _stop_effects(res.stop, wall)
+        import_id = res.writer.import_id if res.writer is not None else None
+        record_run(db, summary(started, "failed", requests=requests, import_id=import_id, issue=res.stop.issue()),
+                   actor=actor, retry_at=retry_at, pause_code=pause_code, run_id=run_id)
+    except Exception as e:  # noqa: BLE001 - the crash itself is what the caller reports
+        log.error("live sync could not record its crash", extra={"error_type": type(e).__name__})
 
 
 def _finish(db: Database, out: dict[str, Any], res: _Outcome, prog: _Progress, *, actor: str, started: str,
@@ -1205,19 +1264,17 @@ def _finish(db: Database, out: dict[str, Any], res: _Outcome, prog: _Progress, *
     cr, ev, writer, stop = res.cr, res.ev, res.writer, res.stop
     listed = ev.listed if ev is not None else (cr.listed() if cr is not None else {})
     counts = {"requests": requests,
-              "conversations_seen": len(listed) if cr is not None else prog.marker["conversations_seen"],
+              "conversations_seen": len(listed) if cr is not None and cr.listings_done
+              else prog.marker["conversations_seen"],
               "details_fetched": len(cr.fetched) if cr is not None else 0,
               "conversations_imported": writer.imported if writer is not None else 0,
               "projects_seen": len(ev.projects) if ev is not None else (
                   len(cr.projects) if cr is not None else 0)}
     deferral = cr.deferral(utcnow()) if cr is not None else None
-    retry_at = pause_code = None
     if stop is not None:
         log.warning("live sync stopped", extra={"code": stop.code, "operation": stop.operation,
                                                 "http_status": stop.http_status})
-        if stop.code == "rate_limited":
-            retry_at = max(wall() + DEFAULT_COOLDOWN_SECONDS, stop.retry_at or 0.0)
-        pause_code = stop.code if stop.code in PAUSE_CODES else None
+    retry_at, pause_code = _stop_effects(stop, wall)
     terminal = {"actor": actor, "retry_at": retry_at, "pause_code": pause_code, "deferral": deferral,
                 "run_id": run_id}
     if res.busy:
@@ -1249,7 +1306,10 @@ def _finish(db: Database, out: dict[str, Any], res: _Outcome, prog: _Progress, *
     if ev.names:
         from ..services import _retire_stale_names
 
-        _retire_stale_names(db, list(ev.names))
+        try:
+            _retire_stale_names(db, list(ev.names))
+        except Exception as e:  # noqa: BLE001 - name proposals are retired again next run; the summary must land
+            log.error("retiring stale name proposals failed", extra={"error_type": type(e).__name__})
     issue = None
     if stop is not None:
         issue = stop.issue()  # the owner has to act on a hard stop first; what was read is kept
@@ -1409,6 +1469,10 @@ def run_probe(db: Database, settings: Settings, mode: AuthMode, *, actor: str,
     counter = _Counter()
     try:
         with outbound_lock(settings):
+            retry_at, left = cooldown(db, now=wall())  # a run that held the lock may have just set one
+            if retry_at is not None:
+                raise CoolingDown("ChatGPT rate-limited earlier requests; wait for the cooldown", left, retry_at)
+
             async def go() -> tuple[list[dict[str, Any]], float | None]:
                 kw: dict[str, Any] = {"transport": transport, "wall": wall}
                 if clock is not None:
@@ -1427,19 +1491,24 @@ def run_probe(db: Database, settings: Settings, mode: AuthMode, *, actor: str,
                 rows, rate_retry = _run_async(go())
             except Exception as e:
                 raise _contained("connection check", e) from None
+            report = {"checked_at": utcnow(), "auth_mode": mode, "rows": rows, "requests": counter.requests}
+            with db.tx() as c:
+                c.execute(
+                    "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, status = excluded.status, "
+                    "details = excluded.details",
+                    (PROBE_STATE_PREFIX + mode, report["checked_at"], None,
+                     "ok" if all(r["ok"] is not False for r in rows) else "failed", dumps(report)),
+                )
+            if rate_retry is not None:  # the shared cooldown: never under 15 minutes, never shortened
+                floor = max(wall() + DEFAULT_COOLDOWN_SECONDS, rate_retry)
+
+                def cool(state: dict[str, Any]) -> None:
+                    state["retry_at"] = _iso(max(floor, _parse_iso(state.get("retry_at")) or 0.0))
+
+                _update_state(db, cool)
     except LiveSyncBusy as e:
         raise Conflict(str(e)) from None
-    report = {"checked_at": utcnow(), "auth_mode": mode, "rows": rows, "requests": counter.requests}
-    with db.tx() as c:
-        c.execute(
-            "INSERT INTO sync_state (id, last_sync_at, cursor, status, details) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET last_sync_at = excluded.last_sync_at, status = excluded.status, "
-            "details = excluded.details",
-            (PROBE_STATE_PREFIX + mode, report["checked_at"], None,
-             "ok" if all(r["ok"] is not False for r in rows) else "failed", dumps(report)),
-        )
-    if rate_retry is not None:
-        _update_state(db, lambda state: state.update(retry_at=_iso(rate_retry)))
     db.audit(actor, "live_sync.probe", "sync", PROBE_STATE_PREFIX + mode,
              {"rows": [{k: r[k] for k in ("operation", "ok", "http_status", "reason")} for r in rows],
               "requests": counter.requests})

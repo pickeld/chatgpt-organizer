@@ -488,13 +488,8 @@ def test_running_status_heartbeat_and_job_rules(db, live):
 
 
 def test_terminal_writes_clear_only_their_own_marker(db):
-    previous = chatgpt_sync.summary(utcnow(), "succeeded")
-    chatgpt_sync.record_run(db, previous, actor="t")
     _set_marker(db, _marker(updated_at=_iso(time.time())))
     busy = chatgpt_sync.summary(utcnow(), "busy", issue={"code": "busy", "operation": None, "http_status": None})
-    chatgpt_sync.record_run(db, busy, actor="t", contender=True)
-    state = chatgpt_sync.load_state(db)
-    assert state["last_run"] == previous and state["current_run"]["run_id"] == "live_x"
     chatgpt_sync.record_run(db, busy, actor="t", run_id="live_other")
     assert chatgpt_sync.load_state(db)["current_run"]["run_id"] == "live_x"
     done = chatgpt_sync.summary(utcnow(), "succeeded")
