@@ -149,6 +149,26 @@ def build_keyword_model(db: Database, corpus: dict[str, tuple[str, list[Msg]]] |
     return KeywordModel(conversation_bag(t, m) for t, m in corpus.values())
 
 
+def stream_keyword_model(db: Database) -> KeywordModel:
+    """The same document frequencies as `build_keyword_model`, accumulated one conversation at a time.
+
+    Live sync previews build it once per run; only one conversation's messages are in memory at a time.
+    """
+    model = KeywordModel()
+    for row in db.query("SELECT id, title FROM conversations ORDER BY id"):
+        cid, title = row["id"], clean_text(row["title"] or "", keep_newlines=False)
+        msgs: list[Msg] = []
+        for r in db.query(
+            "SELECT id, role, content_type, text, position, weight FROM messages WHERE conversation_id = ? "
+            "AND on_active_branch = 1 ORDER BY position IS NULL, position, created_at, rowid", (cid,)
+        ):
+            text = clean_text(r["text"])
+            if not is_noise(r["role"], r["content_type"], text):
+                msgs.append(Msg(r["id"], r["role"], text, r["position"], float(r["weight"]), r["content_type"]))
+        model.add(conversation_bag(title, msgs))
+    return model
+
+
 def _clean_list(items: Sequence[str], max_items: int, max_len: int = 80) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -394,21 +414,27 @@ async def analyze_all(
     only_changed: bool = True,
     progress: Progress = None,
     concurrency: int = 4,
+    conversation_ids: Sequence[str] | None = None,
+    keywords: KeywordModel | None = None,
 ) -> int:
     """Analyse every conversation whose analysis is missing or stale (all with `only_changed=False`).
 
     Returns how many conversations were analysed. Heuristic mode runs sequentially; LLM mode runs up to
-    `concurrency` conversations at once.
+    `concurrency` conversations at once. `conversation_ids` limits the run to those conversations; `keywords`
+    reuses a keyword model instead of building one over the whole corpus.
     """
     where = "" if not only_changed else " WHERE analyzed_hash IS NULL OR analyzed_hash != content_hash"
     ids = [r[0] for r in db.query(f"SELECT id FROM conversations{where} ORDER BY id")]  # noqa: S608
+    if conversation_ids is not None:
+        scope = set(conversation_ids)
+        ids = [i for i in ids if i in scope]
     if progress:
         progress(0.0, f"analysing {len(ids)} conversations ({'llm' if llm else 'heuristic'})")
     if not ids:
         if progress:
             progress(1.0, "nothing to analyse")
         return 0
-    keywords = build_keyword_model(db)
+    keywords = keywords if keywords is not None else build_keyword_model(db)
     done = 0
     sem = asyncio.Semaphore(max(1, concurrency))
 
