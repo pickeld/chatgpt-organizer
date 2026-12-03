@@ -12,7 +12,7 @@ import threading
 import time
 
 import pytest
-from chatgpt_fakes import WALL, FakeChatGPT, FakeClock, env_with
+from chatgpt_fakes import TOKEN, WALL, FakeChatGPT, FakeClock, env_with
 from fixtures.make_fixture_export import (
     PROJECT_IDS,
     fixture_conversations,
@@ -245,7 +245,7 @@ def test_partial_stop_keeps_prior_evidence_and_verifies_fresh_facts_only(db, liv
     fake.convs[fresh]["update_time"] += 40_000
     fake.move(fresh, HOME)
     fake.convs[echo]["update_time"] += 30_000
-    body = dict(fake.convs[echo], note="my token is chatgpt-live-token-CANARY-1a2b3c4d5e6f")
+    body = dict(fake.convs[echo], note=f"my token is {TOKEN}")
     fake.detail_override[echo] = (200, JSON_CT, json.dumps(body).encode())
     items = {"moved": _plan_item(db, moved, PRT), "conflicted": _plan_item(db, conflicted, PRT),
              "fresh": _plan_item(db, fresh, HOME), "echo": _plan_item(db, echo, fake.project_of(echo))}
