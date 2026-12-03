@@ -736,8 +736,8 @@ def test_api_status_contract(api, monkeypatch):
     assert r.status_code == 200
     st = r.json()
     assert set(st) == {"enabled", "configured", "auth_mode", "probe_modes", "last_run", "retry_at", "last_probe",
-                       "paused", "running"}
-    assert st["running"] is None
+                       "paused", "running", "next_run", "backlog"}
+    assert st["running"] is None and st["next_run"] is None and st["backlog"] is None
     assert st["enabled"] is False and st["configured"] is True and st["auth_mode"] == "bearer_only"
     assert st["probe_modes"] == ["bearer_only"] and st["last_run"] is None and st["retry_at"] is None
     assert st["last_probe"] == {"bearer_only": None, "session_context": None}
