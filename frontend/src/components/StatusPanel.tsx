@@ -6,7 +6,7 @@ import type { LiveSyncStatus, Status } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { fmtCount, fmtDateTime, fmtRelative, humanize } from "@/lib/format";
-import { issueHint, issueLabel, liveSyncBadge } from "@/lib/liveSync";
+import { issueHint, issueLabel, liveProgressText, liveRunLabel, liveSyncBadge } from "@/lib/liveSync";
 
 function Row({ icon, title, children, badge }: { icon: ReactNode; title: string; children: ReactNode; badge?: ReactNode }) {
   return (
@@ -33,11 +33,16 @@ function LiveSyncRow({ live }: { live: LiveSyncStatus | undefined }) {
   const run = live.last_run;
   return (
     <Row icon={<CloudDownload />} title="Live sync" badge={<Badge variant={badge.variant}>{badge.label}</Badge>}>
+      {live.running && (
+        <p className="text-foreground" data-testid="status-live-running">
+          {liveRunLabel(live.running)} running now · {liveProgressText(live.running)}
+        </p>
+      )}
       {!live.enabled ? (
         <p>Read-only ChatGPT reader is off; imports come from export uploads only.</p>
       ) : run ? (
         <p title={fmtDateTime(run.started_at)}>
-          Last attempt {fmtRelative(run.started_at)} · {fmtCount(run.conversations_seen)} conversations seen ·{" "}
+          {live.running ? "Previous attempt" : "Last attempt"} {fmtRelative(run.started_at)} · {fmtCount(run.conversations_seen)} conversations seen ·{" "}
           {run.inventory_complete ? "complete inventory" : "partial inventory"}
         </p>
       ) : (
