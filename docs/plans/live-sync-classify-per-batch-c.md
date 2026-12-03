@@ -276,3 +276,51 @@ cd frontend && npm ci && npm run lint && npm run typecheck && npm test && npm ru
 - Compare provisional with final changes in Review, and check that reviewed, unchanged chats do not reopen.
 - This rollout does not resolve encryption at rest or secure erasure.
 - No implementation decision blocks the three branches.
+
+## Changes from the plan
+
+Frontend piece C only (`frontend/`, branch `feat/live-classify-ui-c`), built against §1 with the mock. These
+points settle what §4 leaves open or go beyond it.
+
+- **`result_id` travels in the review body.** §1 does not say where it goes. The client sends it in the JSON body
+  of `POST /api/review/{conversation_id}`, next to `action`, so A's `ReviewRequest` must accept it there. It is
+  left out when the displayed result has no id.
+- **Card texts.** The run line reads `63 of 250 details fetched · 50 imported · 12 classified`, with a known `0`
+  shown and nothing from older servers. Idle, one line names the next automatic attempt:
+  `Catch-up run at HH:MM · N left`, or `Next scheduled run at HH:MM · …` for the interval. HH:MM is local time,
+  and the full date is in its `title`. The backlog reads `N left`, `nothing left` (known `0`) or
+  `backlog unknown` (`null`); an absent field adds nothing. With no attempt due (paused, for example) a positive
+  backlog still shows, as `N conversations left to read.`, next to the unchanged pause text. The line is hidden
+  while a run is in progress, because the checkpoint's backlog is stale then. The cooldown and pause texts are
+  unchanged.
+- **Batch note.** It changes to "…with a provisional classification soon after; the final analysis replaces it
+  after the last batch" only when the server reports `classification_revision` or
+  `running.conversations_classified`. Older servers keep the old note. The screen-reader announcement is
+  unchanged and does not include the classified count, so previews do not add announcements.
+- **Overview scheduler row.** It appends `(catch-up)` when `scheduler.next_run_reason` is `catch_up`.
+- **Watcher.** The first `classification_revision` it sees is a baseline and refreshes nothing. An absent field
+  (older servers) never triggers a refresh. Each change invalidates Review, `["conversation"]`,
+  `["conversations"]`, `projects` (which covers project details), `["search"]` and stats, without cancelling a
+  fetch already in flight. The batch refresh and the job-terminal refresh are unchanged.
+- **Badge.** It uses the `info` variant with a dashed border and an hourglass icon, and only theme tokens and
+  logical spacing, so it works in light, dark and right-to-left layouts. Besides Review, the conversation table,
+  project conversation lists and the classification summary, it also appears in the search palette and the
+  conversation header. The summary adds a one-line visible explanation, because a tooltip alone does not reach
+  touch users. The summary's badge group now uses `ms-auto` instead of `ml-auto`.
+- **Review 409.** The decision keeps the item as it was shown, so a refresh during the Undo delay cannot retarget
+  it. On a 409 nothing is saved and the queue is refetched, so the item returns with the replacement. A warning
+  toast and an inline note on that item ("The suggestion changed while you were deciding…") stay until it is
+  decided again. The selection does not jump back to it.
+- **Mock.** It keeps its fixed batches of 3 and does not model A's immediate flush of the first accepted detail,
+  which is a backend timing detail the UI does not depend on. Previews land a fixed 5% of the live step after
+  each commit, whatever the read timing, and the helper drains before finalize. Only new conversations get a
+  preview; a changed one with the same content keeps its final result. A preview has its own id (`prv-…`), a
+  slightly lower raw score and skipped verification. The job's pipeline end, or the CLI's finalize, replaces it
+  with a final result (`res-…`) and keeps it in history with `provisional: true`. Each publish bumps
+  `classification_revision`. `next_run` is a catch-up 90 s after the cooldown when one is pending and comes
+  before the next tick, and the interval tick otherwise, or `null` while off, unconfigured or paused. The backlog
+  is 42 after the seeded rate-limited partial stop, `null` before any listing or after a failed one, and `0`
+  after a run that read everything. A review naming a replaced `result_id` gets a 409.
+- **Flaky test.** `Import.test.tsx` "polls a sync job, then refreshes…" no longer waits for whichever 1 s poll
+  tick comes first. It re-reads the status, lets the notification render, then re-reads the job, and counts the
+  history refetches as a floor (a batch may add one). It passed 15 of 15 repeated runs.
