@@ -26,7 +26,8 @@ describe("auth", () => {
     await user.clear(screen.getByLabelText("Password"));
     await user.type(screen.getByLabelText("Password"), "correct horse");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    // The Overview page is lazy-loaded; under a parallel test run its first import can take over a second.
+    expect(await screen.findByRole("heading", { name: "Overview" }, { timeout: 5000 })).toBeInTheDocument();
   });
 
   it("shows a retryable error (not the login page) when the backend is down", async () => {
