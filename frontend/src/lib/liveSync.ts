@@ -105,6 +105,11 @@ export const ISSUE_META: Record<LiveSyncIssueCode, { label: string; hint: string
     hint: "The import landed, but the analysis pipeline failed. Run the pipeline again from the Overview page.",
     variant: "warning",
   },
+  credential_echo: {
+    label: "Credential found in a chat",
+    hint: "A conversation contains the live sync credential itself, so it was skipped and not stored. Remove the secret from that chat (and rotate the credential), then sync again.",
+    variant: "warning",
+  },
   not_configured: {
     label: "Not configured",
     hint: "No credential is provisioned for this auth mode (see Settings → Live sync).",
@@ -129,6 +134,9 @@ export function retryText(iso: string): string {
 export const coolingDown = (s: Pick<LiveSyncStatus, "retry_at">, now: number = Date.now()): boolean =>
   Boolean(s.retry_at && Date.parse(s.retry_at) > now);
 
+export const PAUSED_HINT =
+  "Hourly runs are paused after an authentication, access or format error. Fix the cause, then press Sync now to resume them.";
+
 export const DISABLED_HINT = `Live sync is off. It reads ChatGPT's internal web endpoints (not a supported OpenAI API), so confirm that use is permitted for your account and run Check connection first. To enable it, provision a credential file and set ${ENABLE_VAR}=true on the server (see DEPLOY.md).`;
 
 /** Why "Sync now" cannot run, or null when it can. */
@@ -144,6 +152,7 @@ export function liveSyncBadge(s: LiveSyncStatus, now: number = Date.now()): { la
   if (!s.enabled) return { label: "Off", variant: "muted" };
   if (!s.configured) return { label: "Not configured", variant: "warning" };
   if (coolingDown(s, now)) return { label: "Cooling down", variant: "warning" };
+  if (s.paused) return { label: "Paused", variant: "warning" };
   const run = s.last_run;
   if (!run) return { label: "Never run", variant: "outline" };
   switch (run.status) {

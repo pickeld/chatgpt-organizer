@@ -22,6 +22,7 @@ import {
   authModeLabel,
   coolingDown,
   DISABLED_HINT,
+  PAUSED_HINT,
   ISSUE_META,
   issueHint,
   issueLabel,
@@ -361,6 +362,11 @@ function LiveSyncBody({ status }: { status: LiveSyncStatus }) {
         {cooling && !cooldownInIssue && status.retry_at && (
           <p id={COOLDOWN_NOTE_ID} className="text-sm text-amber-700 dark:text-amber-300">
             ChatGPT asked for a cooldown. Retry after {retryText(status.retry_at)}.
+          </p>
+        )}
+        {status.paused && (
+          <p data-testid="live-sync-paused" className="text-sm text-amber-700 dark:text-amber-300">
+            {PAUSED_HINT}
           </p>
         )}
         {syncJob.data && <JobLine job={syncJob.data} label="Live sync" />}

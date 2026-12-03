@@ -50,3 +50,13 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("1.5", now)).toBeNull();
   });
 });
+
+describe("pause and credential echo", () => {
+  it("shows Paused when scheduled runs are paused", async () => {
+    const { liveSyncBadge } = await import("./liveSync");
+    expect(liveSyncBadge({ ...base, configured: true, paused: true }).label).toBe("Paused");
+  });
+  it("has a hint for credential_echo", () => {
+    expect(issueHint({ code: "credential_echo" })).toMatch(/skipped and not stored/);
+  });
+});

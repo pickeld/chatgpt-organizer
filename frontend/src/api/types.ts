@@ -104,6 +104,7 @@ export const LIVE_SYNC_ISSUE_CODES = [
   "import_failed",
   "pipeline_failed",
   "not_configured",
+  "credential_echo",
 ] as const;
 export type LiveSyncIssueCode = (typeof LIVE_SYNC_ISSUE_CODES)[number];
 
@@ -168,6 +169,8 @@ export interface LiveSyncStatus {
   /** End of a known ChatGPT cooldown (UTC); both POSTs return 429 until then. */
   retry_at: string | null;
   last_probe: Record<AuthMode, ProbeReport | null>;
+  /** Scheduled runs are paused after an auth / access / schema failure until an explicit Sync now (optional: older servers omit it). */
+  paused?: boolean;
 }
 
 /** `GET /api/jobs/{id}` result of a `chatgpt_sync` job. */
