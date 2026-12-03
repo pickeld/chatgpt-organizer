@@ -715,9 +715,72 @@ def test_a_backlog_that_does_not_shrink_never_chains(sched, db, T):
     assert s.reconcile().why == "backlog_not_shrinking"
     attempt(db, T, import_id="imp_d", pending=9, **kw)
     assert s.reconcile().why == "catch_up" and s.catch_up_at() is not None
-    # A 429 or a used-up budget still chains whatever the backlog did.
+    # A 429 or a used-up budget that landed a checkpoint chains only while that backlog shrinks too.
     attempt(db, T, import_id="imp_e", pending=9, retry_in=1800, fetched=40)
+    assert s.reconcile().why == "backlog_not_shrinking" and s.catch_up_at() is None
+    T.now = retry_at(db) + 120
+    attempt(db, T, import_id="imp_f", pending=9, code="budget_exhausted", retry_in=0, fetched=40)
+    assert s.reconcile().why == "backlog_not_shrinking"
+    attempt(db, T, import_id="imp_g", pending=4, retry_in=1800, fetched=40)
     assert s.reconcile().why == "catch_up"
+    # A 429 before anything landed keeps its single retry.
+    T.now = retry_at(db) + 120
+    attempt(db, T, status="failed", retry_in=1800, fetched=0)
+    assert s.reconcile().why == "catch_up"
+    assert sched.sends == []
+
+
+def test_a_budget_stop_that_cannot_shrink_the_backlog_chains_once_with_real_sends(h, db, T):
+    """Listings without an update time are selected again every run: the budget re-reads them and the backlog never
+    falls. Only the first budget stop chains; after that the hourly tick alone runs."""
+    for c in h.fake.convs.values():
+        c["update_time"] = None
+    h.settings.live_sync.max_requests_per_run = 30
+    h.start()
+    h.tick()
+    assert last_run(db)["issue"]["code"] == "budget_exhausted"
+    first = state(db)["checkpoint"]["pending_details"]
+    assert first > 0 and h.sched.catch_up_at() is not None
+    h.fire()
+    assert last_run(db)["issue"]["code"] == "budget_exhausted"
+    assert state(db)["checkpoint"]["pending_details"] >= first
+    assert h.sched.catch_up_at() is None and h.sched.last_decision.why == "backlog_not_shrinking"
+    assert sync_jobs(db) == 2
+
+
+def test_a_failed_attempt_that_fetched_details_never_resets_the_streak(sched, db, T):
+    s = sched.start()
+    for _ in range(3):
+        attempt(db, T, fetched=2)
+        s.reconcile()
+        T.now = retry_at(db) + 120
+    assert catch_up.load_row(db)["streak"] == 3
+    attempt(db, T, status="failed", code="import_failed", fetched=40, retry_in=0)
+    s.reconcile()
+    assert catch_up.load_row(db)["streak"] == 3
+    attempt(db, T, status="failed", code="rate_limited", fetched=40)
+    s.reconcile()
+    assert catch_up.load_row(db)["streak"] == 4
+    assert sched.sends == []
+
+
+def test_a_refusal_that_sent_nothing_neither_re_arms_nor_gets_its_own_catch_up(sched, db, T):
+    s = sched.start()
+    attempt(db, T)
+    sending = last_run(db)["started_at"]
+    s.reconcile()
+    assert s.catch_up_at() is not None
+    catch_up.mark_dispatched(db, sending)  # its catch-up ran (and, say, lost to a busy lock)
+    T.now += 60
+    attempt(db, T, status="failed", requests=0, fetched=0)  # a CLI refusal during the cooldown
+    assert s.reconcile().why == "already_dispatched" and s.catch_up_at() is None
+    # A suppressed attempt stays suppressed behind a refusal too.
+    T.now = retry_at(db) + 120
+    attempt(db, T)
+    s.reconcile(failed=True)
+    T.now += 60
+    attempt(db, T, status="failed", requests=0, fetched=0)
+    assert s.reconcile().why == "local_failure" and s.catch_up_at() is None
     assert sched.sends == []
 
 

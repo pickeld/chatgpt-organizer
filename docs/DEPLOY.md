@@ -111,8 +111,10 @@ stores a cooldown of at least 15 minutes. The Import card shows the active run's
 run started by the scheduler or `organizer sync`.
 
 **Catch-up runs.** When a live run stops with work left over (a 429, also one during the listings; the request or
-time budget; or a landed run whose backlog of selected conversations not fetched fell since the previous
-checkpoint), the scheduler arms one extra run instead of waiting for the next hourly tick. It starts at
+time budget; or a backlog of selected conversations not fetched), the scheduler arms one extra run instead of
+waiting for the next hourly tick. A run that landed an import chains only when its backlog fell since the previous
+checkpoint, whatever stopped it, so a backlog no run can reduce never chains; a 429 before anything landed keeps its
+one retry. It starts at
 `max(cooldown end, now, last run end + 5 min)` plus 30–120 s of jitter, and only when that is earlier than the
 next hourly tick allowed to send live requests. The 5 minutes run from the last run that sent a request; a refusal
 that sent nothing does not restart them. After a 5xx (`upstream_error`) or network (`transport_error`) stop the
@@ -125,7 +127,8 @@ the previous one is skipped (`min_gap`). `Sync now` and the CLI ignore the min-g
 `coverage_unverified` alone. Limits: no catch-up once 48 sync jobs (hourly, manual and catch-up) started in the
 last 24 hours; a run that fetched fewer than 5 conversations (and every 5xx or network stop) still gets one normal
 retry, then the next ones wait 15, then 30 more minutes, then only the hourly schedule runs until a run makes
-healthy progress. A failed run never resets that count. A connection check that hits a 429 moves the catch-up
+healthy progress. A failed run never resets that count, and a refusal that sent no request (a CLI run or a queued
+`Sync now` during a cooldown) is not a new run: it neither re-arms a used catch-up nor gets its own. A connection check that hits a 429 moves the catch-up
 past its cooldown. Defaults live in `config.yaml`
 (`organizer.sync.catch_up_*`). Status shows the next automatic live attempt and the backlog
 (`live_sync.next_run`, `live_sync.backlog`). The one-shot is rebuilt from the database on every start: a restart

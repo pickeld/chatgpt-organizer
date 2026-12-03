@@ -2,8 +2,8 @@
 
 A live attempt that stopped with work left over may be followed by one catch-up run, off the hourly grid
 (`scheduler/jobs.py` arms it as a one-shot job). It chains on `rate_limited` (also when the listings failed before
-an import), `budget_exhausted`, or a positive `pending_details` in the checkpoint that attempt just landed, but only
-when that backlog fell below the previous checkpoint's; never on `inventory_complete=false` or
+an import), `budget_exhausted`, or a positive `pending_details` in the checkpoint that attempt just landed. Any
+attempt that landed a checkpoint chains only when that backlog fell below the previous checkpoint's; never on `inventory_complete=false` or
 `coverage_unverified` alone. It is vetoed by a busy attempt, missing credentials, a credential echo, a pause code,
 a local import or pipeline failure, the daily cap, or the low-progress backoff.
 
@@ -21,7 +21,7 @@ the last attempt that sent a request: a refusal that sent nothing does not start
 derived from the attempt, so reconciling the same attempt again (a restart) gives the same time.
 
 Backoff: the `sync_state` row `chatgpt_catch_up` keeps the last processed attempt (the live summary's
-`started_at`), the low-progress streak, the backlog at that attempt and the one before, the finish of the last
+`started_at`; a refusal that sent nothing keeps the attempt before it), the low-progress streak, the backlog at that attempt and the one before, the finish of the last
 attempt that sent a request, the attempt whose job failed locally (`suppressed`), and the attempt whose catch-up
 job ran (`dispatched`). The live sync's own `chatgpt_live` row is never written here. One low-progress attempt
 still gets the normal retry; consecutive ones wait 15, then 30 more minutes; after that only the hourly schedule
@@ -107,12 +107,24 @@ def backlog(state: dict[str, Any]) -> int | None:
     return _count(cp.get("pending_details")) if isinstance(cp, dict) else None
 
 
+def _landed(state: dict[str, Any], last: dict[str, Any]) -> bool:
+    """`last` landed an import, so the checkpoint is its own (not an older attempt's)."""
+    success = state.get("last_success")
+    return bool(last.get("import_id")) and isinstance(success, dict) and success.get("import_id") == last["import_id"]
+
+
 def _landed_pending(state: dict[str, Any], last: dict[str, Any]) -> int:
     """`pending_details` of the checkpoint `last` itself landed (0 when it landed nothing: the checkpoint is older)."""
-    success = state.get("last_success")
-    if not last.get("import_id") or not isinstance(success, dict) or success.get("import_id") != last["import_id"]:
-        return 0
-    return backlog(state) or 0
+    return (backlog(state) or 0) if _landed(state, last) else 0
+
+
+def _identity(last: dict[str, Any], row: dict[str, Any]) -> str:
+    """The attempt a catch-up belongs to. A refusal that sent nothing (a cooldown or credential refusal by the CLI or
+    a queued Sync now) is no new attempt: it keeps the last attempt that sent a request, so it can neither re-arm a
+    used or suppressed catch-up nor get one of its own."""
+    if not (_count(last.get("requests")) or 0) and isinstance(row.get("attempt"), str):
+        return row["attempt"]
+    return last["started_at"]
 
 
 def trigger(state: dict[str, Any], last: dict[str, Any]) -> str | None:
@@ -166,6 +178,8 @@ def automatic_floor(state: dict[str, Any], settings: Settings, row: dict[str, An
 def _next_streak(state: dict[str, Any], last: dict[str, Any], streak: int, min_progress: int) -> int:
     if _issue_code(last) in ERROR_STOP_CODES:
         return streak + 1
+    if last.get("status") == "failed":  # never resets the streak, whatever it fetched
+        return streak + 1 if trigger(state, last) is not None else streak
     if (_count(last.get("details_fetched")) or 0) >= min_progress:
         return 0
     if trigger(state, last) is not None:
@@ -210,8 +224,8 @@ def note_attempt(db: Database, settings: Settings, *, failed: bool = False) -> d
                 row.update(streak=_next_streak(state, last, _count(row.get("streak")) or 0, min_progress),
                            backlog_before=row.get("backlog"), backlog=backlog(state))
             changed = True
-        if failed and last is not None and row.get("suppressed") != last["started_at"]:
-            row["suppressed"] = last["started_at"]
+        if failed and last is not None and row.get("suppressed") != (ident := _identity(last, row)):
+            row["suppressed"] = ident
             changed = True
         if changed:
             _save_row(c, row)
@@ -251,11 +265,15 @@ def plan(db: Database, settings: Settings, *, now: float, configured: bool, sche
     if (cause := trigger(state, last)) is None:
         return Decision(None, "no_trigger")
     row = load_row(db)
-    if row.get("dispatched") == last["started_at"]:
+    ident = _identity(last, row)
+    if row.get("dispatched") == ident:
         return Decision(None, "already_dispatched")
-    if row.get("suppressed") == last["started_at"]:
+    if row.get("suppressed") == ident:
         return Decision(None, "local_failure")
-    if cause == "pending_details" and not _backlog_fell(state, last, row):
+    # Any attempt that landed a checkpoint chains only while its backlog shrinks (a 429 or a used-up budget too: a
+    # backlog the run cannot reduce would otherwise chain to the daily cap). A 429 before anything landed keeps its
+    # single retry.
+    if (cause == "pending_details" or _landed(state, last)) and not _backlog_fell(state, last, row):
         return Decision(None, "backlog_not_shrinking")
     if started_jobs(db, now, exclude_job=exclude_job) >= cfg.catch_up_max_runs_per_day:
         return Decision(None, "daily_cap")
@@ -268,8 +286,8 @@ def plan(db: Database, settings: Settings, *, now: float, configured: bool, sche
     if _issue_code(last) in ERROR_STOP_CODES and finished is not None:
         floor = max(floor, finished + DEFAULT_COOLDOWN_SECONDS)
     gate = floor + backoff
-    at = max(floor, now) + backoff + jitter(last["started_at"])
-    cu = CatchUp(attempt=last["started_at"], trigger=cause, gate=gate, at=at, tick=first_tick(tick_floor))
+    at = max(floor, now) + backoff + jitter(ident)
+    cu = CatchUp(attempt=ident, trigger=cause, gate=gate, at=at, tick=first_tick(tick_floor))
     return Decision(cu, "catch_up" if cu.armable else "interval_sooner")
 
 

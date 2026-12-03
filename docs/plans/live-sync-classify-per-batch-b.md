@@ -357,3 +357,19 @@ loop):
   the low-progress backoff, a non-shrinking backlog, a merged tick, a refusal and the min-gap, Sync now and the CLI
   bypassing the min-gap, the probe moving the one-shot, a GET leaving `sync_state` and `jobs` unchanged, and a real
   `BackgroundScheduler` firing a short `DateTrigger` on the real clock.
+
+After the second review (thread-level fixes):
+
+- **Any landed attempt chains only while its backlog shrinks (High).** `budget_exhausted` and a landed
+  `rate_limited` stop went on chaining when the backlog never fell (e.g. listings without an update time, selected
+  again every run): 47 catch-ups in 5.7 h until the daily cap. `plan()` now applies `backlog_not_shrinking` to every
+  attempt whose import landed; a 429 before anything landed keeps its single retry. Repeated 429s that each shrink
+  the backlog still chain, bounded by the backlog itself and the daily cap.
+- **A failed attempt never resets the streak, even with fetched details.** `_next_streak` checks `failed` before
+  progress: +1 when it had a trigger, else unchanged.
+- **A refusal that sent nothing keeps the previous attempt's identity.** `_identity()` maps a `requests == 0`
+  summary to the row's last sending attempt, for `dispatched`, `suppressed`, the jitter and `CatchUp.attempt`, so a
+  CLI or queued Sync-now refusal during a cooldown cannot re-arm a used or suppressed catch-up.
+- Tests: a non-shrinking budget stop with real sends (chains once), the extended backlog test, a failed attempt with
+  details, and a refusal behind a dispatched and a suppressed attempt. All four fail on the previous head.
+
